@@ -47,7 +47,7 @@ def _entry(
     numel = param.numel()
     return ShardEntry(
         shard_id=shard_id,
-        model_param=param,
+        optimizer_shard=param,
         gbuf_idx=gbuf_idx,
         bucket_id=bucket_id,
         gbuf_local_range=(bucket_start, bucket_start + numel),
@@ -148,7 +148,7 @@ def test_dtype_and_view_dtype_mismatch_raise():
     opt = _MutatingOptimizer([param])
     bad = ShardEntry(
         shard_id=0,
-        model_param=param,
+        optimizer_shard=param,
         gbuf_idx=0,
         bucket_id=0,
         gbuf_local_range=(0, 1),
@@ -161,7 +161,7 @@ def test_dtype_and_view_dtype_mismatch_raise():
     fp32_param = torch.nn.Parameter(torch.ones(2, dtype=torch.float32))
     bad_param_dtype = ShardEntry(
         shard_id=0,
-        model_param=fp32_param,
+        optimizer_shard=fp32_param,
         gbuf_idx=0,
         bucket_id=0,
         gbuf_local_range=(0, 2),
@@ -178,7 +178,7 @@ def test_dtype_and_view_dtype_mismatch_raise():
             [
                 ShardEntry(
                     shard_id=0,
-                    model_param=int_param,
+                    optimizer_shard=int_param,
                     gbuf_idx=0,
                     bucket_id=0,
                     gbuf_local_range=(0, 2),
@@ -393,12 +393,102 @@ def test_overlapping_bucket_ranges_and_bad_lengths_rejected():
         )
     bad_len = ShardEntry(
         shard_id=0,
-        model_param=p0,
+        optimizer_shard=p0,
         gbuf_idx=0,
         bucket_id=0,
         gbuf_local_range=(0, 3),
         param_range=(0, 2),
         view_dtype=torch.int16,
     )
-    with pytest.raises(ValueError, match="range length"):
+    with pytest.raises(ValueError, match="bit_length"):
         DeltaBitmapTracker(opt, [bad_len])
+
+def test_non_contiguous_shard_ids_use_entry_positions():
+    p_a = torch.nn.Parameter(_bf16([1.0, 2.0]))
+    p_b = torch.nn.Parameter(_bf16([3.0, 4.0]))
+    opt = _MutatingOptimizer([p_a, p_b])
+    tracker = DeltaBitmapTracker(
+        opt,
+        [_entry(7, p_a, 0, 0), _entry(3, p_b, 0, 2)],
+        {0: 4},
+    ).attach()
+    tracker.begin_step()
+    opt.updates[id(p_b)] = _bf16([9.0, 4.0])
+    opt.step()
+    tracker.end_step(True)
+    assert _bits(tracker.local_bitmap(0), 4) == [False, False, True, False]
+    assert not tracker.round_invalidated
+
+
+def test_shard_bit_length_must_equal_optimizer_shard_numel():
+    param = torch.nn.Parameter(_bf16([1.0] * 8))
+    opt = _MutatingOptimizer([param])
+    bad = ShardEntry(
+        shard_id=0,
+        optimizer_shard=param,
+        gbuf_idx=0,
+        bucket_id=0,
+        gbuf_local_range=(0, 4),
+        param_range=(0, 8),
+        view_dtype=torch.int16,
+    )
+    with pytest.raises(ValueError, match="bit_length"):
+        DeltaBitmapTracker(opt, [bad])
+
+
+def test_internal_buffers_follow_input_device(monkeypatch):
+    param = torch.nn.Parameter(_bf16([1.0, 2.0, 3.0, 4.0]))
+    opt = _MutatingOptimizer([param])
+    created_devices = []
+    original_empty = torch.empty
+    original_zeros = torch.zeros
+
+    def capture_empty(*args, **kwargs):
+        created_devices.append(("empty", kwargs.get("device")))
+        return original_empty(*args, **kwargs)
+
+    def capture_zeros(*args, **kwargs):
+        created_devices.append(("zeros", kwargs.get("device")))
+        return original_zeros(*args, **kwargs)
+
+    import coda.delta_sync.tracker as tracker_module
+    import coda.delta_sync.bitmap as bitmap_module
+
+    monkeypatch.setattr(tracker_module.torch, "empty", capture_empty)
+    monkeypatch.setattr(bitmap_module.torch, "zeros", capture_zeros)
+    tracker = DeltaBitmapTracker(opt, [_entry(0, param, 0, 0)], {0: 4}).attach()
+    tracker.begin_step()
+    opt.updates[id(param)] = _bf16([1.0, 9.0, 3.0, 4.0])
+    opt.step()
+    tracker.end_step(True)
+    assert tracker.local_bitmap(0).device == param.device
+    assert tracker._scratch is not None and tracker._scratch.device == param.device
+    empty_calls = [d for kind, d in created_devices if kind == "empty"]
+    assert empty_calls and all(d == param.device for d in empty_calls)
+    zero_calls = [d for kind, d in created_devices if kind == "zeros"]
+    assert zero_calls and all(d == param.device for d in zero_calls)
+
+
+def test_comparison_tiles_across_tile_boundaries():
+    old = _bf16([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    param = torch.nn.Parameter(old.clone())
+    opt = _MutatingOptimizer([param])
+    tracker = DeltaBitmapTracker(
+        opt, [_entry(0, param, 0, 1)], {0: 9}, comparison_tile_bits=2
+    ).attach()
+    tracker.begin_step()
+    new = _bf16([1.0, 2.0, 9.0, 4.0, 9.0, 6.0, 9.0])
+    opt.updates[id(param)] = new
+    opt.step()
+    tracker.end_step(True)
+    assert _bits(tracker.local_bitmap(0), 9) == [
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]

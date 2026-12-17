@@ -4,6 +4,10 @@ Coordinates:
 
 * **local bitmap bit** -- a 1-bit slot in one training rank's local bitmap.
   Every rank owns its own dense bitmap; bit offsets are element indices into it.
+  ``BitRegion.rank`` is always the rank **within the training communication
+  group** (group-local rank), not the global rank; distributed collectives and
+  point-to-point peers must convert it to global ranks when the group is a
+  subgroup.
 * **model shard** -- a contiguous row-major view of a Megatron parameter or an
   optimizer shard.  TP/ETP shards are disjoint slices of the full parameter and
   EP ranks own disjoint global experts.
@@ -26,7 +30,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Optional, Sequence
+from typing import Iterable, Iterator, Mapping, Optional, Sequence
 
 import torch
 
@@ -105,11 +109,45 @@ class OutputTensorSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ParallelCoords:
+    """Group-local parallel coordinates of one training rank."""
+
+    tp_rank: int = 0
+    pp_rank: int = 0
+    dp_cp_rank: int = 0
+    dp_cp_size: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicatedOwner:
+    """Canonical exporter coordinates for a replicated parameter.
+
+    ``tp_rank`` is the TP copy the Bridge exporter actually emits;
+    ``pp_rank`` is the pipeline stage that owns the parameter.  Every
+    optimizer DP×CP shard of that canonical copy contributes its own slice.
+    """
+
+    tp_rank: int = 0
+    pp_rank: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LocalIntervals:
+    """Precompiled contiguous local bit spans for one rank."""
+
+    rank: int
+    starts: torch.Tensor
+    lengths: torch.Tensor
+    tensor_ids: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class ContributionTable:
     """Final output specs and the unique rank contributions for each."""
 
     tensors: tuple[OutputTensorSpec, ...]
     regions: tuple[tuple[BitRegion, ...], ...]
+    local_intervals: tuple[LocalIntervals, ...] = ()
 
     @property
     def tensor_count(self) -> int:
@@ -150,7 +188,9 @@ class ContributionTable:
         for region in self.regions_for(tensor_id):
             yield from iter_region_blocks(region)
 
-    def validate(self) -> None:
+    def validate(
+        self, local_bit_lengths: Optional[Mapping[int, int]] = None
+    ) -> None:
         if len(self.tensors) != len(self.regions):
             raise ContributionError(
                 "regions tuple must be aligned with tensors tuple"
@@ -166,6 +206,18 @@ class ContributionTable:
             seen_names.add(spec.hf_name)
             _element_size(spec.dtype)
             region_tuple = self.regions[index]
+            if local_bit_lengths is not None:
+                for region in region_tuple:
+                    if region.rank not in local_bit_lengths:
+                        raise ContributionError(
+                            f"{spec.hf_name!r}: rank {region.rank} has no bucket bitmap"
+                        )
+                    limit = int(local_bit_lengths[region.rank])
+                    if region.local_max_end > limit:
+                        raise ContributionError(
+                            f"{spec.hf_name!r}: local end {region.local_max_end} "
+                            f"exceeds rank {region.rank} bucket bit length {limit}"
+                        )
             if not spec.countable:
                 if region_tuple:
                     raise ContributionError(
@@ -233,6 +285,78 @@ def iter_region_blocks(
         yield (region.rank, local_off, hf_off, inner)
 
 
+def _region_grid_box(
+    region: BitRegion, strides: list[int], sizes: list[int]
+) -> list[tuple[int, int]]:
+    """Map one region to an axis-aligned box in the common HF grid."""
+    if region.bit_length == 0:
+        return [(0, 1)] * len(sizes)
+    active_dims = [
+        (dim, stride)
+        for dim, stride in zip(region.dims, region.hf_strides)
+        if dim != 1
+    ]
+    seen_axes: set[int] = set()
+    ranges = []
+    for axis, stride in enumerate(strides):
+        size = sizes[axis]
+        digit = (region.hf_bit_offset // stride) % size
+        ranges.append((digit, 1))
+    for dim, stride in active_dims:
+        if stride not in strides:
+            raise ContributionError(
+                f"stride {stride} in region {region} is not a grid stride {strides}"
+            )
+        axis = strides.index(stride)
+        if axis in seen_axes:
+            raise ContributionError("region maps two dimensions to the same axis")
+        seen_axes.add(axis)
+        size = sizes[axis]
+        start_digit = (region.hf_bit_offset // stride) % size
+        if start_digit + dim > size:
+            raise ContributionError(
+                f"region dimension of {dim} at stride {stride} crosses axis bound {size}"
+            )
+        ranges[axis] = (start_digit, dim)
+    return ranges
+
+
+def _grid_exact_cover(
+    boxes: list[list[tuple[int, int]]], sizes: list[int], axis: int = 0
+) -> bool:
+    if axis == len(sizes) - 1:
+        if not boxes:
+            return False
+        intervals = sorted(box[axis] for box in boxes)
+        cursor = 0
+        for start, length in intervals:
+            if start != cursor:
+                return False
+            cursor += length
+        return cursor == sizes[axis]
+    boundaries = {0, sizes[axis]}
+    for box in boxes:
+        start, length = box[axis]
+        boundaries.add(start)
+        boundaries.add(start + length)
+    bounds = sorted(boundaries)
+    if bounds[0] != 0 or bounds[-1] != sizes[axis]:
+        return False
+    for left, right in zip(bounds, bounds[1:]):
+        if right <= left:
+            continue
+        active = []
+        for box in boxes:
+            start, length = box[axis]
+            if start <= left and right <= start + length:
+                active.append(box)
+        if not active:
+            return False
+        if not _grid_exact_cover(active, sizes, axis + 1):
+            return False
+    return True
+
+
 def _validate_exact_coverage(
     spec: OutputTensorSpec, regions: tuple[BitRegion, ...]
 ) -> None:
@@ -240,37 +364,78 @@ def _validate_exact_coverage(
         if regions and any(region.bit_length for region in regions):
             raise ContributionError(f"zero-element tensor {spec.hf_name!r} has regions")
         return
-    intervals: list[tuple[int, int]] = []
+    if not regions:
+        raise ContributionError(f"{spec.hf_name!r}: no contributions for {spec.numel} elements")
+    stride_set: set[int] = {1}
+    total_volume = 0
+    active_regions: list[BitRegion] = []
     for region in regions:
         if region.rank < 0:
             raise ContributionError(f"invalid rank {region.rank} in {spec.hf_name!r}")
+        active_dims = [
+            (dim, stride)
+            for dim, stride in zip(region.dims, region.hf_strides)
+            if dim != 1
+        ]
+        for dim, stride in active_dims:
+            if dim < 0 or stride <= 0:
+                raise ContributionError(
+                    f"{spec.hf_name!r}: invalid dimension/stride {(dim, stride)}"
+                )
+            stride_set.add(stride)
+        max_hf = region.hf_bit_offset
+        if region.bit_length:
+            span = sum(
+                (dim - 1) * stride
+                for dim, stride in zip(region.dims, region.hf_strides)
+                if dim != 1
+            )
+            max_hf = region.hf_bit_offset + span
+        if max_hf >= spec.numel or region.hf_bit_offset >= spec.numel:
+            raise ContributionError(
+                f"{spec.hf_name!r}: region range [{region.hf_bit_offset}, {max_hf}] "
+                f"outside HF range {spec.numel}"
+            )
+        volume = region.bit_length
+        total_volume += volume
+        if volume:
+            active_regions.append(region)
+    if total_volume != spec.numel:
+        raise ContributionError(
+            f"{spec.hf_name!r}: contributions overlap or leave HF elements uncovered "
+            f"(volume {total_volume} != {spec.numel})"
+        )
+
+    strides = sorted(stride_set)
+    sizes: list[int] = []
+    for index, stride in enumerate(strides):
+        next_stride = strides[index + 1] if index + 1 < len(strides) else spec.numel
+        if next_stride % stride != 0:
+            raise ContributionError(
+                f"{spec.hf_name!r}: stride {stride} does not divide {next_stride}"
+            )
+        size = next_stride // stride
+        if size <= 0:
+            raise ContributionError(f"{spec.hf_name!r}: invalid grid axis size {size}")
+        sizes.append(size)
+    product = 1
+    for size in sizes:
+        product *= size
+    if product != spec.numel:
+        raise ContributionError(
+            f"{spec.hf_name!r}: grid sizes {sizes} do not cover {spec.numel}"
+        )
+
+    boxes: list[list[tuple[int, int]]] = []
+    for region in active_regions:
         try:
-            for _rank, _l_off, hf_off, length in iter_region_blocks(region):
-                if length <= 0:
-                    continue
-                if hf_off < 0 or hf_off + length > spec.numel:
-                    raise ContributionError(
-                        f"{spec.hf_name!r}: block [{hf_off}, {hf_off + length}) "
-                        f"outside HF range {spec.numel}"
-                    )
-                intervals.append((hf_off, hf_off + length))
+            box = _region_grid_box(region, strides, sizes)
         except ContributionError as exc:
             raise ContributionError(f"{spec.hf_name!r}: {exc}") from exc
-    intervals.sort()
-    cursor = 0
-    for start, end in intervals:
-        if start < cursor:
-            raise ContributionError(
-                f"{spec.hf_name!r}: overlapping coverage at [{start}, {end})"
-            )
-        if start > cursor:
-            raise ContributionError(
-                f"{spec.hf_name!r}: uncovered HF range [{cursor}, {start})"
-            )
-        cursor = end
-    if cursor != spec.numel:
+        boxes.append(box)
+    if not _grid_exact_cover(boxes, sizes):
         raise ContributionError(
-            f"{spec.hf_name!r}: uncovered HF range [{cursor}, {spec.numel})"
+            f"{spec.hf_name!r}: contributions overlap or leave HF elements uncovered"
         )
 
 
@@ -309,13 +474,20 @@ class ContributionTableBuilder:
     def add_regions(self, tensor_id: int, regions: Iterable[BitRegion]) -> None:
         self._regions[tensor_id].extend(regions)
 
-    def build(self) -> ContributionTable:
+    def build(
+        self, local_bit_lengths: Optional[Mapping[int, int]] = None
+    ) -> ContributionTable:
         table = ContributionTable(
             tensors=tuple(self._specs),
             regions=tuple(tuple(region_list) for region_list in self._regions),
         )
-        table.validate()
-        return table
+        table.validate(local_bit_lengths=local_bit_lengths)
+        intervals = compile_local_intervals(table)
+        return ContributionTable(
+            tensors=table.tensors,
+            regions=table.regions,
+            local_intervals=intervals,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -347,19 +519,41 @@ def direct_regions(rank: int, local_bit_offset: int, hf_shape: Sequence[int]) ->
 
 def replicated_regions(
     rank: int,
-    owner_rank: int,
     local_bit_offset: int,
     numel: int,
+    *,
+    coords: ParallelCoords,
+    owner: ReplicatedOwner,
+    local_range: Optional[tuple[int, int]] = None,
 ) -> tuple[BitRegion, ...]:
-    """Replicated tensor: only the canonical exporting copy contributes."""
-    if rank != owner_rank:
+    """Replicated tensor contribution for one optimizer DP×CP shard.
+
+    Only the canonical exporter TP copy on the owning PP stage contributes;
+    other TP copies and non-owner PP stages contribute nothing.  Optimizer
+    DP×CP shards of the canonical copy each cover a disjoint slice given by
+    ``local_range`` (defaults to the full tensor when ``dp_cp_size == 1``).
+    """
+    if coords.dp_cp_size <= 0 or not (0 <= coords.dp_cp_rank < coords.dp_cp_size):
+        raise ValueError(f"invalid DP/CP coordinates: {coords}")
+    if coords.pp_rank != owner.pp_rank or coords.tp_rank != owner.tp_rank:
         return ()
+    if local_range is None:
+        if coords.dp_cp_size != 1:
+            raise ValueError(
+                "local_range is required when optimizer DP/CP shards the tensor"
+            )
+        start, end = 0, numel
+    else:
+        start, end = local_range
+        if not (0 <= start < end <= numel):
+            raise ValueError(f"invalid local_range {local_range} for numel {numel}")
+    length = end - start
     return (
         BitRegion(
             rank=rank,
             local_bit_offset=local_bit_offset,
-            hf_bit_offset=0,
-            dims=(numel,),
+            hf_bit_offset=start,
+            dims=(length,),
             local_strides=(1,),
             hf_strides=(1,),
         ),
@@ -912,3 +1106,74 @@ def shift_local_offsets(regions: Sequence[BitRegion], delta: int) -> tuple[BitRe
         )
         for region in regions
     )
+
+
+def iter_local_contiguous_chunks(region: BitRegion) -> Iterator[BitRegion]:
+    """Yield sub-regions whose local layout is contiguous row-major."""
+    yield from _local_contiguous_chunks(region)
+
+
+def compile_local_intervals(table: ContributionTable) -> tuple[LocalIntervals, ...]:
+    """Precompile per-rank contiguous local bit spans from all regions."""
+    per_rank: dict[int, list[tuple[int, int, int]]] = {}
+    for spec in table.tensors:
+        if not spec.countable:
+            continue
+        for region in table.regions_for(spec.tensor_id):
+            for chunk in _local_contiguous_chunks(region):
+                length = chunk.bit_length
+                if length <= 0:
+                    continue
+                per_rank.setdefault(region.rank, []).append(
+                    (chunk.local_bit_offset, length, spec.tensor_id)
+                )
+    result = []
+    for rank in sorted(per_rank):
+        entries = sorted(per_rank[rank])
+        result.append(
+            LocalIntervals(
+                rank=rank,
+                starts=torch.tensor([e[0] for e in entries], dtype=torch.int64),
+                lengths=torch.tensor([e[1] for e in entries], dtype=torch.int64),
+                tensor_ids=torch.tensor([e[2] for e in entries], dtype=torch.int64),
+            )
+        )
+    return tuple(result)
+
+
+def intervals_for_rank(
+    table: ContributionTable, rank: int
+) -> Optional[LocalIntervals]:
+    intervals = table.local_intervals or compile_local_intervals(table)
+    for entry in intervals:
+        if entry.rank == rank:
+            return entry
+    return None
+
+
+def split_local_contiguous_box(
+    *,
+    rank: int,
+    local_bit_offset: int,
+    hf_bit_offset: int,
+    dims: tuple[int, ...],
+    hf_strides: tuple[int, ...],
+    start: int,
+    length: int,
+) -> tuple[BitRegion, ...]:
+    """Slice a locally-contiguous box's flat local range into grid boxes."""
+    pieces = []
+    for piece in _decompose_flat_range(
+        dims, hf_strides, local_bit_offset, hf_bit_offset, start, length
+    ):
+        pieces.append(
+            BitRegion(
+                rank=rank,
+                local_bit_offset=piece.local_bit_offset,
+                hf_bit_offset=piece.hf_bit_offset,
+                dims=piece.dims,
+                local_strides=piece.local_strides,
+                hf_strides=piece.hf_strides,
+            )
+        )
+    return tuple(pieces)

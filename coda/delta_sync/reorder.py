@@ -4,30 +4,46 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator, Mapping, Optional
+from typing import Iterable, Iterator, Mapping, Optional
 
 import torch
 import torch.distributed as dist
 
 from coda.delta_sync import bitmap
-from coda.delta_sync.contribution import ContributionTable
+from coda.delta_sync.contribution import (
+    ContributionTable,
+    iter_local_contiguous_chunks,
+    split_local_contiguous_box,
+)
+from coda.delta_sync.plan import Plan
+from coda.delta_sync.types import TensorEncoding
 
 DEFAULT_WINDOW_BYTES = 64 * 1024 * 1024
 DEFAULT_TILE_BITS = 1 << 15
 
 
 @dataclass(frozen=True, slots=True)
-class WindowBlock:
+class WindowBox:
+    """A multidimensional box whose local layout is row-major contiguous."""
+
     rank: int
     tensor_id: int
     local_bit_offset: int
     hf_bit_offset: int
-    bit_length: int
+    dims: tuple[int, ...]
+    hf_strides: tuple[int, ...]
+
+    @property
+    def bit_length(self) -> int:
+        value = 1
+        for dim in self.dims:
+            value *= dim
+        return value
 
 
 @dataclass(frozen=True, slots=True)
 class Window:
-    blocks: tuple[WindowBlock, ...]
+    blocks: tuple[WindowBox, ...]
 
     def rank_bits(self) -> dict[int, int]:
         totals: dict[int, int] = {}
@@ -36,75 +52,134 @@ class Window:
         return totals
 
     def rank_payload_bytes(self) -> dict[int, int]:
-        return {rank: bitmap.packed_bytes(bits) for rank, bits in self.rank_bits().items()}
+        return {
+            rank: bitmap.packed_bytes(bits) for rank, bits in self.rank_bits().items()
+        }
 
     def payload_bytes(self) -> int:
         return sum(self.rank_payload_bytes().values())
 
 
+def _payload_bytes(bits: Mapping[int, int]) -> int:
+    return sum(bitmap.packed_bytes(count) for count in bits.values() if count > 0)
+
+
+def _max_fit_bits(current_bits: Mapping[int, int], rank: int, window_bytes: int) -> int:
+    other_bytes = sum(
+        bitmap.packed_bytes(bits)
+        for r, bits in current_bits.items()
+        if r != rank and bits > 0
+    )
+    if other_bytes >= window_bytes:
+        return 0
+    capacity = window_bytes - other_bytes
+    current = current_bits.get(rank, 0)
+    max_bits = capacity * 8 - current
+    return max_bits if max_bits > 0 else 0
+
+
+class WindowPlan:
+    """Lazy iterable of byte-bounded windows for the DELTA tensors of a plan."""
+
+    def __init__(
+        self,
+        table: ContributionTable,
+        plan: Plan,
+        *,
+        window_bytes: int = DEFAULT_WINDOW_BYTES,
+    ) -> None:
+        if window_bytes <= 0:
+            raise ValueError("window_bytes must be positive")
+        if len(plan.encodings) != table.tensor_count:
+            raise ValueError("plan tensor count does not match table")
+        self.table = table
+        self.plan = plan
+        self.window_bytes = window_bytes
+
+    def __iter__(self) -> Iterator[Window]:
+        return self._generate()
+
+    def _delta_tensor_ids(self) -> list[int]:
+        return [
+            spec.tensor_id
+            for spec in self.table.tensors
+            if spec.countable
+            and self.plan.encoding_for(spec.tensor_id) is TensorEncoding.DELTA
+        ]
+
+    def _generate(self) -> Iterator[Window]:
+        window_bytes = self.window_bytes
+        current_blocks: list[WindowBox] = []
+        current_bits: dict[int, int] = {}
+
+        def flush_blocks() -> Optional[Window]:
+            nonlocal current_blocks, current_bits
+            if not current_blocks:
+                return None
+            window = Window(blocks=tuple(current_blocks))
+            current_blocks = []
+            current_bits = {}
+            return window
+
+        for tensor_id in self._delta_tensor_ids():
+            spec = self.table.tensor(tensor_id)
+            if spec.numel == 0:
+                continue
+            for region in self.table.regions_for(tensor_id):
+                for chunk in iter_local_contiguous_chunks(region):
+                    total_bits = chunk.bit_length
+                    if total_bits <= 0:
+                        continue
+                    consumed = 0
+                    while consumed < total_bits:
+                        fit = _max_fit_bits(current_bits, chunk.rank, window_bytes)
+                        if fit <= 0:
+                            flushed = flush_blocks()
+                            if flushed is not None:
+                                yield flushed
+                            continue
+                        take = min(total_bits - consumed, fit)
+                        pieces = split_local_contiguous_box(
+                            rank=chunk.rank,
+                            local_bit_offset=chunk.local_bit_offset,
+                            hf_bit_offset=chunk.hf_bit_offset,
+                            dims=chunk.dims,
+                            hf_strides=chunk.hf_strides,
+                            start=consumed,
+                            length=take,
+                        )
+                        for piece in pieces:
+                            current_blocks.append(
+                                WindowBox(
+                                    rank=chunk.rank,
+                                    tensor_id=tensor_id,
+                                    local_bit_offset=piece.local_bit_offset,
+                                    hf_bit_offset=piece.hf_bit_offset,
+                                    dims=piece.dims,
+                                    hf_strides=piece.hf_strides,
+                                )
+                            )
+                        current_bits[chunk.rank] = (
+                            current_bits.get(chunk.rank, 0) + take
+                        )
+                        consumed += take
+                        if _payload_bytes(current_bits) >= window_bytes:
+                            flushed = flush_blocks()
+                            if flushed is not None:
+                                yield flushed
+        flushed = flush_blocks()
+        if flushed is not None:
+            yield flushed
+
+
 def plan_windows(
     table: ContributionTable,
+    plan: Plan,
     *,
     window_bytes: int = DEFAULT_WINDOW_BYTES,
-) -> tuple[Window, ...]:
-    """Pack table contribution blocks into byte-bounded windows in table order."""
-    if window_bytes <= 0:
-        raise ValueError("window_bytes must be positive")
-    windows: list[Window] = []
-    current_blocks: list[WindowBlock] = []
-    current_rank_bits: dict[int, int] = {}
-
-    def payload_bytes(bits: Mapping[int, int]) -> int:
-        return sum(bitmap.packed_bytes(count) for count in bits.values() if count > 0)
-
-    def flush() -> None:
-        nonlocal current_blocks, current_rank_bits
-        if current_blocks:
-            windows.append(Window(blocks=tuple(current_blocks)))
-        current_blocks = []
-        current_rank_bits = {}
-
-    for tensor_id in range(table.tensor_count):
-        if not table.tensor(tensor_id).countable:
-            continue
-        for rank, local_offset, hf_offset, length in table.iter_contiguous_blocks(
-            tensor_id
-        ):
-            remaining = length
-            while remaining > 0:
-                cur_rank = current_rank_bits.get(rank, 0)
-                other_bytes = payload_bytes(
-                    {r: b for r, b in current_rank_bits.items() if r != rank}
-                )
-                capacity = window_bytes - other_bytes
-                if capacity <= 0:
-                    if not current_blocks:
-                        raise ValueError("window_bytes too small for one rank payload")
-                    flush()
-                    continue
-                fit_bits = min(remaining, capacity * 8 - cur_rank)
-                if fit_bits <= 0:
-                    if not current_blocks:
-                        raise ValueError("window_bytes too small for one rank payload")
-                    flush()
-                    continue
-                current_blocks.append(
-                    WindowBlock(
-                        rank=rank,
-                        tensor_id=tensor_id,
-                        local_bit_offset=local_offset,
-                        hf_bit_offset=hf_offset,
-                        bit_length=fit_bits,
-                    )
-                )
-                current_rank_bits[rank] = cur_rank + fit_bits
-                local_offset += fit_bits
-                hf_offset += fit_bits
-                remaining -= fit_bits
-                if payload_bytes(current_rank_bits) >= window_bytes:
-                    flush()
-    flush()
-    return tuple(windows)
+) -> WindowPlan:
+    """Create a lazy window plan containing only DELTA output tensors."""
+    return WindowPlan(table, plan, window_bytes=window_bytes)
 
 
 class _TempTracker:
@@ -134,57 +209,70 @@ class ReorderStats:
     windows: int
     total_payload_bytes: int
     max_window_bytes: int
-    peak_temp_bytes: int
+    modeled_peak_temp_bytes: int
 
 
 class PackedBitmapSink:
-    """Collects reordered packed HF output bitmaps and popcounts (for tests)."""
+    """Test/prototype sink writing unpacked HF masks through ``as_strided``."""
 
-    def __init__(self, table: ContributionTable) -> None:
+    def __init__(
+        self, table: ContributionTable, device: Optional[torch.device] = None
+    ) -> None:
         self.table = table
-        self.bitmaps: dict[int, torch.Tensor] = {}
-        self.changed_counts: dict[int, int] = {}
+        self.device = device or torch.device("cpu")
+        self.masks: dict[int, torch.Tensor] = {}
 
     def _ensure(self, tensor_id: int) -> torch.Tensor:
-        target = self.bitmaps.get(tensor_id)
-        if target is None:
+        mask = self.masks.get(tensor_id)
+        if mask is None:
             spec = self.table.tensor(tensor_id)
-            target = bitmap.empty_bitmap(spec.numel)
-            self.bitmaps[tensor_id] = target
-        return target
+            mask = torch.zeros(spec.numel, dtype=torch.bool, device=self.device)
+            self.masks[tensor_id] = mask
+        return mask
 
-    def write(
+    def write_box(
         self,
         tensor_id: int,
         hf_bit_offset: int,
-        packed_bits: torch.Tensor,
-        bit_length: int,
+        dims: tuple[int, ...],
+        hf_strides: tuple[int, ...],
+        values: torch.Tensor,
     ) -> None:
-        target = self._ensure(tensor_id)
-        bitmap.or_bits(target, hf_bit_offset, packed_bits, bit_length)
-        self.changed_counts[tensor_id] = self.changed_counts.get(
-            tensor_id, 0
-        ) + bitmap.popcount(packed_bits, bit_length)
+        spec = self.table.tensor(tensor_id)
+        bit_length = 1
+        for dim in dims:
+            bit_length *= dim
+        if values.numel() != bit_length:
+            raise ValueError(
+                f"box has {bit_length} bits, got {values.numel()} values"
+            )
+        if bit_length == 0:
+            return
+        max_offset = hf_bit_offset + sum(
+            (dim - 1) * stride for dim, stride in zip(dims, hf_strides)
+        )
+        if hf_bit_offset < 0 or max_offset >= spec.numel:
+            raise ValueError(
+                f"box range [{hf_bit_offset}, {max_offset}] outside tensor "
+                f"{spec.hf_name!r} of {spec.numel} elements"
+            )
+        mask = self._ensure(tensor_id)
+        view = torch.as_strided(
+            mask,
+            size=tuple(dims),
+            stride=tuple(hf_strides),
+            storage_offset=hf_bit_offset,
+        )
+        view.copy_(
+            values.to(device=mask.device, dtype=torch.bool).reshape(tuple(dims))
+        )
 
     def packed_bitmap(self, tensor_id: int) -> torch.Tensor:
-        return self._ensure(tensor_id)
-
-
-def _check_local_range(
-    local_bitmap: torch.Tensor, block: WindowBlock
-) -> None:
-    limit = local_bitmap.numel() * 8
-    if block.local_bit_offset < 0:
-        raise ValueError("negative local_bit_offset")
-    end = block.local_bit_offset + block.bit_length
-    if end > limit:
-        raise ValueError(
-            f"local range [{block.local_bit_offset}, {end}) exceeds local bitmap bits {limit}"
-        )
+        return bitmap.pack_bools(self._ensure(tensor_id))
 
 
 def _extract_window_buffer(
-    blocks: tuple[WindowBlock, ...],
+    blocks: tuple[WindowBox, ...],
     rank: int,
     local_bitmap: torch.Tensor,
     tile_bits: int,
@@ -193,25 +281,30 @@ def _extract_window_buffer(
     rank_blocks = [block for block in blocks if block.rank == rank]
     total_bits = sum(block.bit_length for block in rank_blocks)
     nbytes = bitmap.packed_bytes(total_bits)
-    send_buffer = torch.zeros(nbytes, dtype=torch.uint8)
+    buffer = torch.zeros(nbytes, dtype=torch.uint8, device=local_bitmap.device)
     tracker.acquire(nbytes)
     cursor = 0
     for block in rank_blocks:
-        _check_local_range(local_bitmap, block)
-        _copy_range(
+        end = block.local_bit_offset + block.bit_length
+        if block.local_bit_offset < 0 or end > local_bitmap.numel() * 8:
+            raise ValueError(
+                f"local range [{block.local_bit_offset}, {end}) exceeds local "
+                f"bitmap capacity {local_bitmap.numel() * 8} bits"
+            )
+        _copy_packed_range(
             local_bitmap,
             block.local_bit_offset,
-            send_buffer,
+            buffer,
             cursor,
             block.bit_length,
             tile_bits=tile_bits,
             tracker=tracker,
         )
         cursor += block.bit_length
-    return send_buffer
+    return buffer
 
 
-def _copy_range(
+def _copy_packed_range(
     src: torch.Tensor,
     src_offset: int,
     dst: torch.Tensor,
@@ -225,39 +318,13 @@ def _copy_range(
     while done < length:
         chunk = min(tile_bits, length - done)
         nbytes = bitmap.packed_bytes(chunk)
-        # Conservative allowance for the intermediate tensors inside extract/or.
-        with tracker.hold(8 * nbytes):
+        with tracker.hold(12 * nbytes):
             tile = bitmap.extract_bits(src, src_offset + done, chunk)
             bitmap.or_bits(dst, dst_offset + done, tile, chunk)
         done += chunk
 
 
-def _copy_range_to_sink(
-    src: torch.Tensor,
-    src_offset: int,
-    sink,
-    tensor_id: int,
-    hf_offset: int,
-    length: int,
-    *,
-    tile_bits: int,
-    tracker: _TempTracker,
-) -> int:
-    """Copy a bit range to ``sink`` tile by tile and return its popcount."""
-    done = 0
-    changed = 0
-    while done < length:
-        chunk = min(tile_bits, length - done)
-        nbytes = bitmap.packed_bytes(chunk)
-        with tracker.hold(8 * nbytes):
-            tile = bitmap.extract_bits(src, src_offset + done, chunk)
-            changed += bitmap.popcount(tile, chunk)
-            sink.write(tensor_id, hf_offset + done, tile, chunk)
-        done += chunk
-    return changed
-
-
-def _process_window_blocks(
+def _process_window_boxes(
     window: Window,
     rank: int,
     buffer: torch.Tensor,
@@ -267,25 +334,49 @@ def _process_window_blocks(
     counts: dict[int, int],
 ) -> None:
     cursor = 0
-    for block in window.blocks:
-        if block.rank != rank:
+    for box in window.blocks:
+        if box.rank != rank:
             continue
-        counts[block.tensor_id] = counts.get(block.tensor_id, 0) + _copy_range_to_sink(
-            buffer,
-            cursor,
-            sink,
-            block.tensor_id,
-            block.hf_bit_offset,
-            block.bit_length,
-            tile_bits=tile_bits,
-            tracker=tracker,
-        )
-        cursor += block.bit_length
+        box_bits = box.bit_length
+        done = 0
+        while done < box_bits:
+            chunk = min(tile_bits, box_bits - done)
+            pieces = split_local_contiguous_box(
+                rank=rank,
+                local_bit_offset=0,
+                hf_bit_offset=box.hf_bit_offset,
+                dims=box.dims,
+                hf_strides=box.hf_strides,
+                start=done,
+                length=chunk,
+            )
+            piece_offset = 0
+            for piece in pieces:
+                piece_bits = piece.bit_length
+                nbytes = bitmap.packed_bytes(piece_bits)
+                with tracker.hold(12 * nbytes + piece_bits):
+                    packed = bitmap.extract_bits(
+                        buffer, cursor + done + piece_offset, piece_bits
+                    )
+                    counts[box.tensor_id] = counts.get(
+                        box.tensor_id, 0
+                    ) + bitmap.popcount(packed, piece_bits)
+                    values = bitmap.unpack_bools(packed, piece_bits)
+                    sink.write_box(
+                        box.tensor_id,
+                        piece.hf_bit_offset,
+                        piece.dims,
+                        piece.hf_strides,
+                        values,
+                    )
+                piece_offset += piece_bits
+            done += chunk
+        cursor += box_bits
 
 
 def reorder_windows(
     table: ContributionTable,
-    windows: tuple[Window, ...],
+    windows: Iterable[Window],
     rank_bitmaps: Mapping[int, torch.Tensor],
     *,
     sink=None,
@@ -295,12 +386,15 @@ def reorder_windows(
     if tile_bits <= 0:
         raise ValueError("tile_bits must be positive")
     if sink is None:
-        sink = PackedBitmapSink(table)
+        device = next(iter(rank_bitmaps.values())).device if rank_bitmaps else None
+        sink = PackedBitmapSink(table, device=device)
     tracker = _TempTracker()
     counts: dict[int, int] = {}
     total_payload = 0
     max_window_bytes = 0
+    window_count = 0
     for window in windows:
+        window_count += 1
         payload_by_rank = window.rank_payload_bytes()
         total_payload += window.payload_bytes()
         max_window_bytes = max(max_window_bytes, window.payload_bytes())
@@ -313,39 +407,48 @@ def reorder_windows(
                 window.blocks, rank, rank_bitmaps[rank], tile_bits, tracker
             )
             try:
-                _process_window_blocks(
+                _process_window_boxes(
                     window, rank, buffer, sink, tile_bits, tracker, counts
                 )
             finally:
                 tracker.release(buffer.numel())
     stats = ReorderStats(
-        windows=len(windows),
+        windows=window_count,
         total_payload_bytes=total_payload,
         max_window_bytes=max_window_bytes,
-        peak_temp_bytes=tracker.peak,
+        modeled_peak_temp_bytes=tracker.peak,
     )
     return counts, stats
 
 
 def assemble_bitmaps(
     table: ContributionTable,
+    plan: Plan,
     rank_bitmaps: Mapping[int, torch.Tensor],
     *,
     window_bytes: int = DEFAULT_WINDOW_BYTES,
     tile_bits: int = DEFAULT_TILE_BITS,
 ) -> tuple[dict[int, torch.Tensor], dict[int, int]]:
     """Convenience wrapper returning packed HF bitmaps and changed counts."""
-    windows = plan_windows(table, window_bytes=window_bytes)
-    sink = PackedBitmapSink(table)
+    windows = plan_windows(table, plan, window_bytes=window_bytes)
+    device = next(iter(rank_bitmaps.values())).device if rank_bitmaps else None
+    sink = PackedBitmapSink(table, device=device)
     counts, _stats = reorder_windows(
         table, windows, rank_bitmaps, sink=sink, tile_bits=tile_bits
     )
-    return sink.bitmaps, counts
+    packed = {tid: sink.packed_bitmap(tid) for tid in sink.masks}
+    return packed, counts
+
+
+def _global_peer(group: Optional[dist.ProcessGroup], group_rank: int) -> int:
+    if group is None:
+        return group_rank
+    return dist.get_global_rank(group, group_rank)
 
 
 def reorder_windows_distributed(
     table: ContributionTable,
-    windows: tuple[Window, ...],
+    windows: Iterable[Window],
     local_bitmap: torch.Tensor,
     *,
     rank: int,
@@ -354,24 +457,31 @@ def reorder_windows_distributed(
     group: Optional[dist.ProcessGroup] = None,
     sink=None,
     tile_bits: int = DEFAULT_TILE_BITS,
+    device: Optional[torch.device] = None,
 ) -> Optional[tuple[dict[int, int], ReorderStats]]:
-    """Variable-length exact gather of each window to ``reorder_rank``.
+    """Variable-length exact gather of each window to group-local ``reorder_rank``.
 
-    Point-to-point ``send``/``recv`` carries exactly ``ceil(rank_bits / 8)``
-    bytes per contributor, so no rank pads to the window maximum.  Empty
-    contributors skip the transfer and still join the per-window barrier.
+    ``rank`` and ``reorder_rank`` are group-local ranks.  Point-to-point peers
+    are converted to global ranks for ``P2POp``.  Contributors send exactly
+    ``ceil(rank_bits / 8)`` bytes; empty contributors skip the transfer.  All
+    transfers in a window are posted together with ``batch_isend_irecv`` and
+    there is one final barrier after all windows.
     """
     if not (0 <= reorder_rank < world_size):
         raise ValueError(f"invalid reorder_rank {reorder_rank}")
     if not (0 <= rank < world_size):
         raise ValueError(f"invalid rank {rank}")
+    if device is None:
+        device = local_bitmap.device
     if rank == reorder_rank and sink is None:
-        sink = PackedBitmapSink(table)
+        sink = PackedBitmapSink(table, device=device)
     tracker = _TempTracker()
     counts: dict[int, int] = {}
     total_payload = 0
     max_window_bytes = 0
+    window_count = 0
     for window in windows:
+        window_count += 1
         payload_by_rank = window.rank_payload_bytes()
         total_payload += window.payload_bytes()
         max_window_bytes = max(max_window_bytes, window.payload_bytes())
@@ -381,36 +491,64 @@ def reorder_windows_distributed(
                     window.blocks, rank, local_bitmap, tile_bits, tracker
                 )
                 try:
-                    dist.send(send_buffer, dst=reorder_rank, group=group)
+                    ops = [
+                        dist.P2POp(
+                            dist.isend,
+                            send_buffer,
+                            peer=_global_peer(group, reorder_rank),
+                            group=group,
+                        )
+                    ]
+                    for request in dist.batch_isend_irecv(ops):
+                        request.wait()
                 finally:
                     tracker.release(send_buffer.numel())
-        else:
-            for sender_rank in sorted(payload_by_rank):
-                nbytes = payload_by_rank[sender_rank]
-                if nbytes == 0:
-                    continue
-                if sender_rank == rank:
-                    buffer = _extract_window_buffer(
-                        window.blocks, rank, local_bitmap, tile_bits, tracker
-                    )
-                else:
-                    buffer = torch.zeros(nbytes, dtype=torch.uint8)
-                    tracker.acquire(nbytes)
-                    dist.recv(buffer, src=sender_rank, group=group)
-                try:
-                    _process_window_blocks(
-                        window, sender_rank, buffer, sink, tile_bits, tracker, counts
-                    )
-                finally:
-                    tracker.release(buffer.numel())
-        if dist.is_available() and dist.is_initialized():
-            dist.barrier(group=group)
+            continue
+
+        recv_buffers: dict[int, torch.Tensor] = {}
+        ops = []
+        for sender_rank in sorted(payload_by_rank):
+            nbytes = payload_by_rank[sender_rank]
+            if nbytes == 0 or sender_rank == rank:
+                continue
+            buffer = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+            tracker.acquire(nbytes)
+            recv_buffers[sender_rank] = buffer
+            ops.append(
+                dist.P2POp(
+                    dist.irecv,
+                    buffer,
+                    peer=_global_peer(group, sender_rank),
+                    group=group,
+                )
+            )
+        if ops:
+            for request in dist.batch_isend_irecv(ops):
+                request.wait()
+        for sender_rank in sorted(payload_by_rank):
+            nbytes = payload_by_rank[sender_rank]
+            if nbytes == 0:
+                continue
+            if sender_rank == rank:
+                buffer = _extract_window_buffer(
+                    window.blocks, rank, local_bitmap, tile_bits, tracker
+                )
+            else:
+                buffer = recv_buffers[sender_rank]
+            try:
+                _process_window_boxes(
+                    window, sender_rank, buffer, sink, tile_bits, tracker, counts
+                )
+            finally:
+                tracker.release(buffer.numel())
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier(group=group)
     if rank != reorder_rank:
         return None
     stats = ReorderStats(
-        windows=len(windows),
+        windows=window_count,
         total_payload_bytes=total_payload,
         max_window_bytes=max_window_bytes,
-        peak_temp_bytes=tracker.peak,
+        modeled_peak_temp_bytes=tracker.peak,
     )
     return counts, stats

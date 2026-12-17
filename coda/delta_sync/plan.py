@@ -10,7 +10,11 @@ import torch
 import torch.distributed as dist
 
 from coda.delta_sync import bitmap
-from coda.delta_sync.contribution import ContributionTable, OutputTensorSpec
+from coda.delta_sync.contribution import (
+    ContributionTable,
+    OutputTensorSpec,
+    intervals_for_rank,
+)
 from coda.delta_sync.types import FullSendReason, TensorEncoding
 
 _PLAN_MAGIC = b"DSYNCPL1"
@@ -111,22 +115,23 @@ def groups_from_table(table: ContributionTable) -> tuple[DependencyGroup, ...]:
     )
 
 
-def local_changed_counts(
+def count_local_changes(
     table: ContributionTable,
     rank: int,
     local_bitmap: torch.Tensor,
 ) -> torch.Tensor:
     """Count changed bits contributed by ``rank`` for every output tensor."""
-    counts = torch.zeros(table.tensor_count, dtype=torch.int64)
-    for tensor_id in range(table.tensor_count):
-        total = 0
-        for block_rank, local_offset, _hf_offset, length in table.iter_contiguous_blocks(
-            tensor_id
-        ):
-            if block_rank != rank:
-                continue
-            total += bitmap.popcount_range(local_bitmap, local_offset, length)
-        counts[tensor_id] = total
+    device = local_bitmap.device
+    counts = torch.zeros(table.tensor_count, dtype=torch.int64, device=device)
+    intervals = intervals_for_rank(table, rank)
+    if intervals is None or intervals.starts.numel() == 0:
+        return counts
+    per_interval = bitmap.popcount_ranges(
+        local_bitmap,
+        intervals.starts.to(device=device),
+        intervals.lengths.to(device=device),
+    )
+    counts.index_add_(0, intervals.tensor_ids.to(device=device), per_interval)
     return counts
 
 
@@ -137,6 +142,7 @@ def all_reduce_decision_inputs(
     round_invalidated: bool,
     *,
     group: Optional[dist.ProcessGroup] = None,
+    device: Optional[torch.device] = None,
 ) -> DecisionInputs:
     """One SUM reduction over ``int64[2L + 1]`` for all training ranks."""
     tensor_count = table.tensor_count
@@ -148,9 +154,16 @@ def all_reduce_decision_inputs(
         raise ValueError(
             f"local_full_flags length {local_full_flags.numel()} != {tensor_count}"
         )
-    vector = torch.zeros(2 * tensor_count + 1, dtype=torch.int64, device=local_changed_counts.device)
-    vector[:tensor_count] = local_changed_counts.to(torch.int64)
-    vector[tensor_count : 2 * tensor_count] = local_full_flags.to(torch.int64)
+    target_device = device if device is not None else local_changed_counts.device
+    vector = torch.zeros(
+        2 * tensor_count + 1, dtype=torch.int64, device=target_device
+    )
+    vector[:tensor_count] = local_changed_counts.to(
+        device=target_device, dtype=torch.int64
+    )
+    vector[tensor_count : 2 * tensor_count] = local_full_flags.to(
+        device=target_device, dtype=torch.int64
+    )
     vector[-1] = 1 if round_invalidated else 0
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(vector, op=dist.ReduceOp.SUM, group=group)
@@ -174,7 +187,7 @@ def build_plan(
     table_epoch: int = 0,
     attempt_id: int = 0,
     base_version: int = 0,
-    full_flag_reason: FullSendReason = FullSendReason.OVER_BUDGET,
+    default_flag_reason: FullSendReason = FullSendReason.RANK_FLAGGED,
     extra_full_reasons: Optional[Mapping[int, FullSendReason]] = None,
 ) -> Plan:
     """Finalize per-tensor encodings from globally reduced counts."""
@@ -217,7 +230,7 @@ def build_plan(
             continue
         if full_flags[tensor_id]:
             encodings[tensor_id] = TensorEncoding.FULL
-            reasons[tensor_id] = extra.get(tensor_id, full_flag_reason)
+            reasons[tensor_id] = extra.get(tensor_id, default_flag_reason)
             continue
         count = counts[tensor_id]
         if count == 0:

@@ -23,7 +23,7 @@ from coda.delta_sync.plan import (
     PlanMismatchError,
     all_reduce_decision_inputs,
     build_plan,
-    local_changed_counts,
+    count_local_changes,
     verify_pass2_changed_counts,
 )
 from coda.delta_sync.types import FullSendReason, TensorEncoding
@@ -249,25 +249,34 @@ def test_pass2_verification_accepts_matching_and_rejects_mismatch():
         verify_pass2_changed_counts(table, full_plan, {1: 17})
 
 
-def test_local_changed_counts_counts_only_this_rank_blocks():
+def test_count_local_changes_counts_only_this_rank_blocks():
     table = _table_with_tensors([("w", (8,), torch.bfloat16, None, ())])
     # local bitmap bits 0..7
     bitmap = torch.tensor([0b10110010], dtype=torch.uint8)
-    counts = local_changed_counts(table, 0, bitmap)
+    counts = count_local_changes(table, 0, bitmap)
     assert counts.tolist() == [4]
-    other_rank = local_changed_counts(table, 1, bitmap)
+    other_rank = count_local_changes(table, 1, bitmap)
     assert other_rank.tolist() == [0]
 
 
 def test_replicated_rank_contributes_zero_to_local_counts():
+    from coda.delta_sync.contribution import ParallelCoords, ReplicatedOwner
+
     builder = ContributionTableBuilder()
     tid = builder.add_tensor("r", (4,), torch.bfloat16)
-    builder.add_regions(tid, replicated_regions(0, owner_rank=0, local_bit_offset=0, numel=4))
-    builder.add_regions(tid, replicated_regions(1, owner_rank=0, local_bit_offset=0, numel=4))
+    owner = ReplicatedOwner(tp_rank=0, pp_rank=0)
+    for rank in range(2):
+        coords = ParallelCoords(tp_rank=0, pp_rank=0, dp_cp_rank=0, dp_cp_size=1)
+        # rank 1 is modeled as a non-canonical TP copy (tp_rank=1).
+        if rank == 1:
+            coords = ParallelCoords(tp_rank=1, pp_rank=0, dp_cp_rank=0, dp_cp_size=1)
+        builder.add_regions(
+            tid, replicated_regions(rank, 0, 4, coords=coords, owner=owner)
+        )
     table = builder.build()
     bitmap = torch.tensor([0b1111], dtype=torch.uint8)
-    assert local_changed_counts(table, 0, bitmap).tolist() == [4]
-    assert local_changed_counts(table, 1, bitmap).tolist() == [0]
+    assert count_local_changes(table, 0, bitmap).tolist() == [4]
+    assert count_local_changes(table, 1, bitmap).tolist() == [0]
 
 
 # ---------------------------------------------------------------------------
@@ -398,3 +407,52 @@ def _safe_queue_get(queue):
         return queue.get(timeout=60)
     except queue_module.Empty:
         pytest.fail("worker did not return a result")
+
+def test_count_local_changes_is_vectorized_over_multiple_intervals():
+    from coda.delta_sync.contribution import (
+        BitRegion,
+        ContributionTableBuilder,
+        direct_regions,
+        restrict_regions_to_local_range,
+    )
+
+    builder = ContributionTableBuilder()
+    tid_a = builder.add_tensor("a", (8,), torch.bfloat16)
+    builder.add_regions(tid_a, direct_regions(0, 2, (8,)))
+    tid_b = builder.add_tensor("b", (4,), torch.bfloat16)
+    builder.add_regions(tid_b, direct_regions(0, 10, (4,)))
+    table = builder.build()
+    raw = torch.tensor([0b10110010, 0b00001001], dtype=torch.uint8)
+    counts = count_local_changes(table, 0, raw)
+    assert counts.tolist() == [4, 1]
+    assert counts.dtype == torch.int64
+
+
+def test_all_reduce_vector_follows_callers_device(monkeypatch):
+    table = _simple_table()
+    import coda.delta_sync.plan as plan_module
+
+    seen = []
+    original_zeros = plan_module.torch.zeros
+
+    def capture_zeros(*args, **kwargs):
+        seen.append(kwargs.get("device"))
+        return original_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(plan_module.torch, "zeros", capture_zeros)
+    device = torch.device("cpu")
+    result = all_reduce_decision_inputs(
+        table,
+        torch.tensor([1, 0, 0], dtype=torch.int64),
+        torch.tensor([0, 0, 0], dtype=torch.int64),
+        False,
+        device=device,
+    )
+    assert seen and seen[0] == device
+    assert result.changed_counts == (1, 0, 0)
+
+
+def test_default_flag_reason_is_neutral_rank_flagged():
+    table = _simple_table()
+    plan = build_plan(table, global_counts=[0, 1, 0], global_full_flags=[False, True, False])
+    assert plan.reason_for(1) is FullSendReason.RANK_FLAGGED

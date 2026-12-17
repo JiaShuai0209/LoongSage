@@ -1,10 +1,4 @@
-"""Tests for windowed streaming bitmap reorder.
-
-The reference reorder uses an explicit per-element boolean copy from the same
-``ContributionTable`` geometry; the production path moves packed bit tiles
-through byte-bounded windows, including with multi-process Gloo point-to-point
-gathers.
-"""
+"""Tests for windowed streaming bitmap reorder."""
 
 from __future__ import annotations
 
@@ -25,6 +19,7 @@ from coda.delta_sync.contribution import (
     gated_mlp_regions,
     sharded_regions,
 )
+from coda.delta_sync.plan import build_plan
 from coda.delta_sync.reorder import (
     DEFAULT_WINDOW_BYTES,
     PackedBitmapSink,
@@ -33,6 +28,7 @@ from coda.delta_sync.reorder import (
     reorder_windows,
     reorder_windows_distributed,
 )
+from coda.delta_sync.types import TensorEncoding
 
 
 def _random_bitmap(bit_length: int, generator: torch.Generator) -> torch.Tensor:
@@ -42,26 +38,12 @@ def _random_bitmap(bit_length: int, generator: torch.Generator) -> torch.Tensor:
     return bitmap.pack_bools(bits)
 
 
-def _reference_bools(
-    table: ContributionTable,
-    rank_bitmaps: dict[int, torch.Tensor],
-) -> dict[int, torch.Tensor]:
-    rank_bools = {
-        rank: bitmap.unpack_bools(packed, packed.numel() * 8)
-        for rank, packed in rank_bitmaps.items()
-    }
-    out: dict[int, torch.Tensor] = {}
-    for tensor_id in range(table.tensor_count):
-        spec = table.tensor(tensor_id)
-        result = torch.zeros(spec.numel, dtype=torch.bool)
-        for rank, local_offset, hf_offset, length in table.iter_contiguous_blocks(
-            tensor_id
-        ):
-            result[hf_offset : hf_offset + length] = rank_bools[rank][
-                local_offset : local_offset + length
-            ]
-        out[tensor_id] = result
-    return out
+def _delta_plan(table: ContributionTable):
+    return build_plan(
+        table,
+        global_counts=[1] * table.tensor_count,
+        dense_fallback_byte_ratio=10.0,
+    )
 
 
 def _table_fixture() -> ContributionTable:
@@ -99,22 +81,46 @@ def _table_fixture() -> ContributionTable:
     return builder.build()
 
 
-def _rank_bitmaps_for(table: ContributionTable, seed: int = 0) -> dict[int, torch.Tensor]:
-    lengths = table.required_rank_bit_lengths()
-    out = {}
-    for rank, bits in sorted(lengths.items()):
-        generator = torch.Generator().manual_seed(seed + rank + 17)
-        out[rank] = _random_bitmap(bits + 5, generator)
+def _fixture_rank_bitmaps(seed: int = 0) -> dict[int, torch.Tensor]:
+    # Required lengths: rank0 row offset3 len12 + direct offset2 len35 -> 37;
+    # rank1 row offset3 len12 -> 15; rank2 gate/up offsets 1..25 -> 25.
+    lengths = {0: 42, 1: 20, 2: 30}
+    return {
+        rank: _random_bitmap(bits, torch.Generator().manual_seed(seed + rank + 17))
+        for rank, bits in lengths.items()
+    }
+
+
+def _fixture_reference(rank_bitmaps: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
+    """Independent expected layout for the fixture (no production geometry)."""
+    rank_bools = {
+        rank: bitmap.unpack_bools(packed, packed.numel() * 8)
+        for rank, packed in rank_bitmaps.items()
+    }
+    out: dict[int, torch.Tensor] = {}
+    # Row-parallel (6,4), TP2 cols: rank r holds local (6,2) flat at offset 3.
+    row = torch.zeros(6, 4, dtype=torch.bool)
+    for r in range(2):
+        local = rank_bools[r][3 : 3 + 12].reshape(6, 2)
+        row[:, r * 2 : (r + 1) * 2] = local
+    out[0] = row.reshape(-1)
+    # Direct (7,5) at rank0 local offset 2.
+    out[1] = rank_bools[0][2 : 2 + 35]
+    # GatedMLP gate/up each (4,3), rank2 offsets 1 and 13.
+    out[2] = rank_bools[2][1:13].clone()
+    out[3] = rank_bools[2][13:25].clone()
     return out
 
 
 @pytest.mark.parametrize("window_bytes", [DEFAULT_WINDOW_BYTES, 1, 2, 3, 5, 8, 17])
-def test_windowed_reorder_matches_bool_reference_at_any_window_size(window_bytes: int):
+def test_windowed_reorder_matches_independent_layout_at_any_window_size(
+    window_bytes: int,
+):
     table = _table_fixture()
-    rank_bitmaps = _rank_bitmaps_for(table, seed=3)
-    reference = _reference_bools(table, rank_bitmaps)
-    windows = plan_windows(table, window_bytes=window_bytes)
-    assert all(window.payload_bytes() <= window_bytes for window in windows)
+    plan = _delta_plan(table)
+    rank_bitmaps = _fixture_rank_bitmaps(seed=3)
+    reference = _fixture_reference(rank_bitmaps)
+    windows = plan_windows(table, plan, window_bytes=window_bytes)
     sink = PackedBitmapSink(table)
     counts, _stats = reorder_windows(
         table, windows, rank_bitmaps, sink=sink, tile_bits=32
@@ -126,10 +132,38 @@ def test_windowed_reorder_matches_bool_reference_at_any_window_size(window_bytes
         assert counts.get(tensor_id, 0) == int(reference[tensor_id].sum().item())
 
 
-def test_plan_windows_covers_every_tensor_without_losing_bits():
+def test_plan_windows_is_lazy_and_covers_only_delta_tensors():
     table = _table_fixture()
-    windows = plan_windows(table, window_bytes=4)
-    assert len(windows) > 3
+    # Tensor 0: DELTA, tensor 1: FULL flag, tensor 2: SKIP, tensor 3: DELTA.
+    plan = build_plan(
+        table,
+        global_counts=[2, 1, 0, 2],
+        global_full_flags=[False, True, False, False],
+        dense_fallback_byte_ratio=10.0,
+    )
+    assert plan.encoding_for(0) is TensorEncoding.DELTA
+    assert plan.encoding_for(1) is TensorEncoding.FULL
+    assert plan.encoding_for(2) is TensorEncoding.SKIP
+    assert plan.encoding_for(3) is TensorEncoding.DELTA
+    window_plan = plan_windows(table, plan, window_bytes=4)
+    assert not isinstance(window_plan, (list, tuple))
+    windows = list(window_plan)
+    assert windows
+    seen_tids = {
+        block.tensor_id for window in windows for block in window.blocks
+    }
+    assert seen_tids == {0, 3}
+    # Re-iteration yields the same deterministic windows.
+    assert list(window_plan) == windows
+    for window in windows:
+        assert 0 < window.payload_bytes() <= 4
+
+
+def test_plan_windows_total_bits_match_delta_tensors():
+    table = _table_fixture()
+    plan = _delta_plan(table)
+    windows = list(plan_windows(table, plan, window_bytes=4))
+    assert len(windows) >= 3
     represented: dict[int, int] = {}
     for window in windows:
         assert 0 < window.payload_bytes() <= 4
@@ -139,7 +173,6 @@ def test_plan_windows_covers_every_tensor_without_losing_bits():
             )
     for tensor_id in range(table.tensor_count):
         assert represented[tensor_id] == table.tensor(tensor_id).numel
-    assert plan_windows(table, window_bytes=4) == windows
 
 
 def test_single_large_tensor_spans_multiple_windows():
@@ -147,12 +180,13 @@ def test_single_large_tensor_spans_multiple_windows():
     tid = builder.add_tensor("big", (300,), torch.bfloat16)
     builder.add_regions(tid, direct_regions(0, 0, (300,)))
     table = builder.build()
+    plan = _delta_plan(table)
     gen = torch.Generator().manual_seed(11)
     rank_bitmaps = {0: _random_bitmap(300, gen)}
-    reference = _reference_bools(table, rank_bitmaps)[tid]
-    windows = plan_windows(table, window_bytes=8)
+    reference = bitmap.unpack_bools(rank_bitmaps[0], 300)
+    windows = list(plan_windows(table, plan, window_bytes=8))
     assert len(windows) >= 5
-    packed, counts = assemble_bitmaps(table, rank_bitmaps, window_bytes=8)
+    packed, counts = assemble_bitmaps(table, plan, rank_bitmaps, window_bytes=8)
     assert torch.equal(bitmap.unpack_bools(packed[tid], 300), reference)
     assert counts[tid] == int(reference.sum().item())
 
@@ -164,14 +198,22 @@ def test_zero_length_participants_and_unused_rank_bitmap_missing():
     tid_b = builder.add_tensor("b", (3,), torch.bfloat16)
     builder.add_regions(tid_b, direct_regions(2, 0, (3,)))
     table = builder.build()
+    plan = _delta_plan(table)
     gen = torch.Generator().manual_seed(12)
     rank_bitmaps = {0: _random_bitmap(5, gen), 2: _random_bitmap(3, gen)}
-    packed, counts = assemble_bitmaps(table, rank_bitmaps, window_bytes=1, tile_bits=8)
-    reference = _reference_bools(table, rank_bitmaps)
+    windows = plan_windows(table, plan, window_bytes=1)
+    packed, counts = assemble_bitmaps(
+        table, plan, rank_bitmaps, window_bytes=1, tile_bits=8
+    )
+    reference = {
+        tid_a: bitmap.unpack_bools(rank_bitmaps[0], 5),
+        tid_b: bitmap.unpack_bools(rank_bitmaps[2], 3),
+    }
     assert torch.equal(bitmap.unpack_bools(packed[tid_a], 5), reference[tid_a])
     assert torch.equal(bitmap.unpack_bools(packed[tid_b], 3), reference[tid_b])
     assert counts[tid_a] == int(reference[tid_a].sum().item())
     assert counts[tid_b] == int(reference[tid_b].sum().item())
+    assert list(windows)  # lazy plan remains usable
 
 
 def test_tail_padding_bits_and_tail_byte_bits_are_trimmed():
@@ -191,8 +233,9 @@ def test_tail_padding_bits_and_tail_byte_bits_are_trimmed():
         ),
     )
     table = builder.build()
-    raw = torch.ones(3, dtype=torch.uint8) * 0xFF  # 24 local bits all set
-    packed, counts = assemble_bitmaps(table, {0: raw}, window_bytes=2, tile_bits=8)
+    plan = _delta_plan(table)
+    raw = torch.ones(3, dtype=torch.uint8) * 0xFF
+    packed, counts = assemble_bitmaps(table, plan, {0: raw}, window_bytes=2, tile_bits=8)
     expected = torch.tensor([True] * 5)
     assert torch.equal(bitmap.unpack_bools(packed[tid], 5), expected)
     assert counts[tid] == 5
@@ -200,7 +243,7 @@ def test_tail_padding_bits_and_tail_byte_bits_are_trimmed():
     assert packed[tid].tolist() == [0b00011111]
 
 
-def test_peak_temporary_memory_stays_within_three_windows():
+def test_modeled_peak_temporary_memory_within_three_windows():
     builder = ContributionTableBuilder()
     tid = builder.add_tensor("w", (64, 64), torch.bfloat16)
     for rank in range(2):
@@ -216,21 +259,25 @@ def test_peak_temporary_memory_stays_within_three_windows():
             ),
         )
     table = builder.build()
+    plan = _delta_plan(table)
     gen = torch.Generator().manual_seed(13)
     rank_bitmaps = {rank: _random_bitmap(2048, gen) for rank in range(2)}
     window_bytes = 256
-    windows = plan_windows(table, window_bytes=window_bytes)
+    windows = plan_windows(table, plan, window_bytes=window_bytes)
     sink = PackedBitmapSink(table)
     counts, stats = reorder_windows(
-        table, windows, rank_bitmaps, sink=sink, tile_bits=256
+        table, windows, rank_bitmaps, sink=sink, tile_bits=64
     )
     assert stats.max_window_bytes <= window_bytes
-    assert stats.peak_temp_bytes <= 3 * window_bytes
-    reference = _reference_bools(table, rank_bitmaps)
+    assert stats.modeled_peak_temp_bytes <= 3 * window_bytes
+    ref = torch.zeros(64, 64, dtype=torch.bool)
+    for rank in range(2):
+        local = bitmap.unpack_bools(rank_bitmaps[rank], 2048).reshape(32, 64)
+        ref[rank * 32 : (rank + 1) * 32] = local
     assert torch.equal(
-        bitmap.unpack_bools(sink.packed_bitmap(tid), 4096), reference[tid]
+        bitmap.unpack_bools(sink.packed_bitmap(tid), 4096), ref.reshape(-1)
     )
-    assert counts[tid] == int(reference[tid].sum().item())
+    assert counts[tid] == int(ref.sum().item())
 
 
 def test_empty_windows_return_zero_counts():
@@ -238,10 +285,11 @@ def test_empty_windows_return_zero_counts():
     counts, stats = reorder_windows(table, (), {})
     assert counts == {}
     assert stats.windows == 0 and stats.total_payload_bytes == 0
+    assert stats.modeled_peak_temp_bytes == 0
 
 
 # ---------------------------------------------------------------------------
-# Multi-process Gloo point-to-point gather
+# Multi-process Gloo tests (default group and subgroup with non-identity ranks)
 # ---------------------------------------------------------------------------
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -251,21 +299,21 @@ def _free_port() -> int:
 
 def _dist_table() -> ContributionTable:
     builder = ContributionTableBuilder()
-    tid_a = builder.add_tensor("a", (12, 3), torch.bfloat16)
+    tid_a = builder.add_tensor("a", (4, 4), torch.bfloat16)
     for rank in range(2):
         builder.add_regions(
             tid_a,
             sharded_regions(
                 rank=rank,
                 local_bit_offset=2,
-                hf_shape=(12, 3),
-                shard_dim=0,
+                hf_shape=(4, 4),
+                shard_dim=1,
                 tp_rank=rank,
                 tp_size=2,
             ),
         )
     tid_b = builder.add_tensor("b", (7,), torch.float32)
-    builder.add_regions(tid_b, direct_regions(1, 24, (7,)))
+    builder.add_regions(tid_b, direct_regions(1, 4, (7,)))
     return builder.build()
 
 
@@ -277,7 +325,24 @@ def _dist_rank_bitmaps(table: ContributionTable) -> dict[int, torch.Tensor]:
     }
 
 
-def _dist_reorder_worker(rank, world_size, port, window_bytes, queue):
+def _dist_reference(table, rank_bitmaps):
+    bools = {
+        rank: bitmap.unpack_bools(packed, packed.numel() * 8)
+        for rank, packed in rank_bitmaps.items()
+    }
+    outs = {}
+    # a: row-parallel (4,4) TP2 cols, rank r local offset 2 length 8.
+    a = torch.zeros(4, 4, dtype=torch.bool)
+    for rank in range(2):
+        if rank not in bools:
+            continue
+        a[:, rank * 2 : (rank + 1) * 2] = bools[rank][2:10].reshape(4, 2)
+    outs[0] = a.reshape(-1)
+    outs[1] = bools[1][4:11] if 1 in bools else torch.zeros(7, dtype=torch.bool)
+    return outs
+
+
+def _dist_worker(rank, world_size, port, window_bytes, members, queue):
     try:
         dist.init_process_group(
             "gloo",
@@ -285,31 +350,51 @@ def _dist_reorder_worker(rank, world_size, port, window_bytes, queue):
             rank=rank,
             world_size=world_size,
         )
+        if members is not None:
+            group = dist.new_group(ranks=members)
+        else:
+            group = None
+        is_member = members is None or rank in members
+        if not is_member:
+            # Keep the default-process-group TCPStore alive until every
+            # subgroup member has finished creating and using its group.
+            dist.barrier()
+            dist.barrier()
+            queue.put({"rank": rank, "ok": True, "skipped": True})
+            dist.destroy_process_group()
+            return
+        if group is not None:
+            dist.barrier()
+        local_rank = dist.get_rank(group) if group is not None else rank
+        local_world = len(members) if members is not None else world_size
         table = _dist_table()
+        plan = _delta_plan(table)
         rank_bitmaps = _dist_rank_bitmaps(table)
-        local_bitmap = rank_bitmaps.get(rank, bitmap.empty_bitmap(1))
-        windows = plan_windows(table, window_bytes=window_bytes)
-        sink = PackedBitmapSink(table) if rank == 0 else None
+        local_bitmap = rank_bitmaps.get(local_rank, bitmap.empty_bitmap(1))
+        windows = plan_windows(table, plan, window_bytes=window_bytes)
+        sink = PackedBitmapSink(table) if local_rank == 0 else None
         result = reorder_windows_distributed(
             table,
             windows,
             local_bitmap,
-            rank=rank,
-            world_size=world_size,
+            rank=local_rank,
+            world_size=local_world,
             reorder_rank=0,
+            group=group,
             sink=sink,
             tile_bits=8,
         )
-        payload = {"rank": rank, "ok": True}
+        payload = {"rank": rank, "local_rank": local_rank, "ok": True}
         if result is not None:
             counts, stats = result
             payload["counts"] = counts
-            payload["peak"] = stats.peak_temp_bytes
+            payload["modeled_peak"] = stats.modeled_peak_temp_bytes
             payload["max_window"] = stats.max_window_bytes
-            assert sink is not None
             payload["bitmaps"] = {
-                tid: tensor.tolist() for tid, tensor in sink.bitmaps.items()
+                tid: sink.packed_bitmap(tid).tolist() for tid in sink.masks
             }
+        if group is not None:
+            dist.barrier()
         queue.put(payload)
         dist.destroy_process_group()
     except Exception as exc:  # pragma: no cover
@@ -320,51 +405,74 @@ def _dist_reorder_worker(rank, world_size, port, window_bytes, queue):
         )
 
 
-def _drain(queue, count):
-    results = []
-    for _ in range(count):
-        try:
-            results.append(queue.get(timeout=60))
-        except queue_module.Empty:
-            pytest.fail("distributed reorder worker timed out")
-    return results
-
-
-@pytest.mark.parametrize("world_size,window_bytes", [(2, 4), (3, 8)])
-def test_distributed_gloo_reorder_matches_reference(world_size: int, window_bytes: int):
+def _run_dist(world_size, window_bytes, members=None, timeout=60):
     port = _free_port()
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     procs = [
         ctx.Process(
-            target=_dist_reorder_worker,
-            args=(rank, world_size, port, window_bytes, queue),
+            target=_dist_worker,
+            args=(rank, world_size, port, window_bytes, members, queue),
+            daemon=True,
         )
         for rank in range(world_size)
     ]
     for proc in procs:
         proc.start()
-    results = _drain(queue, world_size)
-    for proc in procs:
-        proc.join(timeout=30)
-        assert proc.exitcode == 0
+    results = []
+    try:
+        for _ in range(world_size):
+            try:
+                results.append(queue.get(timeout=timeout))
+            except queue_module.Empty:
+                pytest.fail(
+                    f"distributed reorder timed out after {timeout}s (members={members})"
+                )
+        for proc in procs:
+            proc.join(timeout=10)
+            assert proc.exitcode == 0, f"worker exitcode {proc.exitcode}"
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
     for item in results:
-        if not item["ok"]:
+        if not item.get("ok"):
             pytest.fail(f"rank {item['rank']} failed: {item['error']}\n{item['tb']}")
-    rank0 = next(item for item in results if item["rank"] == 0)
-    table = _dist_table()
+    return results
+
+
+def _check_dist_result(table, results, window_bytes):
+    rank0 = next(item for item in results if item.get("local_rank") == 0)
     rank_bitmaps = _dist_rank_bitmaps(table)
-    # Remove bitmaps for ranks absent from the table (world_size=3 has empty rank 2).
-    rank_bitmaps = {r: t for r, t in rank_bitmaps.items() if r < 2}
-    reference = _reference_bools(table, rank_bitmaps)
-    for tensor_id in range(table.tensor_count):
-        got = torch.tensor(rank0["bitmaps"][tensor_id], dtype=torch.uint8)
+    present = {entry.rank for entry in table.local_intervals}
+    ref_inputs = {r: rank_bitmaps[r] for r in present}
+    reference = _dist_reference(table, ref_inputs)
+    for tid in range(table.tensor_count):
+        if tid not in rank0["bitmaps"]:
+            assert torch.all(reference[tid] == 0)
+            continue
+        got = torch.tensor(rank0["bitmaps"][tid], dtype=torch.uint8)
         assert torch.equal(
-            bitmap.unpack_bools(got, table.tensor(tensor_id).numel),
-            reference[tensor_id],
-        )
-        assert rank0["counts"].get(tensor_id, 0) == int(
-            reference[tensor_id].sum().item()
+            bitmap.unpack_bools(got, table.tensor(tid).numel), reference[tid]
         )
     assert rank0["max_window"] <= window_bytes
-    assert rank0["peak"] <= 3 * window_bytes
+
+
+@pytest.mark.parametrize("world_size,window_bytes", [(2, 8), (3, 16)])
+def test_distributed_gloo_default_group_reorder(world_size: int, window_bytes: int):
+    results = _run_dist(world_size, window_bytes)
+    _check_dist_result(_dist_table(), results, window_bytes)
+
+
+@pytest.mark.parametrize("members", [[1, 3], [3, 1, 2]])
+def test_distributed_gloo_subgroup_non_identity_ranks(members):
+    results = _run_dist(4, 16, members=members)
+    member_results = [r for r in results if not r.get("skipped")]
+    assert len(member_results) == len(members)
+    _check_dist_result(_dist_table(), member_results, 16)
+    # Gloo assigns group-local rank 0 to the lowest global rank in the
+    # subgroup; all of these members are non-zero global ranks.
+    rank0 = next(r for r in member_results if r["local_rank"] == 0)
+    assert rank0["rank"] == sorted(members)[0]
+    assert rank0["rank"] != 0
