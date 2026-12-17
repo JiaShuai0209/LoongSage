@@ -366,6 +366,32 @@ def _copy_packed_range(
         done += chunk
 
 
+class _DeviceCounts:
+    """Accumulate per-tensor changed counts on device; sync once."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._values: dict[int, torch.Tensor] = {}
+
+    def add(self, tensor_id: int, value: torch.Tensor) -> None:
+        value = value.to(device=self.device, dtype=torch.int64)
+        current = self._values.get(tensor_id)
+        if current is None:
+            self._values[tensor_id] = value.clone()
+        else:
+            self._values[tensor_id] = current + value
+
+    def sync_into(self, out: dict[int, int]) -> None:
+        if not self._values:
+            return
+        tensor_ids = sorted(self._values)
+        stacked = torch.stack([self._values[tid] for tid in tensor_ids])
+        values = stacked.cpu().tolist()
+        for tensor_id, value in zip(tensor_ids, values):
+            out[tensor_id] = out.get(tensor_id, 0) + int(value)
+        self._values.clear()
+
+
 def _process_window_boxes(
     window: Window,
     rank: int,
@@ -373,7 +399,7 @@ def _process_window_boxes(
     sink,
     tile_bits: int,
     tracker: _TempTracker,
-    counts: dict[int, int],
+    counts: _DeviceCounts,
 ) -> None:
     cursor = 0
     for box in window.blocks:
@@ -400,9 +426,10 @@ def _process_window_boxes(
                     packed = bitmap.extract_bits(
                         buffer, cursor + done + piece_offset, piece_bits
                     )
-                    counts[box.tensor_id] = counts.get(
-                        box.tensor_id, 0
-                    ) + bitmap.popcount(packed, piece_bits)
+                    counts.add(
+                        box.tensor_id,
+                        bitmap.popcount_device(packed, piece_bits),
+                    )
                     values = bitmap.unpack_bools(packed, piece_bits)
                     sink.write_box(
                         box.tensor_id,
@@ -435,6 +462,10 @@ def reorder_windows(
         device = next(iter(rank_bitmaps.values())).device if rank_bitmaps else None
         sink = PackedBitmapSink(table, device=device)
     tracker = _TempTracker()
+    device = (
+        next(iter(rank_bitmaps.values())).device if rank_bitmaps else torch.device("cpu")
+    )
+    count_acc = _DeviceCounts(device)
     counts: dict[int, int] = {}
     total_payload = 0
     max_window_bytes = 0
@@ -454,10 +485,11 @@ def reorder_windows(
             )
             try:
                 _process_window_boxes(
-                    window, rank, buffer, sink, tile_bits, tracker, counts
+                    window, rank, buffer, sink, tile_bits, tracker, count_acc
                 )
             finally:
                 tracker.release(buffer.numel())
+    count_acc.sync_into(counts)
     stats = ReorderStats(
         windows=window_count,
         total_payload_bytes=total_payload,
@@ -534,6 +566,7 @@ class WindowReorderSession:
         self.tile_bits = tile_bits
         self.device = device
         self._tracker = _TempTracker()
+        self._device_counts = _DeviceCounts(device)
         self.counts: dict[int, int] = {}
         self.total_payload_bytes = 0
         self.max_window_bytes = 0
@@ -614,7 +647,7 @@ class WindowReorderSession:
                     self.sink,
                     self.tile_bits,
                     tracker,
-                    self.counts,
+                    self._device_counts,
                 )
             finally:
                 tracker.release(buffer.numel())
@@ -626,6 +659,7 @@ class WindowReorderSession:
             self._finished = True
         if self.rank != self.reorder_rank:
             return None
+        self._device_counts.sync_into(self.counts)
         stats = ReorderStats(
             windows=self.windows,
             total_payload_bytes=self.total_payload_bytes,

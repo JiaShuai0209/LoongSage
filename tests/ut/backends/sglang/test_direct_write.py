@@ -6,10 +6,13 @@ import pytest
 import torch
 
 from coda.backends.sglang import channel_loader
+from coda.backends.sglang import direct_write
 from coda.backends.sglang.direct_write import (
     ApplyResult,
     LayoutError,
     ProtocolError,
+    Recording,
+    SliceTarget,
     StreamError,
     apply_stream,
     audit_model,
@@ -31,11 +34,13 @@ from coda.transfer_mesh.protocol import (
 )
 from coda.transfer_mesh.topology import RankInfo
 from tests.ut.backends.sglang._fake_sglang_model import (
+    EMBED_HIDDEN,
     EMBED_PADDED,
     EMBED_VOCAB,
     MANIFEST_ENTRIES,
     STATIC_EXCLUDED,
     FakeSGLangModel,
+    FakeSGLangModelV4,
     clone_sources,
     make_fake_sources,
     sources_to_dict,
@@ -43,7 +48,7 @@ from tests.ut.backends.sglang._fake_sglang_model import (
 
 
 def _record(model=None, seed=0):
-    model = model or FakeSGLangModel(tp_rank=0, tp_size=2)
+    model = model or FakeSGLangModelV4(tp_rank=0, tp_size=2)
     sources = make_fake_sources(seed)
     recording = record_full_load(
         model,
@@ -53,7 +58,6 @@ def _record(model=None, seed=0):
         static_excluded=STATIC_EXCLUDED,
         expected_device="cpu",
     )
-    model.post_load_weights()
     return model, sources, recording
 
 
@@ -209,15 +213,15 @@ def _assert_states_bitwise_equal(a, b):
 
 
 def _full_reference(new_sources, tp_rank=0, tp_size=2):
-    model = FakeSGLangModel(tp_rank=tp_rank, tp_size=tp_size)
+    model = FakeSGLangModelV4(tp_rank=tp_rank, tp_size=tp_size)
     model.load_weights(new_sources)
-    model.post_load_weights()
     return model
 
 
 def test_full_recording_then_delta_apply_matches_full_reload_bitwise():
     model, old_sources, recording = _record()
     assert recording.coverage_ok, recording.invalid_reasons
+    assert recording.load_calls_post_load is True
     assert set(recording.targets_by_param) == {
         "col.weight",
         "row.weight",
@@ -360,7 +364,6 @@ def test_audit_reports_first_mismatching_parameter_and_offset():
 
     def full_loader(target):
         target.load_weights(new_sources)
-        target.post_load_weights()
 
     result = audit_model(model, full_loader)
     assert result.ok is False
@@ -441,6 +444,60 @@ def test_payload_and_end_same_frame_and_early_loader_return_raises():
     assert model2.post_load_calls == before_post
 
 
+def _full_frames(sources, *, table_epoch, attempt_id):
+    payload_parts = []
+    specs = []
+    cursor = 0
+    for entry in MANIFEST_ENTRIES:
+        tensor = sources_to_dict(sources)[entry.hf_name]
+        raw = tensor.reshape(-1).contiguous().view(torch.uint8)
+        payload_parts.append(raw)
+        numel = tensor.numel()
+        specs.append(
+            TensorSpec(
+                name=entry.hf_name,
+                shape=entry.shape,
+                offset=cursor,
+                dtype=entry.dtype,
+                tensor_id=entry.tensor_id,
+                encoding=TensorEncoding.FULL,
+                bit_length=numel,
+                value_count=numel,
+                bitmap_offset=cursor,
+                value_offset=cursor,
+            )
+        )
+        cursor += raw.numel()
+    payload = torch.cat(payload_parts)
+    data_meta = MetaFrame(
+        is_end=False,
+        tensor_specs=specs,
+        payload_numel=payload.numel(),
+        protocol_version=PROTOCOL_VERSION,
+        sync_mode=SyncMode.FULL,
+        table_epoch=table_epoch,
+        attempt_id=attempt_id,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        bucket_seq=0,
+    )
+    end_meta = MetaFrame(
+        is_end=True,
+        tensor_specs=[],
+        payload_numel=0,
+        protocol_version=PROTOCOL_VERSION,
+        sync_mode=SyncMode.FULL,
+        table_epoch=table_epoch,
+        attempt_id=attempt_id,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        bucket_seq=1,
+    )
+    return [(payload, data_meta), (torch.empty(0, dtype=torch.uint8), end_meta)]
+
+
 def test_channel_loader_full_recording_then_delta_round():
     old_sources = make_fake_sources(0)
     new_sources = clone_sources(old_sources)
@@ -453,8 +510,10 @@ def test_channel_loader_full_recording_then_delta_round():
             self.control = control
             self.full_items = full_items or []
             self.frames = frames or []
+            self.receive_kwargs = []
 
         def receive_round_control(self, **kwargs):
+            self.receive_kwargs.append(kwargs)
             return self.control
 
         def get_iterator(self):
@@ -463,7 +522,7 @@ def test_channel_loader_full_recording_then_delta_round():
         def iter_frames(self, **kwargs):
             yield from self.frames
 
-    model = FakeSGLangModel(tp_rank=0, tp_size=2)
+    model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
     full_control = RoundControl(
         sync_mode=SyncMode.FULL,
         protocol_version=PROTOCOL_VERSION,
@@ -471,6 +530,7 @@ def test_channel_loader_full_recording_then_delta_round():
         attempt_id=1,
         base_version=0,
         target_version=0,
+        group_epoch=0,
         manifest=manifest,
         manifest_digest=digest,
     )
@@ -479,16 +539,24 @@ def test_channel_loader_full_recording_then_delta_round():
         world_size=1,
         train_world_size=1,
         protocol_version=PROTOCOL_VERSION,
+        delta_enabled=True,
         table_epoch=9,
+        attempt_id=1,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
         sync_mode=SyncMode.FULL,
     )
-    channel_loader.load_full_round(
-        model, _FakeChannel(full_control, old_sources), full_meta
-    )
+    full_frames = _full_frames(old_sources, table_epoch=9, attempt_id=1)
+    full_channel = _FakeChannel(full_control, frames=full_frames)
+    channel_loader.load_full_round(model, full_channel, full_meta)
+    assert full_channel.receive_kwargs[0]["expected_attempt_id"] == 1
+    assert full_channel.receive_kwargs[0]["expected_base_version"] == 0
+    assert full_channel.receive_kwargs[0]["expected_target_version"] == 0
+    assert full_channel.receive_kwargs[0]["expected_group_epoch"] == 0
     recording = getattr(model, "_coda_delta_recording", None)
     assert recording is not None
     assert recording.coverage_ok, recording.invalid_reasons
-    model.post_load_weights()
 
     encodings = (TensorEncoding.DELTA,) + tuple(
         TensorEncoding.SKIP for _ in MANIFEST_ENTRIES[1:]
@@ -501,6 +569,7 @@ def test_channel_loader_full_recording_then_delta_round():
         attempt_id=2,
         base_version=0,
         target_version=1,
+        group_epoch=0,
         manifest=manifest,
         manifest_digest=digest,
         plan=bytes(int(enc.value) for enc in encodings),
@@ -511,14 +580,21 @@ def test_channel_loader_full_recording_then_delta_round():
         world_size=1,
         train_world_size=1,
         protocol_version=PROTOCOL_VERSION,
+        delta_enabled=True,
         table_epoch=9,
         attempt_id=2,
+        base_version=0,
+        target_version=1,
+        group_epoch=0,
         sync_mode=SyncMode.DELTA,
     )
     before_post = model.post_load_calls
-    result = channel_loader.load_delta_round(
-        model, _FakeChannel(delta_control, frames=frames), delta_meta
-    )
+    delta_channel = _FakeChannel(delta_control, frames=frames)
+    result = channel_loader.load_delta_round(model, delta_channel, delta_meta)
+    assert delta_channel.receive_kwargs[0]["expected_attempt_id"] == 2
+    assert delta_channel.receive_kwargs[0]["expected_base_version"] == 0
+    assert delta_channel.receive_kwargs[0]["expected_target_version"] == 1
+    assert delta_channel.receive_kwargs[0]["expected_group_epoch"] == 0
     assert result.post_load_weights_called is True
     assert model.post_load_calls == before_post + 1
     reference = _full_reference(new_sources)
@@ -529,4 +605,378 @@ def test_audit_frequency_helper():
     assert should_run_audit(1, 0)
     assert not should_run_audit(2, 3)
     assert not should_run_audit(0, 0)
+
+class _BigModel(torch.nn.Module):
+    N = 2_000_000
+
+    def __init__(self, mode):
+        super().__init__()
+        self.big = _BigHolder()
+        self.big.weight = torch.nn.Parameter(torch.zeros(self.N, dtype=torch.float32))
+        self.mode = mode
+
+    def load_weights(self, weights):
+        with torch.no_grad():
+            for name, tensor in weights:
+                if name != "big.weight":
+                    raise KeyError(name)
+                if self.mode == "full":
+                    self.big.weight.copy_(tensor)
+                elif self.mode == "overlap_gap":
+                    self.big.weight[0:1_000_000].copy_(tensor[0:1_000_000])
+                    self.big.weight[500_000:1_500_000].copy_(tensor[500_000:1_500_000])
+                elif self.mode == "partial_fill":
+                    self.big.weight[0:1_000_000].copy_(tensor[0:1_000_000])
+                    self.big.weight[1_000_000:].fill_(0.0)
+                else:
+                    raise ValueError(self.mode)
+
+
+class _BigHolder(torch.nn.Module):
+    pass
+
+
+def _big_manifest():
+    return [ManifestEntry(0, "big.weight", (_BigModel.N,), "torch.float32")]
+
+
+def test_exact_box_validation_large_param_normal_partial_and_overlap_gap():
+    source = torch.randn(_BigModel.N, dtype=torch.float32)
+    manifest = _big_manifest()
+    # Normal path for a >1M-element parameter.
+    model = _BigModel("full")
+    rec = record_full_load(
+        model,
+        [("big.weight", source)],
+        manifest=manifest,
+        table_epoch=1,
+        expected_device="cpu",
+    )
+    assert rec.coverage_ok, rec.invalid_reasons
+    assert "big.weight" in rec.targets_by_param
+    assert "big.weight" not in rec.non_direct_names
+    # Partial copy + legal padding fill: source coverage is still computed
+    # exactly above 1M elements, and the parameter remains direct-writable.
+    model2 = _BigModel("partial_fill")
+    rec2 = record_full_load(
+        model2,
+        [("big.weight", source)],
+        manifest=manifest,
+        table_epoch=1,
+        expected_device="cpu",
+    )
+    assert "big.weight" in rec2.targets_by_param
+    assert rec2.unconsumed_source_elements.get("big.weight") == 1_000_000
+    # Overlap + equal-sized gap preserves total volume but must be rejected.
+    model3 = _BigModel("overlap_gap")
+    rec3 = record_full_load(
+        model3,
+        [("big.weight", source)],
+        manifest=manifest,
+        table_epoch=1,
+        expected_device="cpu",
+    )
+    assert "big.weight" not in rec3.targets_by_param
+    assert "big.weight" in rec3.non_direct_names
+    assert any("overlapping" in reason or "covered" in reason for reason in rec3.invalid_reasons)
+
+
+def test_storage_address_reuse_does_not_become_affine_source(monkeypatch):
+    model = FakeSGLangModel(tp_rank=0, tp_size=2)
+    manifest = [MANIFEST_ENTRIES[0]]  # col.weight, shape (4,4)
+    recorder = direct_write.LoadRecorder(
+        model, manifest, table_epoch=1, expected_device="cpu"
+    )
+    source = torch.randn(4, 4, dtype=torch.float32)
+    recorder.observe_source("col.weight", source)
+    stale_key = direct_write._storage_key(source)
+    assert recorder._source_refs[stale_key]() is source
+    del source
+    import gc
+
+    gc.collect()
+    assert recorder._source_refs[stale_key]() is None
+
+    derived = torch.randn(4, 2, dtype=torch.float32)
+    real_storage_key = direct_write._storage_key
+
+    def fake_storage_key(tensor):
+        if tensor is derived:
+            return stale_key
+        return real_storage_key(tensor)
+
+    monkeypatch.setattr(direct_write, "_storage_key", fake_storage_key)
+    with recorder:
+        with torch.no_grad():
+            model.col.weight.copy_(derived)
+    rec = recorder.finish()
+    assert rec.slice_targets == ()
+    assert "col.weight" not in rec.targets_by_param
+
+
+def test_map_changed_indices_temporaries_follow_input_device(monkeypatch):
+    target = SliceTarget(
+        tensor_id=0,
+        source_name="w",
+        src_root_shape=(4, 4),
+        src_starts=(0, 0),
+        src_view_shape=(4, 2),
+        axis_map=(0, 1),
+        param_name="p",
+        dst_base=0,
+        dst_strides=(2, 1),
+        dtype=torch.float32,
+        param_storage_ptr=123,
+        layout_epoch=1,
+    )
+    devices = []
+    orig_ones = torch.ones
+    orig_full = torch.full
+
+    def checked_ones(*args, **kwargs):
+        assert kwargs.get("device") is not None
+        devices.append(kwargs["device"])
+        return orig_ones(*args, **kwargs)
+
+    def checked_full(*args, **kwargs):
+        assert kwargs.get("device") is not None
+        devices.append(kwargs["device"])
+        return orig_full(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "ones", checked_ones)
+    monkeypatch.setattr(torch, "full", checked_full)
+    indices = torch.tensor([1, 5, 9], dtype=torch.int64)
+    dst, pos = direct_write._map_changed_indices(target, indices)
+    assert dst.device == indices.device and pos.device == indices.device
+    empty_indices = torch.empty(0, dtype=torch.int64)
+    dst0, pos0 = direct_write._map_changed_indices(target, empty_indices)
+    assert dst0.device == empty_indices.device and pos0.device == empty_indices.device
+    assert devices
+
+
+def test_post_load_called_exactly_once_for_self_calling_and_plain_models():
+    # V4-style model: load_weights self-calls post_load_weights.
+    model, old_sources, recording = _record()
+    assert recording.load_calls_post_load is True
+    assert model.post_load_calls == 1  # called inside load_weights during recording
+    new_sources = clone_sources(old_sources)
+    new_map = sources_to_dict(new_sources)
+    new_map["col.weight"][0, 0] += 4.0
+    new_map["rewrite.weight"][0, 0] += 6.0
+    mixed_enc = (
+        TensorEncoding.DELTA,  # col
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.FULL,  # rewrite
+    )
+    frames = _build_frames(old_sources, new_sources, mixed_enc, recording.table_epoch)
+    control = _control_for(recording, mixed_enc)
+    before_load = model.load_weights_calls
+    before_post = model.post_load_calls
+    result = apply_stream(
+        model, frames, recording, control=control, expected_device="cpu"
+    )
+    assert model.load_weights_calls == before_load + 1
+    assert model.post_load_calls == before_post + 1  # once inside load_weights only
+    assert result.post_load_weights_calls == 1
+    _assert_states_bitwise_equal(model, _full_reference(new_sources))
+
+    # V4-style pure direct: manual single post_load call.
+    model2, old2, recording2 = _record()
+    new2 = clone_sources(old2)
+    sources_to_dict(new2)["col.weight"][0, 0] += 4.0
+    direct_enc = (TensorEncoding.DELTA,) + tuple(
+        TensorEncoding.SKIP for _ in MANIFEST_ENTRIES[1:]
+    )
+    frames2 = _build_frames(old2, new2, direct_enc, recording2.table_epoch)
+    control2 = _control_for(recording2, direct_enc)
+    before_load2 = model2.load_weights_calls
+    before_post2 = model2.post_load_calls
+    result2 = apply_stream(
+        model2, frames2, recording2, control=control2, expected_device="cpu"
+    )
+    assert model2.load_weights_calls == before_load2
+    assert model2.post_load_calls == before_post2 + 1
+    assert result2.post_load_weights_calls == 1
+    _assert_states_bitwise_equal(model2, _full_reference(new2))
+
+    # Plain model (no self-call): neither path adds post_load_weights calls.
+    plain = FakeSGLangModel(tp_rank=0, tp_size=2)
+    plain_recording = record_full_load(
+        plain,
+        old2,
+        manifest=MANIFEST_ENTRIES,
+        table_epoch=7,
+        static_excluded=STATIC_EXCLUDED,
+        expected_device="cpu",
+    )
+    assert plain_recording.load_calls_post_load is False
+    assert plain.post_load_calls == 0
+    frames3 = _build_frames(old2, new2, direct_enc, plain_recording.table_epoch)
+    control3 = _control_for(plain_recording, direct_enc)
+    result3 = apply_stream(
+        plain, frames3, plain_recording, control=control3, expected_device="cpu"
+    )
+    assert plain.post_load_calls == 0
+    assert result3.post_load_weights_calls == 0
+
+
+def test_delta_disabled_full_round_uses_original_path_without_control_or_recording():
+    class _NoControlChannel:
+        def __init__(self, items):
+            self.items = items
+            self.control_calls = 0
+
+        def receive_round_control(self, **kwargs):
+            self.control_calls += 1
+            raise AssertionError("must not receive control when delta disabled")
+
+        def get_iterator(self):
+            yield from self.items
+
+    sources = make_fake_sources(0)
+    model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
+    channel = _NoControlChannel(sources)
+    meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=1,
+        train_world_size=1,
+        protocol_version=PROTOCOL_VERSION,
+        delta_enabled=False,
+        table_epoch=4,
+        sync_mode=SyncMode.FULL,
+    )
+    channel_loader.load_full_round(model, channel, meta)
+    assert channel.control_calls == 0
+    assert model.load_weights_calls == 1
+    assert model.post_load_calls == 1
+    assert getattr(model, "_coda_delta_recording", None) is None
+
+def test_audit_host_snapshot_budget_check():
+    model, old_sources, _recording = _record()
+    required = direct_write.model_state_bytes(model)
+    assert required > 0
+    with pytest.raises(direct_write.DirectWriteError, match="snapshot"):
+        audit_model(
+            model,
+            lambda target: None,
+            max_snapshot_bytes=required - 1,
+        )
+
+def test_tiled_delta_unpack_matches_full_order_and_is_bounded():
+    mask = torch.zeros(11, dtype=torch.bool)
+    mask[[1, 4, 8, 10]] = True
+    packed = bitmap.pack_bools(mask)
+    values = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
+    indices = []
+    collected = []
+    for tile_indices, tile_values in direct_write._iter_delta_tiles(
+        packed, 11, values, tile_bits=3
+    ):
+        assert tile_indices.numel() == tile_values.numel()
+        indices.append(tile_indices)
+        collected.append(tile_values)
+    assert torch.equal(torch.cat(indices), torch.tensor([1, 4, 8, 10]))
+    assert torch.equal(torch.cat(collected), values)
+
+def test_apply_rejects_short_bit_length_spec_before_any_write():
+    model, old_sources, recording = _record()
+    before = model.col.weight.detach().clone()
+    before_post = model.post_load_calls
+    packed = torch.tensor([1], dtype=torch.uint8)  # one bit set, bit_length 8
+    value_raw = torch.tensor([123.0], dtype=torch.float32).view(torch.uint8)
+    payload = torch.cat([packed, value_raw])
+    spec = TensorSpec(
+        name="col.weight",
+        shape=(4, 4),
+        offset=0,
+        dtype="torch.float32",
+        tensor_id=0,
+        encoding=TensorEncoding.DELTA,
+        bit_length=8,  # manifest N is 16
+        value_count=1,
+        bitmap_offset=0,
+        value_offset=1,
+    )
+    meta = MetaFrame(
+        is_end=True,
+        tensor_specs=[spec],
+        payload_numel=payload.numel(),
+        protocol_version=2,
+        sync_mode=SyncMode.DELTA,
+        table_epoch=recording.table_epoch,
+        attempt_id=1,
+        base_version=0,
+        target_version=1,
+        bucket_seq=0,
+    )
+    encodings = (TensorEncoding.DELTA,) + tuple(
+        TensorEncoding.SKIP for _ in MANIFEST_ENTRIES[1:]
+    )
+    control = _control_for(recording, encodings)
+    with pytest.raises(ProtocolError, match="bit_length"):
+        apply_stream(
+            model,
+            [(payload, meta)],
+            recording,
+            control=control,
+            expected_device="cpu",
+        )
+    assert torch.equal(model.col.weight, before)
+    assert model.post_load_calls == before_post
+
+
+def test_full_round_missing_end_frame_does_not_replace_recording():
+    old_sources = make_fake_sources(0)
+    manifest = list(MANIFEST_ENTRIES)
+    digest = manifest_digest(manifest)
+    control = RoundControl(
+        sync_mode=SyncMode.FULL,
+        protocol_version=PROTOCOL_VERSION,
+        table_epoch=9,
+        attempt_id=1,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        manifest=manifest,
+        manifest_digest=digest,
+    )
+
+    class _Channel:
+        def receive_round_control(self, **kwargs):
+            return control
+
+        def iter_frames(self, **kwargs):
+            # data frame only, no end frame
+            yield from _full_frames(old_sources, table_epoch=9, attempt_id=1)[:-1]
+
+    model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
+    meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=1,
+        train_world_size=1,
+        protocol_version=PROTOCOL_VERSION,
+        delta_enabled=True,
+        table_epoch=9,
+        attempt_id=1,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        sync_mode=SyncMode.FULL,
+    )
+    with pytest.raises(ProtocolError):
+        channel_loader.load_full_round(model, _Channel(), meta)
+    assert getattr(model, "_coda_delta_recording", None) is None
+
+
+def test_normalize_device_resolves_cuda_index(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert direct_write.normalize_device("cuda") == torch.device("cuda:3")
+    assert direct_write.normalize_device("cuda:1") == torch.device("cuda:1")
+    assert channel_loader.default_expected_device() == torch.device("cuda:3")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert channel_loader.default_expected_device() == torch.device("cpu")
 

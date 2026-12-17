@@ -62,10 +62,10 @@ class ManifestEntry:
 def manifest_digest(entries) -> str:
     """Deterministic digest of the ordered output manifest."""
     digest = hashlib.sha256()
-    normalized = sorted(
-        (ManifestEntry(int(e.tensor_id), str(e.hf_name), tuple(int(d) for d in e.shape), str(e.dtype)) for e in entries),
-        key=lambda entry: entry.tensor_id,
-    )
+    normalized = [
+        ManifestEntry(int(e.tensor_id), str(e.hf_name), tuple(int(d) for d in e.shape), str(e.dtype))
+        for e in entries
+    ]
     for entry in normalized:
         name = entry.hf_name.encode("utf-8")
         dtype = entry.dtype.encode("utf-8")
@@ -90,6 +90,7 @@ class RoundControl:
 
     sync_mode: SyncMode = SyncMode.FULL
     protocol_version: int = PROTOCOL_VERSION
+    delta_enabled: bool = True
     table_epoch: int = 0
     attempt_id: int = 0
     base_version: int = 0
@@ -106,10 +107,35 @@ class RoundControl:
             self.manifest = list(self.manifest)
         if isinstance(self.plan, (bytearray, memoryview)):
             self.plan = bytes(self.plan)
-        if self.sync_mode is SyncMode.DELTA and not supports_delta(self.protocol_version):
-            raise ProtocolVersionError(
-                f"protocol_version {self.protocol_version} cannot carry DELTA plans"
-            )
+        if self.sync_mode is SyncMode.DELTA:
+            if not self.delta_enabled:
+                raise ProtocolError("DELTA control frame requires delta_enabled=True")
+            if not supports_delta(self.protocol_version):
+                raise ProtocolVersionError(
+                    f"protocol_version {self.protocol_version} cannot carry DELTA plans"
+                )
+            if self.tensor_count < 0:
+                raise ProtocolError("negative tensor_count")
+            if self.plan:
+                if self.tensor_count and len(self.plan) != self.tensor_count:
+                    raise ProtocolError(
+                        f"plan length {len(self.plan)} != tensor_count {self.tensor_count}"
+                    )
+                if not self.tensor_count:
+                    self.tensor_count = len(self.plan)
+                for value in self.plan:
+                    if int(value) > int(TensorEncoding.FULL.value):
+                        raise ProtocolError(f"invalid plan encoding value {value}")
+            elif self.tensor_count:
+                raise ProtocolError("DELTA control is missing plan bytes")
+        elif self.manifest:
+            if self.tensor_count and self.tensor_count != len(self.manifest):
+                raise ProtocolError(
+                    f"manifest length {len(self.manifest)} != tensor_count "
+                    f"{self.tensor_count}"
+                )
+            if not self.tensor_count:
+                self.tensor_count = len(self.manifest)
 
     def plan_encodings(self) -> tuple[TensorEncoding, ...]:
         if not self.plan:
@@ -200,6 +226,8 @@ class MetaFrame:
     target_version: int = 0
     group_epoch: int = 0
     bucket_seq: int = 0
+    aborted: bool = False
+    abort_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.protocol_version is None:
@@ -219,6 +247,8 @@ class MetaFrame:
             "target_version": 0,
             "group_epoch": 0,
             "bucket_seq": 0,
+            "aborted": False,
+            "abort_reason": "",
         }
         for key, value in defaults.items():
             self.__dict__.setdefault(key, value)
@@ -246,6 +276,9 @@ def validate_frame_meta(
     expected_table_epoch: int | None = None,
     expected_sync_mode: SyncMode | str | None = None,
     expected_protocol_version: int | None = None,
+    expected_base_version: int | None = None,
+    expected_target_version: int | None = None,
+    expected_group_epoch: int | None = None,
 ) -> None:
     if expected_attempt_id is not None and meta.attempt_id != expected_attempt_id:
         raise StaleAttemptError(
@@ -266,9 +299,168 @@ def validate_frame_meta(
             f"protocol_version mismatch: frame {meta.protocol_version}, "
             f"expected {expected_protocol_version}"
         )
+    if expected_base_version is not None and meta.base_version != expected_base_version:
+        raise ProtocolError(
+            f"base_version mismatch: frame {meta.base_version}, expected "
+            f"{expected_base_version}"
+        )
+    if expected_target_version is not None and meta.target_version != expected_target_version:
+        raise ProtocolError(
+            f"target_version mismatch: frame {meta.target_version}, expected "
+            f"{expected_target_version}"
+        )
+    if expected_group_epoch is not None and meta.group_epoch != expected_group_epoch:
+        raise ProtocolError(
+            f"group_epoch mismatch: frame {meta.group_epoch}, expected "
+            f"{expected_group_epoch}"
+        )
     if meta.sync_mode is SyncMode.DELTA and not supports_delta(meta.protocol_version):
         raise ProtocolVersionError(
             f"protocol_version {meta.protocol_version} cannot carry DELTA frames"
+        )
+
+
+def validate_manifest_entries(entries) -> int:
+    """Validate ordered, contiguous tensor ids and unique names in a manifest."""
+    if not isinstance(entries, (tuple, list)):
+        raise ProtocolError("manifest must be an ordered sequence")
+    seen_names: set[str] = set()
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, ManifestEntry):
+            raise ProtocolError(
+                f"manifest entry {index} is not a ManifestEntry: {type(entry)!r}"
+            )
+        if entry.tensor_id != index:
+            raise ProtocolError(
+                f"manifest tensor_id {entry.tensor_id} at position {index}; "
+                "ids must be contiguous and in order"
+            )
+        if entry.hf_name in seen_names:
+            raise ProtocolError(f"duplicate manifest hf_name {entry.hf_name!r}")
+        seen_names.add(entry.hf_name)
+        if any(int(dim) < 0 for dim in entry.shape):
+            raise ProtocolError(
+                f"manifest entry {entry.tensor_id} has negative shape {entry.shape}"
+            )
+        str_to_dtype(entry.dtype)
+    return len(entries)
+
+
+def _element_size_for_dtype(dtype_str: str) -> int:
+    return torch.empty((), dtype=str_to_dtype(dtype_str)).element_size()
+
+
+def _validate_spec_intervals(spec: TensorSpec, entry: ManifestEntry, payload_numel: int):
+    if spec.tensor_id is None:
+        raise ProtocolError(f"spec {spec.name!r} has no tensor_id")
+    if spec.tensor_id != entry.tensor_id:
+        raise ProtocolError(
+            f"spec tensor_id {spec.tensor_id} != manifest {entry.tensor_id}"
+        )
+    if spec.name != entry.hf_name:
+        raise ProtocolError(
+            f"spec name {spec.name!r} != manifest {entry.hf_name!r}"
+        )
+    if tuple(spec.shape) != tuple(entry.shape):
+        raise ProtocolError(
+            f"spec {spec.name!r} shape {tuple(spec.shape)} != manifest {entry.shape}"
+        )
+    if str(spec.dtype) != str(entry.dtype):
+        raise ProtocolError(
+            f"spec {spec.name!r} dtype {spec.dtype} != manifest {entry.dtype}"
+        )
+    numel = math.prod(entry.shape)
+    if spec.bit_length != numel:
+        raise ProtocolError(
+            f"spec {spec.name!r} bit_length {spec.bit_length} != manifest N {numel}"
+        )
+    elem_size = _element_size_for_dtype(entry.dtype)
+    intervals: list[tuple[int, int]] = []
+    if spec.encoding is TensorEncoding.SKIP:
+        if spec.value_count != 0:
+            raise ProtocolError(f"SKIP spec {spec.name!r} has values")
+        return intervals
+    if spec.bitmap_offset < 0 or spec.value_offset < 0:
+        raise ProtocolError(f"spec {spec.name!r} has negative offsets")
+    if spec.value_count < 0 or spec.value_count > numel:
+        raise ProtocolError(
+            f"spec {spec.name!r} value_count {spec.value_count} outside [0, {numel}]"
+        )
+    if spec.encoding is TensorEncoding.DELTA:
+        bitmap_bytes = (numel + 7) // 8
+        bitmap_end = spec.bitmap_offset + bitmap_bytes
+        value_bytes = spec.value_count * elem_size
+        value_end = spec.value_offset + value_bytes
+        if spec.value_offset < bitmap_end:
+            raise ProtocolError(
+                f"DELTA spec {spec.name!r} values overlap/precede bitmap bytes"
+            )
+        if bitmap_end > payload_numel or value_end > payload_numel:
+            raise ProtocolError(f"DELTA spec {spec.name!r} exceeds frame payload")
+        if bitmap_bytes:
+            intervals.append((spec.bitmap_offset, bitmap_end))
+        if value_bytes:
+            intervals.append((spec.value_offset, value_end))
+        return intervals
+    if spec.encoding is TensorEncoding.FULL:
+        if spec.value_count != numel:
+            raise ProtocolError(
+                f"FULL spec {spec.name!r} value_count {spec.value_count} != N {numel}"
+            )
+        value_bytes = numel * elem_size
+        value_end = spec.value_offset + value_bytes
+        if value_end > payload_numel:
+            raise ProtocolError(f"FULL spec {spec.name!r} exceeds frame payload")
+        if value_bytes:
+            intervals.append((spec.value_offset, value_end))
+        return intervals
+    raise ProtocolError(f"spec {spec.name!r} has invalid encoding {spec.encoding}")
+
+
+def validate_tensor_spec(
+    spec: TensorSpec, entry: ManifestEntry, payload_numel: int | None = None
+) -> None:
+    """Validate one TensorSpec against its manifest entry and frame bounds."""
+    if payload_numel is None:
+        payload_numel = max(spec.value_offset, spec.bitmap_offset)
+    _validate_spec_intervals(spec, entry, payload_numel)
+
+
+def validate_frame_tensor_specs(
+    meta: MetaFrame, manifest_by_id, *, payload_numel: int | None = None
+) -> None:
+    """Validate every spec against the manifest and exact frame byte coverage."""
+    if payload_numel is None:
+        payload_numel = meta.payload_numel
+    if payload_numel < 0:
+        raise ProtocolError("negative frame payload_numel")
+    intervals: list[tuple[int, int]] = []
+    seen_ids: set[int] = set()
+    for spec in meta.tensor_specs:
+        if spec.tensor_id is None or spec.tensor_id not in manifest_by_id:
+            raise ProtocolError(f"unknown tensor_id {spec.tensor_id} in frame")
+        if spec.tensor_id in seen_ids:
+            raise ProtocolError(f"duplicate tensor_id {spec.tensor_id} in frame")
+        seen_ids.add(spec.tensor_id)
+        entry = manifest_by_id[spec.tensor_id]
+        intervals.extend(_validate_spec_intervals(spec, entry, payload_numel))
+    if not intervals:
+        if payload_numel != 0:
+            raise ProtocolError(
+                f"frame has {payload_numel} payload bytes but no tensor segments"
+            )
+        return
+    intervals.sort()
+    cursor = 0
+    for start, end in intervals:
+        if start != cursor:
+            raise ProtocolError(
+                f"frame payload segments overlap or leave gaps at byte {cursor}"
+            )
+        cursor = end
+    if cursor != payload_numel:
+        raise ProtocolError(
+            f"frame payload segments end at {cursor}, expected {payload_numel}"
         )
 
 

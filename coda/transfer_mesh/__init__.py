@@ -32,6 +32,8 @@ from .protocol import (
     str_to_dtype,
     supports_delta,
     validate_frame_meta,
+    validate_frame_tensor_specs,
+    validate_manifest_entries,
 )
 from .topology import (
     RankInfo,
@@ -63,6 +65,8 @@ __all__ = [
     "StaleAttemptError",
     "supports_delta",
     "validate_frame_meta",
+    "validate_frame_tensor_specs",
+    "validate_manifest_entries",
     # Topology
     "RankInfo",
     "partition_receivers",

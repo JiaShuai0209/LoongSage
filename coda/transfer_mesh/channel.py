@@ -29,6 +29,7 @@ from coda.delta_sync.types import TensorEncoding
 
 from .protocol import (
     LEGACY_PROTOCOL_VERSION,
+    ManifestEntry,
     PROTOCOL_VERSION,
     MetaFrame,
     ProtocolError,
@@ -41,6 +42,8 @@ from .protocol import (
     str_to_dtype,
     supports_delta,
     validate_frame_meta,
+    validate_frame_tensor_specs,
+    validate_manifest_entries,
 )
 from .topology import RankInfo, Role, partition_receivers
 
@@ -165,6 +168,7 @@ class TransferMeshChannel:
         timeout: float = 300.0,
         gloo_port: int = 29500,
         device: str | torch.device | None = None,
+        reuse_buffer: bool = False,
     ):
         """Initialize TransferMesh channel.
 
@@ -179,6 +183,12 @@ class TransferMeshChannel:
             buffer_size_bytes: Bucket size threshold
             timeout: Operation timeout in seconds
             gloo_port: TCP port for the Gloo TCPStore rendezvous.
+            device: Optional torch device (CPU is supported for local tests).
+            reuse_buffer: B/C streaming mode flag.  False (default, A path)
+                discards the bucket buffer after each flush and calls
+                ``ipc_collect`` exactly like the legacy baseline; True reuses
+                a normal bucket buffer when no IPC receiver exists and only
+                collects IPC memory when IPC receivers exist.
         """
         self.master_addr: str = master_addr
         self.addr: str = addr
@@ -225,11 +235,17 @@ class TransferMeshChannel:
         self._buffer_offset: int = 0
         self._pending_specs: list[TensorSpec] = []
 
+        self.reuse_buffer: bool = bool(reuse_buffer)
+        self._buffer_is_temporary: bool = False
         # Delta-sync protocol state and byte counters
         self._byte_stats = ByteStats()
         self._round_control: RoundControl | None = None
         self._received_control: RoundControl | None = None
         self._bucket_seq = 0
+        self._round_active: bool = False
+        self._receive_active: bool = False
+        self._dirty: bool = False
+        self._abort_reason: str = ""
 
     def init_groups(self) -> None:
         """Initialize communication groups and auto-discover topology.
@@ -266,6 +282,16 @@ class TransferMeshChannel:
             [None] * self.world_size,
         )
         dist.all_gather_object(gathered, my_info, group=self._gloo_group)
+
+        versions = {
+            int(getattr(info, "protocol_version", LEGACY_PROTOCOL_VERSION))
+            for info in gathered
+        }
+        if versions != {PROTOCOL_VERSION}:
+            raise ProtocolVersionError(
+                f"unsupported/mixed TransferMesh protocol versions {sorted(versions)}; "
+                f"all peers must use protocol_version {PROTOCOL_VERSION}"
+            )
 
         # Partition receivers into IPC (same-GPU) and NCCL (cross-GPU) groups
         self._ipc_assignments, self._nccl_receivers = partition_receivers(gathered)
@@ -337,12 +363,52 @@ class TransferMeshChannel:
         )
         return pg
 
-    def _flush_bucket(self, is_end: bool = False) -> None:
+    def _validate_round_control(self, control: RoundControl) -> None:
+        if not isinstance(control, RoundControl):
+            raise TypeError(f"expected RoundControl, got {type(control)!r}")
+        if control.protocol_version < PROTOCOL_VERSION:
+            raise ProtocolVersionError(
+                f"control protocol_version {control.protocol_version} is below "
+                f"{PROTOCOL_VERSION}"
+            )
+        if control.sync_mode is SyncMode.DELTA and not supports_delta(control.protocol_version):
+            raise ProtocolVersionError(
+                f"protocol_version {control.protocol_version} cannot carry DELTA"
+            )
+        if control.sync_mode is SyncMode.FULL:
+            count = validate_manifest_entries(control.manifest)
+            if control.tensor_count and control.tensor_count != count:
+                raise ProtocolError(
+                    f"manifest count {count} != tensor_count {control.tensor_count}"
+                )
+            if not control.manifest_digest:
+                raise ProtocolError("FULL control frame requires manifest_digest")
+            actual = manifest_digest(control.manifest)
+            if control.manifest_digest != actual:
+                raise ProtocolError(
+                    f"manifest digest mismatch: {control.manifest_digest} != {actual}"
+                )
+        else:
+            if not control.manifest_digest:
+                raise ProtocolError(
+                    "DELTA control frame requires manifest_digest"
+                )
+            if not control.plan:
+                raise ProtocolError("DELTA control frame requires plan bytes")
+            if control.tensor_count != len(control.plan):
+                raise ProtocolError(
+                    f"plan length {len(control.plan)} != tensor_count "
+                    f"{control.tensor_count}"
+                )
+            for value in control.plan:
+                if int(value) > int(TensorEncoding.FULL.value):
+                    raise ProtocolError(f"invalid plan encoding value {value}")
+
+    def _flush_bucket(self, is_end: bool = False, aborted: bool = False) -> None:
         """Send accumulated bucket to receivers. Sender only."""
         if self.role != Role.SENDER:
             raise RuntimeError("_flush_bucket must only be called by sender")
-
-        if not self._pending_specs and not is_end:
+        if not self._pending_specs and not is_end and not aborted:
             return
 
         control = self._round_control
@@ -362,10 +428,11 @@ class TransferMeshChannel:
             frame_base_version = 0
             frame_target_version = 0
             frame_group_epoch = 0
+        abort_reason = self._abort_reason if aborted else ""
         meta = MetaFrame(
             is_end=is_end,
-            tensor_specs=self._pending_specs.copy(),
-            payload_numel=self._buffer_offset,
+            tensor_specs=[] if aborted else self._pending_specs.copy(),
+            payload_numel=0 if aborted else self._buffer_offset,
             protocol_version=frame_protocol_version,
             sync_mode=frame_sync_mode,
             table_epoch=frame_table_epoch,
@@ -374,13 +441,20 @@ class TransferMeshChannel:
             target_version=frame_target_version,
             group_epoch=frame_group_epoch,
             bucket_seq=self._bucket_seq,
+            aborted=aborted,
+            abort_reason=abort_reason,
         )
+        serialized_meta = meta.serialize()
 
         # Broadcast metadata to NCCL receivers (only src_rank sends)
         if self._nccl_receivers and self.rank == self.src_rank:
-            self._broadcast_nccl_metadata(meta)
+            self._broadcast_nccl_metadata(meta, serialized_meta)
 
-        payload = self._buffer[:self._buffer_offset] if self._pending_specs and self._buffer is not None else None
+        payload = (
+            self._buffer[: self._buffer_offset]
+            if self._pending_specs and self._buffer is not None and not aborted
+            else None
+        )
 
         my_ipc_receivers = self._ipc_assignments.get(self.rank, [])
         if my_ipc_receivers:
@@ -389,28 +463,52 @@ class TransferMeshChannel:
         if payload is not None and self._nccl_receivers and self.rank == self.src_rank:
             self._send_nccl(payload)
 
-        self._byte_stats.metadata_bytes += len(meta.serialize())
+        self._byte_stats.metadata_bytes += len(serialized_meta)
         self._byte_stats.frames += 1
         self._bucket_seq += 1
+        was_temporary = self._buffer_is_temporary
         self._pending_specs.clear()
         self._buffer_offset = 0
-        if my_ipc_receivers:
-            # IPC receivers import the shared storage after metadata arrives; a
-            # new allocation is required until an explicit receiver ack exists.
+        self._buffer_is_temporary = False
+        keep_buffer = (
+            self.reuse_buffer
+            and not my_ipc_receivers
+            and not was_temporary
+            and not aborted
+        )
+        if not keep_buffer:
             self._buffer = None
-        # Otherwise keep the buffer and reuse it for the next bucket.
+        if is_end and not aborted:
+            self._round_control = None
+            self._bucket_seq = 0
+            self._round_active = False
+        if aborted:
+            self._round_control = None
+            self._bucket_seq = 0
+            self._round_active = False
+            self._dirty = True
 
-        # Promptly reclaim shared memory only when IPC receivers exist.
-        if any(self._ipc_assignments.values()) and torch.cuda.is_available():
+        if self.reuse_buffer:
+            if any(self._ipc_assignments.values()) and torch.cuda.is_available():
+                torch.cuda.ipc_collect()
+        else:
+            # A path: exactly the legacy fe0aee7 behavior.
             torch.cuda.ipc_collect()
 
-    def _broadcast_nccl_metadata(self, meta: MetaFrame) -> None:
+    def _broadcast_nccl_metadata(
+        self, meta: MetaFrame, serialized: bytes | None = None
+    ) -> None:
         """Broadcast metadata to NCCL receivers via _nccl_meta_group."""
         if self._nccl_meta_group is None:
             return
 
-        meta_list: list[bytes | None] = [meta.serialize()] if self.rank == self.src_rank else [None]
-        dist.broadcast_object_list(meta_list, src=self.src_rank, group=self._nccl_meta_group)
+        meta_bytes = serialized if serialized is not None else meta.serialize()
+        meta_list: list[bytes | None] = (
+            [meta_bytes] if self.rank == self.src_rank else [None]
+        )
+        dist.broadcast_object_list(
+            meta_list, src=self.src_rank, group=self._nccl_meta_group
+        )
 
     def _send_ipc(self, tensor: torch.Tensor | None, receiver_ranks: list[int], meta: MetaFrame) -> None:
         """Send tensor (or end marker) to same-card receivers via IPC handle.
@@ -496,28 +594,47 @@ class TransferMeshChannel:
             torch.cuda.synchronize(self._local_device)
 
     def _ensure_buffer_space(self, nbytes: int) -> None:
+        if nbytes > self.buffer_size_bytes:
+            # Oversized tensor uses a one-off temporary bucket and does not
+            # change the normal bucket budget or linger afterward.
+            if self._pending_specs:
+                self._flush_bucket()
+            if self._buffer is None or self._buffer.numel() < nbytes:
+                with _classic_ipc_segments():
+                    self._buffer = torch.empty(
+                        nbytes,
+                        dtype=torch.uint8,
+                        device=self._torch_device,
+                    )
+            self._buffer_offset = 0
+            self._buffer_is_temporary = True
+            return
         if (
             self._buffer is not None
-            and self._buffer_offset + nbytes <= self._buffer.numel()
+            and not self._buffer_is_temporary
+            and self._buffer_offset + nbytes <= self.buffer_size_bytes
         ):
             return
         if self._pending_specs:
             self._flush_bucket()
             if (
                 self._buffer is not None
-                and self._buffer_offset + nbytes <= self._buffer.numel()
+                and not self._buffer_is_temporary
+                and self._buffer_offset + nbytes <= self.buffer_size_bytes
             ):
                 return
-        alloc_bytes = max(self.buffer_size_bytes, nbytes)
-        if self._buffer is None or self._buffer.numel() < alloc_bytes:
-            # Shared with co-located receivers via _share_cuda_(); must come from
-            # a classic segment so the handle stays IPC-importable.
+        if (
+            self._buffer is None
+            or self._buffer_is_temporary
+            or self._buffer.numel() != self.buffer_size_bytes
+        ):
             with _classic_ipc_segments():
                 self._buffer = torch.empty(
-                    alloc_bytes,
+                    self.buffer_size_bytes,
                     dtype=torch.uint8,
                     device=self._torch_device,
                 )
+            self._buffer_is_temporary = False
         self._buffer_offset = 0
 
     def _append_full(self, name: str, tensor: torch.Tensor, tensor_id: int | None) -> None:
@@ -556,6 +673,8 @@ class TransferMeshChannel:
         """
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
 
         if named_tensor is None or flush:
             self._flush_bucket(is_end=True)
@@ -568,6 +687,12 @@ class TransferMeshChannel:
         """Append one full HF output tensor to the channel bucket."""
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_full()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_control is None:
+            raise ProtocolError(
+                "round control must be broadcast before sending v2 tensors"
+            )
         self._append_full(name, tensor, tensor_id=tensor_id)
 
     def send_delta(
@@ -582,6 +707,12 @@ class TransferMeshChannel:
         """Append one DELTA tensor: packed HF bitmap bytes then changed values."""
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_delta()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_control is None:
+            raise ProtocolError(
+                "round control must be broadcast before sending v2 tensors"
+            )
         if packed_bitmap.dtype != torch.uint8:
             raise ValueError("packed_bitmap must be uint8")
         if values.dtype != tensor.dtype:
@@ -631,25 +762,35 @@ class TransferMeshChannel:
         """Flush the current bucket and emit the end frame."""
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_end()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_control is None:
+            raise ProtocolError("no active round control to end")
         self._flush_bucket(is_end=True)
 
+    def send_abort(self, reason: str = "") -> None:
+        """Terminate the current round with an aborted end frame."""
+        if self.role != Role.SENDER:
+            raise RuntimeError("Only senders can call send_abort()")
+        self._abort_reason = str(reason)
+        self._flush_bucket(is_end=True, aborted=True)
+
     def broadcast_round_control(self, control: RoundControl) -> None:
-        """Broadcast round control (manifest or plan) on the all-rank Gloo group.
+        """Begin a v2 round and broadcast control on the all-rank Gloo group.
 
         All sender ranks call this together before the first bucket; only
-        ``src_rank``'s object is transmitted.
+        ``src_rank``'s object is transmitted and must match every rank's local
+        control.
         """
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can broadcast round control")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_active:
+            raise ProtocolError("previous round control is still active")
         if not isinstance(control, RoundControl):
             raise TypeError(f"expected RoundControl, got {type(control)!r}")
-        if (
-            control.sync_mode is SyncMode.DELTA
-            and not supports_delta(control.protocol_version)
-        ):
-            raise ProtocolVersionError(
-                f"protocol_version {control.protocol_version} cannot carry DELTA"
-            )
+        self._validate_round_control(control)
         payload = control.serialize() if self.rank == self.src_rank else None
         if self._gloo_group is not None:
             objects: list[bytes | None] = [payload]
@@ -659,11 +800,19 @@ class TransferMeshChannel:
             raw = objects[0]
             if raw is None:
                 raise ProtocolError("round control broadcast returned None")
-            control = RoundControl.deserialize(raw)
+            received = RoundControl.deserialize(raw)
+            self._validate_round_control(received)
+            if received != control:
+                raise ProtocolError(
+                    "round control differs between sender ranks"
+                )
+            control = received
         if self.rank == self.src_rank:
             self._byte_stats.control_bytes += len(payload or b"")
         self._round_control = control
         self._bucket_seq = 0
+        self._round_active = True
+        self._dirty = False
 
     def receive_round_control(
         self,
@@ -672,10 +821,17 @@ class TransferMeshChannel:
         expected_manifest_digest: str | None = None,
         expected_attempt_id: int | None = None,
         expected_sync_mode: SyncMode | str | None = None,
+        expected_base_version: int | None = None,
+        expected_target_version: int | None = None,
+        expected_group_epoch: int | None = None,
     ) -> RoundControl:
-        """Receive and validate the round control frame on the Gloo group."""
+        """Begin a v2 receive round: receive and validate control frame."""
         if self.role != Role.RECEIVER:
             raise RuntimeError("Only receivers can receive round control")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._receive_active:
+            raise ProtocolError("previous receive round is still active")
         if self._gloo_group is None:
             raise RuntimeError("Gloo group is not initialized")
         objects: list[bytes | None] = [None]
@@ -686,6 +842,7 @@ class TransferMeshChannel:
         if raw is None:
             raise ProtocolError("round control broadcast returned None")
         control = RoundControl.deserialize(raw)
+        self._validate_round_control(control)
         if expected_table_epoch is not None and control.table_epoch != expected_table_epoch:
             raise ProtocolError(
                 f"table_epoch mismatch: control {control.table_epoch}, "
@@ -694,6 +851,21 @@ class TransferMeshChannel:
         if expected_attempt_id is not None and control.attempt_id != expected_attempt_id:
             raise StaleAttemptError(
                 f"stale attempt_id {control.attempt_id}, expected {expected_attempt_id}"
+            )
+        if expected_base_version is not None and control.base_version != expected_base_version:
+            raise ProtocolError(
+                f"base_version mismatch: control {control.base_version}, "
+                f"expected {expected_base_version}"
+            )
+        if expected_target_version is not None and control.target_version != expected_target_version:
+            raise ProtocolError(
+                f"target_version mismatch: control {control.target_version}, "
+                f"expected {expected_target_version}"
+            )
+        if expected_group_epoch is not None and control.group_epoch != expected_group_epoch:
+            raise ProtocolError(
+                f"group_epoch mismatch: control {control.group_epoch}, "
+                f"expected {expected_group_epoch}"
             )
         if expected_sync_mode is not None:
             expected_mode = (
@@ -706,19 +878,6 @@ class TransferMeshChannel:
                     f"sync_mode mismatch: control {control.sync_mode.value}, "
                     f"expected {expected_mode.value}"
                 )
-        if control.sync_mode is SyncMode.DELTA and not supports_delta(control.protocol_version):
-            raise ProtocolVersionError(
-                f"protocol_version {control.protocol_version} cannot carry DELTA"
-            )
-        if control.manifest:
-            actual_digest = manifest_digest(control.manifest)
-            if control.manifest_digest and control.manifest_digest != actual_digest:
-                raise ProtocolError(
-                    "manifest digest mismatch in control frame: "
-                    f"{control.manifest_digest} != {actual_digest}"
-                )
-            if not control.manifest_digest:
-                control.manifest_digest = actual_digest
         if (
             expected_manifest_digest is not None
             and control.manifest_digest != expected_manifest_digest
@@ -728,6 +887,7 @@ class TransferMeshChannel:
                 f"{control.manifest_digest}, expected {expected_manifest_digest}"
             )
         self._received_control = control
+        self._receive_active = True
         self._byte_stats.control_bytes += len(raw)
         return control
 
@@ -784,25 +944,120 @@ class TransferMeshChannel:
         expected_attempt_id: int | None = None,
         expected_table_epoch: int | None = None,
         expected_sync_mode: SyncMode | str | None = None,
+        expected_protocol_version: int | None = None,
+        expected_base_version: int | None = None,
+        expected_target_version: int | None = None,
+        expected_group_epoch: int | None = None,
+        manifest=None,
     ) -> Iterator[tuple[torch.Tensor, MetaFrame]]:
-        """Yield ``(payload, meta)`` for every frame, including empty end frames."""
+        """Yield validated ``(payload, meta)`` frames including the end frame.
+
+        When a control frame was received, every expected field defaults from
+        that control.  v2 bucket_seq values must be contiguous from 0, frames
+        must end with an explicit end frame, and if ``manifest`` is supplied
+        every spec is bound to the manifest entry with exact payload coverage.
+        """
         if self.role != Role.RECEIVER:
             raise RuntimeError("Only receivers can call iter_frames()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
         control = self._received_control
-        if expected_attempt_id is None and control is not None:
-            expected_attempt_id = control.attempt_id
-        if expected_table_epoch is None and control is not None:
-            expected_table_epoch = control.table_epoch
-        if expected_sync_mode is None and control is not None:
-            expected_sync_mode = control.sync_mode
+        if control is not None:
+            if expected_attempt_id is None:
+                expected_attempt_id = control.attempt_id
+            if expected_table_epoch is None:
+                expected_table_epoch = control.table_epoch
+            if expected_sync_mode is None:
+                expected_sync_mode = control.sync_mode
+            if expected_protocol_version is None:
+                expected_protocol_version = control.protocol_version
+            if expected_base_version is None:
+                expected_base_version = control.base_version
+            if expected_target_version is None:
+                expected_target_version = control.target_version
+            if expected_group_epoch is None:
+                expected_group_epoch = control.group_epoch
+            if manifest is None and control.manifest:
+                manifest = control.manifest
+        manifest_by_id = None
+        if manifest is not None:
+            entries = list(manifest)
+            count = validate_manifest_entries(entries)
+            manifest_by_id = {entry.tensor_id: entry for entry in entries}
+        next_bucket_seq = 0
+        last_tensor_id = -1
+        saw_end = False
         for payload, meta in self._iter_received_frames():
+            if meta.aborted:
+                self._receive_active = False
+                self._received_control = None
+                self._dirty = True
+                raise ProtocolError(
+                    f"round aborted by sender: {meta.abort_reason}"
+                )
             validate_frame_meta(
                 meta,
                 expected_attempt_id=expected_attempt_id,
                 expected_table_epoch=expected_table_epoch,
                 expected_sync_mode=expected_sync_mode,
+                expected_protocol_version=expected_protocol_version,
+                expected_base_version=expected_base_version,
+                expected_target_version=expected_target_version,
+                expected_group_epoch=expected_group_epoch,
             )
+            if meta.protocol_version >= PROTOCOL_VERSION:
+                if meta.bucket_seq != next_bucket_seq:
+                    raise ProtocolError(
+                        f"bucket_seq {meta.bucket_seq} != expected "
+                        f"{next_bucket_seq}"
+                    )
+                for spec in meta.tensor_specs:
+                    if spec.tensor_id is not None:
+                        if spec.tensor_id <= last_tensor_id:
+                            raise ProtocolError(
+                                f"frame specs not in ascending manifest order: "
+                                f"{spec.tensor_id} after {last_tensor_id}"
+                            )
+                        last_tensor_id = spec.tensor_id
+                if manifest_by_id is not None:
+                    validate_frame_tensor_specs(
+                        meta, manifest_by_id, payload_numel=payload.numel()
+                    )
+                elif meta.tensor_specs:
+                    # Even without an external manifest, enforce shape/dtype/
+                    # bit_length binding and exact segment coverage.
+                    local_manifest = {}
+                    for spec in meta.tensor_specs:
+                        if spec.tensor_id is None:
+                            raise ProtocolError(
+                                f"spec {spec.name!r} has no tensor_id"
+                            )
+                        if spec.tensor_id in local_manifest:
+                            raise ProtocolError(
+                                f"duplicate tensor_id {spec.tensor_id} in frame"
+                            )
+                        local_manifest[spec.tensor_id] = ManifestEntry(
+                            tensor_id=spec.tensor_id,
+                            hf_name=spec.name,
+                            shape=tuple(spec.shape),
+                            dtype=spec.dtype,
+                        )
+                    validate_frame_tensor_specs(
+                        meta, local_manifest, payload_numel=payload.numel()
+                    )
+            next_bucket_seq += 1
+            if meta.is_end:
+                saw_end = True
+                self._receive_active = False
+                self._received_control = None
             yield payload, meta
+            if meta.is_end:
+                break
+        if not saw_end:
+            self._dirty = True
+            self._receive_active = False
+            self._received_control = None
+            raise ProtocolError("frame stream ended without an end frame")
 
     def get_iterator(
         self,
@@ -850,13 +1105,12 @@ class TransferMeshChannel:
         if self._gloo_group is not None:
             dist.destroy_process_group(self._gloo_group)
             self._gloo_group = None
-        if (
-            self.role == Role.SENDER
-            and any(self._ipc_assignments.values())
-            and torch.cuda.is_available()
-        ):
-            # Promptly reclaim shared memory no longer in use by receivers
-            torch.cuda.ipc_collect()
+        if self.role == Role.SENDER:
+            if self.reuse_buffer:
+                if any(self._ipc_assignments.values()) and torch.cuda.is_available():
+                    torch.cuda.ipc_collect()
+            else:
+                torch.cuda.ipc_collect()
 
         # Clear internal state to prevent misuse after close
         self._buffer = None
@@ -878,6 +1132,7 @@ def create_channel(
     timeout: float = 300.0,
     gloo_port: int = 29500,
     device: str | torch.device | None = None,
+    reuse_buffer: bool = False,
 ) -> TransferMeshChannel:
     """Create and initialize a TransferMeshChannel.
 
@@ -908,6 +1163,7 @@ def create_channel(
         timeout=timeout,
         gloo_port=gloo_port,
         device=device,
+        reuse_buffer=reuse_buffer,
     )
 
     channel.init_groups()
@@ -967,7 +1223,10 @@ class ChannelMeta:
         delta rounds require version >= 2.
     sync_mode : SyncMode or str
         ``full`` or ``delta``.  Defaults to ``full``.
-    table_epoch / attempt_id / base_version / target_version : int
+    delta_enabled : bool
+        Explicit delta-sync feature switch.  Defaults to ``False`` so A/B
+        baseline full rounds skip recording and control frames entirely.
+    table_epoch / attempt_id / base_version / target_version / group_epoch : int
         Round identity carried in control frames and validated by the loader.
     engine_id : int
         Engine identifier.  Only used for logging and as the fallback rank base
@@ -993,19 +1252,24 @@ class ChannelMeta:
     local_ip: str | None = None
     protocol_version: int = LEGACY_PROTOCOL_VERSION
     sync_mode: SyncMode = SyncMode.FULL
+    delta_enabled: bool = False
     table_epoch: int = 0
     attempt_id: int = 0
     base_version: int = 0
     target_version: int = 0
+    group_epoch: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.sync_mode, SyncMode):
             self.sync_mode = SyncMode(str(self.sync_mode))
-        if self.sync_mode is SyncMode.DELTA and not supports_delta(self.protocol_version):
-            raise ProtocolVersionError(
-                f"ChannelMeta protocol_version {self.protocol_version} cannot "
-                "request delta sync"
-            )
+        if self.sync_mode is SyncMode.DELTA:
+            if not self.delta_enabled:
+                raise ProtocolError("DELTA ChannelMeta requires delta_enabled=True")
+            if not supports_delta(self.protocol_version):
+                raise ProtocolVersionError(
+                    f"ChannelMeta protocol_version {self.protocol_version} cannot "
+                    "request delta sync"
+                )
 
 
 _channel: TransferMeshChannel | None = None
@@ -1149,6 +1413,7 @@ def _get_or_recreate_channel(meta: ChannelMeta, role: Role) -> TransferMeshChann
             buffer_size_bytes=meta.buffer_size_bytes,
             timeout=meta.timeout,
             gloo_port=meta.gloo_port,
+            reuse_buffer=meta.delta_enabled,
         )
         logger.info(
             "Channel created (rank=%s, world_size=%s, rank_base=%s, role=%s, engine_id=%s, gpu_id=%s).",

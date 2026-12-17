@@ -7,13 +7,18 @@ HF source mark it non-direct (and group multiple sources read by one op).
 Every write to a parameter storage is monitored, so a copy followed by an
 in-place rewrite exits the direct-write set.  Delta rounds apply direct writes
 under ``torch.no_grad()`` through ``param.data`` and feed any FULL/dependency
-tensors to the original loader in one pass; ``post_load_weights`` is always
-called explicitly after a delta round (M2).
+tensors to the original loader in one pass.  Post-load semantics match full
+loading: ``record_full_load`` records whether ``model.load_weights`` calls
+``post_load_weights`` internally (``load_calls_post_load``); a delta round that
+ran ``load_weights`` makes no extra call, while a pure-direct round calls it
+once iff the recorded full load did (M2).  Full-round rules are converted to
+:class:`coda.delta_sync.receiver_rules.ReceiverRules` for the training side.
 """
 
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional, Sequence
 
@@ -34,6 +39,8 @@ from coda.transfer_mesh.protocol import (
     str_to_dtype,
     supports_delta,
     validate_frame_meta,
+    validate_frame_tensor_specs,
+    validate_manifest_entries,
 )
 
 
@@ -106,7 +113,7 @@ class SliceTarget:
     dst_base: int
     dst_strides: tuple[int, ...]
     dtype: torch.dtype
-    alias_id: int
+    param_storage_ptr: int
     layout_epoch: int
 
 
@@ -128,6 +135,53 @@ class Recording:
     coverage_ok: bool
     invalid_reasons: tuple[str, ...]
     expected_device: torch.device
+    load_calls_post_load: bool = False
+    protocol_version: int = 0
+    base_version: int | None = None
+    target_version: int | None = None
+    group_epoch: int | None = None
+
+    def receiver_rules(self):
+        """Serializable receiver rules for the training-side table builder."""
+        from coda.delta_sync.receiver_rules import ReceiverRules
+
+        names_to_ids = self.source_tensor_ids
+        non_direct_ids = sorted(
+            names_to_ids[name]
+            for name in self.non_direct_names
+            if name in names_to_ids
+        )
+        group_ids = []
+        for group in self.dependency_groups:
+            ids = tuple(
+                sorted(
+                    names_to_ids[name]
+                    for name in group
+                    if name in names_to_ids
+                )
+            )
+            if ids:
+                group_ids.append(ids)
+        unconsumed_ids = sorted(
+            names_to_ids[name]
+            for name in self.unconsumed_sources
+            if name in names_to_ids
+        )
+        return ReceiverRules(
+            manifest_digest=self.manifest_digest,
+            non_direct_tensor_ids=tuple(non_direct_ids),
+            dependency_groups=tuple(sorted(set(group_ids))),
+            unconsumed_tensor_ids=tuple(unconsumed_ids),
+        )
+
+
+def normalize_device(device) -> torch.device:
+    """Resolve a CUDA device without index to the current CUDA device index."""
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+    return resolved
 
 
 def _storage_key(tensor: torch.Tensor):
@@ -142,6 +196,173 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
         strides[index] = running
         running *= shape[index]
     return tuple(strides)
+
+
+def _grid_strides_and_sizes(numel: int, strides: Iterable[int]):
+    """Common stride grid with divisibility chain; None if incompatible."""
+    unique = sorted({1, *(int(s) for s in strides if int(s) > 0)})
+    if unique[0] != 1:
+        return None
+    sizes = []
+    for index, stride in enumerate(unique):
+        next_stride = unique[index + 1] if index + 1 < len(unique) else numel
+        if next_stride % stride != 0:
+            return None
+        size = next_stride // stride
+        if size <= 0:
+            return None
+        sizes.append(size)
+    product = 1
+    for size in sizes:
+        product *= size
+    if product != numel:
+        return None
+    return unique, sizes
+
+
+def _target_grid_box(target: SliceTarget, strides, sizes):
+    if target.dst_base < 0:
+        return None
+    ranges = [
+        ((target.dst_base // stride) % size, 1)
+        for stride, size in zip(strides, sizes)
+    ]
+    seen_axes: set[int] = set()
+    for dim, stride in zip(target.src_view_shape, target.dst_strides):
+        if dim == 1:
+            continue
+        if dim == 0:
+            continue
+        if stride <= 0 or stride not in strides:
+            return None
+        axis = strides.index(stride)
+        if axis in seen_axes:
+            return None
+        seen_axes.add(axis)
+        start = (target.dst_base // stride) % sizes[axis]
+        if start + dim > sizes[axis]:
+            return None
+        ranges[axis] = (start, dim)
+    return ranges
+
+
+def _decompose_fill_boxes(
+    base: int, length: int, strides, sizes
+) -> list[list[tuple[int, int]]]:
+    """Split a contiguous storage interval into grid-aligned boxes."""
+    if length <= 0:
+        return []
+    if len(strides) == 1:
+        return [[(base % sizes[0], length)]]
+    block = strides[-1]
+    size_last = sizes[-1]
+    lower_strides = strides[:-1]
+    lower_sizes = sizes[:-1]
+    lower_total = block  # product(lower_sizes) == block
+    boxes: list[list[tuple[int, int]]] = []
+    remaining = length
+    cursor = base
+    lower = cursor % lower_total
+    if lower != 0:
+        head = min(remaining, lower_total - lower)
+        last_digit = (cursor // block) % size_last
+        for box in _decompose_fill_boxes(lower, head, lower_strides, lower_sizes):
+            boxes.append(box + [(last_digit, 1)])
+        cursor += head
+        remaining -= head
+    if remaining <= 0:
+        return boxes
+    last_digit = (cursor // block) % size_last
+    blocks = remaining // block
+    if blocks:
+        boxes.append(
+            [(0, size) for size in lower_sizes] + [(last_digit, blocks)]
+        )
+        cursor += blocks * block
+        remaining -= blocks * block
+    if remaining:
+        last_digit = (cursor // block) % size_last
+        for box in _decompose_fill_boxes(0, remaining, lower_strides, lower_sizes):
+            boxes.append(box + [(last_digit, 1)])
+    return boxes
+
+
+def _grid_exact_cover(boxes, sizes, axis: int = 0) -> bool:
+    """Recursive slab exact cover: no overlap and no gap over [0, sizes)."""
+    if not boxes:
+        return False
+    if axis == len(sizes) - 1:
+        intervals = sorted(box[axis] for box in boxes)
+        cursor = 0
+        for start, length in intervals:
+            if start != cursor:
+                return False
+            cursor += length
+        return cursor == sizes[axis]
+    boundaries = {0, sizes[axis]}
+    for box in boxes:
+        start, length = box[axis]
+        boundaries.add(start)
+        boundaries.add(start + length)
+    bounds = sorted(boundaries)
+    if bounds[0] != 0 or bounds[-1] != sizes[axis]:
+        return False
+    for left, right in zip(bounds, bounds[1:]):
+        if right <= left:
+            continue
+        active = [
+            box
+            for box in boxes
+            if box[axis][0] <= left and right <= box[axis][0] + box[axis][1]
+        ]
+        if not active:
+            return False
+        if not _grid_exact_cover(active, sizes, axis + 1):
+            return False
+    return True
+
+
+def _box_union_volume(boxes, sizes, axis: int = 0) -> int:
+    """Exact union volume of axis-aligned boxes (no element expansion)."""
+    if not boxes:
+        return 0
+    if axis == len(sizes) - 1:
+        intervals = sorted(
+            (box[axis][0], box[axis][0] + box[axis][1]) for box in boxes
+        )
+        total = 0
+        cur_start = cur_end = None
+        for start, end in intervals:
+            if cur_start is None:
+                cur_start, cur_end = start, end
+            elif start <= cur_end:
+                cur_end = max(cur_end, end)
+            else:
+                total += cur_end - cur_start
+                cur_start, cur_end = start, end
+        if cur_start is not None:
+            total += cur_end - cur_start
+        return total
+    boundaries = {0, sizes[axis]}
+    for box in boxes:
+        start, length = box[axis]
+        boundaries.add(start)
+        boundaries.add(start + length)
+    bounds = sorted(boundaries)
+    total = 0
+    for left, right in zip(bounds, bounds[1:]):
+        if right <= left:
+            continue
+        active = [
+            box
+            for box in boxes
+            if box[axis][0] <= left and right <= box[axis][0] + box[axis][1]
+        ]
+        if active:
+            total += (right - left) * _box_union_volume(
+                active, sizes, axis + 1
+            )
+    return total
 
 
 def _iter_tensors(value):
@@ -194,7 +415,7 @@ class LoadRecorder(TorchDispatchMode):
         self.manifest = tuple(manifest)
         self.table_epoch = table_epoch
         self.static_excluded = frozenset(static_excluded)
-        self.expected_device = torch.device(expected_device)
+        self.expected_device = normalize_device(expected_device)
         self._manifest_by_name = {
             entry.hf_name: entry for entry in self.manifest
         }
@@ -210,6 +431,7 @@ class LoadRecorder(TorchDispatchMode):
             self._param_layouts_start[name] = ParamLayout.from_param(name, param)
         self._source_by_name: dict[str, SourceInfo] = {}
         self._source_by_storage: dict[tuple[int, int], SourceInfo] = {}
+        self._source_refs: dict[tuple[int, int], weakref.ref] = {}
         self._targets_by_param: dict[str, list[SliceTarget]] = {}
         self._fills_by_param: dict[str, list[tuple[int, int, object]]] = {}
         self._non_direct_params: set[str] = set()
@@ -223,7 +445,7 @@ class LoadRecorder(TorchDispatchMode):
     # Source registration
     # ------------------------------------------------------------------
     def observe_source(self, name: str, tensor: torch.Tensor) -> None:
-        if tensor.device != self.expected_device:
+        if normalize_device(tensor.device) != self.expected_device:
             raise RecordingError(
                 f"HF source {name!r} is on {tensor.device}, expected "
                 f"{self.expected_device}"
@@ -255,8 +477,10 @@ class LoadRecorder(TorchDispatchMode):
             dtype=tensor.dtype,
             contiguous=tensor.is_contiguous(),
         )
+        key = _storage_key(tensor)
         self._source_by_name[name] = info
-        self._source_by_storage[_storage_key(tensor)] = info
+        self._source_by_storage[key] = info
+        self._source_refs[key] = weakref.ref(tensor)
         if name not in self._observed_sources:
             self._observed_sources.append(name)
 
@@ -279,18 +503,35 @@ class LoadRecorder(TorchDispatchMode):
                 self._non_direct_params.add(name)
                 self._invalid_reasons.append(f"{name}: {reason}")
 
+    def _source_for_tensor(self, tensor: torch.Tensor) -> Optional[SourceInfo]:
+        key = _storage_key(tensor)
+        info = self._source_by_storage.get(key)
+        if info is None:
+            return None
+        ref = self._source_refs.get(key)
+        if ref is None:
+            self._source_by_storage.pop(key, None)
+            return None
+        obj = ref()
+        if obj is None or _storage_key(obj) != key:
+            # Storage address was freed and possibly reused by a derived tensor.
+            self._source_by_storage.pop(key, None)
+            self._source_refs.pop(key, None)
+            return None
+        return info
+
     def _source_names_in(self, args, kwargs) -> list[str]:
         names: list[str] = []
         for value in (args, kwargs or {}):
             for tensor in _iter_tensors(value):
-                info = self._source_by_storage.get(_storage_key(tensor))
+                info = self._source_for_tensor(tensor)
                 if info is not None and info.name not in names:
                     names.append(info.name)
         return names
 
     def _handle_copy(self, dst: torch.Tensor, src: torch.Tensor) -> None:
         dst_params = self._params_for(dst)
-        src_info = self._source_by_storage.get(_storage_key(src))
+        src_info = self._source_for_tensor(src)
         if dst_params:
             if len(dst_params) > 1:
                 self._mark_param_non_direct(
@@ -400,14 +641,14 @@ class LoadRecorder(TorchDispatchMode):
             dst_base=dst_base,
             dst_strides=dst_strides,
             dtype=source.dtype,
-            alias_id=param.untyped_storage().data_ptr(),
+            param_storage_ptr=param.untyped_storage().data_ptr(),
             layout_epoch=self.table_epoch,
         )
 
     def _handle_fill(self, dst: torch.Tensor, value) -> None:
         param_list = self._params_for(dst)
         if not param_list:
-            src_info = self._source_by_storage.get(_storage_key(dst))
+            src_info = self._source_for_tensor(dst)
             if src_info is not None:
                 self._mark_source_non_direct([src_info.name])
             return
@@ -482,34 +723,12 @@ class LoadRecorder(TorchDispatchMode):
     # ------------------------------------------------------------------
     # Finish / coverage validation
     # ------------------------------------------------------------------
-    def _offsets_from_box(
-        self, base: int, shape: tuple[int, ...], strides: tuple[int, ...]
-    ) -> torch.Tensor:
-        total = 1
-        for dim in shape:
-            total *= dim
-        if total == 0:
-            return torch.empty(0, dtype=torch.int64)
-        indices = torch.arange(total, dtype=torch.int64)
-        rem = indices
-        offsets = torch.full((total,), base, dtype=torch.int64)
-        for dim, stride in zip(reversed(shape), reversed(strides)):
-            if dim == 0:
-                continue
-            coord = rem % dim
-            rem = rem // dim
-            offsets = offsets + coord * stride
-        return offsets
-
     def _validate_param_targets(
         self, param_name: str, param: torch.Tensor
     ) -> tuple[bool, list[SliceTarget], str | None]:
         targets = self._targets_by_param.get(param_name, [])
         fills = self._fills_by_param.get(param_name, [])
         if not targets:
-            if fills:
-                # A fill-only parameter is not directly writable; keep as full.
-                return False, [], None
             return False, [], None
         if param_name in self._non_direct_params:
             return False, [], "parameter marked non-direct by a prior write"
@@ -518,56 +737,42 @@ class LoadRecorder(TorchDispatchMode):
         for target in targets:
             if target.dtype != param.dtype:
                 return False, [], "target dtype mismatch"
-        # Exact offset coverage for reasonable validation sizes; large tensors
-        # fall back to volume/bounds checks.
-        if param.numel() <= 1_000_000:
-            mask = torch.zeros(param.numel(), dtype=torch.bool)
-            for target in targets:
-                offsets = self._offsets_from_box(
-                    target.dst_base,
-                    target.src_view_shape,
-                    target.dst_strides,
-                )
-                if offsets.numel() and (
-                    bool((offsets < 0).any()) or bool((offsets >= param.numel()).any())
-                ):
-                    return False, [], "target destination outside parameter"
-                if offsets.numel() and bool(mask[offsets].any()):
-                    return False, [], "overlapping target writes"
-                if offsets.numel():
-                    mask[offsets] = True
-            for start, length, _value in fills:
-                if length == 0:
-                    continue
-                offsets = torch.arange(start, start + length, dtype=torch.int64)
-                if bool(mask[offsets].any()):
-                    return False, [], "fill overlaps affine target"
-                mask[offsets] = True
-            if not bool(mask.all()):
-                return False, [], "parameter storage not fully covered"
-            return True, targets, None
-        # Large-parameter fallback: bounds + volume conservation.
-        total = 0
-        intervals: list[tuple[int, int]] = []
+        numel = param.numel()
+        all_strides: set[int] = {1}
         for target in targets:
-            max_off = target.dst_base
+            max_offset = target.dst_base
             for dim, stride in zip(target.src_view_shape, target.dst_strides):
+                if dim > 1:
+                    if stride <= 0:
+                        return False, [], "non-positive target stride"
+                    all_strides.add(stride)
                 if dim > 0:
-                    max_off += (dim - 1) * stride
-            if target.dst_base < 0 or max_off >= param.numel():
+                    max_offset += (dim - 1) * max(stride, 0)
+            if target.dst_base < 0 or max_offset >= numel:
                 return False, [], "target destination outside parameter"
-            volume = math.prod(target.src_view_shape)
-            total += volume
-            intervals.append((target.dst_base, max_off))
+        grid = _grid_strides_and_sizes(numel, all_strides)
+        if grid is None:
+            return False, [], "parameter target strides do not form a grid"
+        strides, sizes = grid
+        boxes = []
+        for target in targets:
+            box = _target_grid_box(target, strides, sizes)
+            if box is None:
+                return False, [], "target destination is not an affine grid box"
+            boxes.append(box)
         for start, length, _value in fills:
-            if start < 0 or start + length > param.numel():
+            if start < 0 or start + length > numel:
                 return False, [], "fill outside parameter"
-            for lo, hi in intervals:
-                if start <= hi and lo <= start + length - 1:
-                    return False, [], "fill overlaps affine target"
-            total += length
-        if total != param.numel():
+            boxes.extend(
+                _decompose_fill_boxes(start, length, strides, sizes)
+            )
+        volume = sum(math.prod(t.src_view_shape) for t in targets) + sum(
+            length for _start, length, _value in fills
+        )
+        if volume != numel:
             return False, [], "parameter storage not fully covered"
+        if not _grid_exact_cover(boxes, sizes):
+            return False, [], "overlapping target writes or uncovered gaps"
         return True, targets, None
 
     def finish(self) -> Recording:
@@ -641,31 +846,35 @@ class LoadRecorder(TorchDispatchMode):
         )
         unconsumed_source_elements: dict[str, int] = {}
         for source_name, info in self._source_by_name.items():
+            source_numel = math.prod(info.shape)
             source_targets = [
                 t for t in all_targets if t.source_name == source_name
             ]
             if not source_targets:
                 if source_name not in self._non_direct_names:
-                    unconsumed_source_elements[source_name] = math.prod(info.shape)
+                    unconsumed_source_elements[source_name] = source_numel
                 continue
-            if math.prod(info.shape) > 1_000_000:
-                continue
-            mask = torch.zeros(math.prod(info.shape), dtype=torch.bool)
-            root_strides = _contiguous_strides(info.shape)
+            boxes = []
             for target in source_targets:
-                base = sum(
-                    start * stride
-                    for start, stride in zip(target.src_starts, root_strides)
-                )
-                view_strides = tuple(
-                    root_strides[axis] for axis in target.axis_map
-                )
-                offsets = self._offsets_from_box(
-                    base, target.src_view_shape, view_strides
-                )
-                if offsets.numel():
-                    mask[offsets] = True
-            uncovered = int((~mask).sum().item())
+                ranges = []
+                for axis in range(len(info.shape)):
+                    view_dim = None
+                    for vd, mapped_axis in enumerate(target.axis_map):
+                        if mapped_axis == axis:
+                            view_dim = vd
+                            break
+                    if view_dim is None:
+                        ranges.append((target.src_starts[axis], 1))
+                    else:
+                        ranges.append(
+                            (
+                                target.src_starts[axis],
+                                target.src_view_shape[view_dim],
+                            )
+                        )
+                boxes.append(ranges)
+            covered = _box_union_volume(boxes, tuple(info.shape))
+            uncovered = source_numel - covered
             if uncovered:
                 unconsumed_source_elements[source_name] = uncovered
 
@@ -711,6 +920,44 @@ class LoadRecorder(TorchDispatchMode):
         return recording
 
 
+class _PostLoadCounter:
+    """Wrap ``model.post_load_weights`` to count calls during one round."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.model = model
+        self.original = getattr(model, "post_load_weights", None)
+        self.callable = callable(self.original)
+        self._had_instance = "post_load_weights" in getattr(model, "__dict__", {})
+        self.count = 0
+        self._wrapped = None
+
+    def _wrapped_call(self, *args, **kwargs):
+        self.count += 1
+        return self.original(*args, **kwargs)
+
+    def __enter__(self):
+        if self.callable:
+            self._wrapped = self._wrapped_call
+            setattr(self.model, "post_load_weights", self._wrapped)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.callable:
+            if self._had_instance:
+                setattr(self.model, "post_load_weights", self.original)
+            else:
+                try:
+                    delattr(self.model, "post_load_weights")
+                except AttributeError:
+                    pass
+        return False
+
+    def call(self):
+        if not self.callable:
+            return None
+        return self._wrapped_call()
+
+
 def record_full_load(
     model: torch.nn.Module,
     named_tensors: Iterable[tuple[str, torch.Tensor]],
@@ -734,9 +981,12 @@ def record_full_load(
             recorder.observe_source(name, tensor)
             yield (name, tensor)
 
-    with recorder:
-        model.load_weights(observed_iter())
-    return recorder.finish()
+    with _PostLoadCounter(model) as post_counter:
+        with recorder:
+            model.load_weights(observed_iter())
+    recording = recorder.finish()
+    recording.load_calls_post_load = post_counter.count > 0
+    return recording
 
 
 # ---------------------------------------------------------------------------
@@ -768,11 +1018,12 @@ class ApplyResult:
     skipped_tensors: int = 0
     end_seen: bool = False
     post_load_weights_called: bool = False
+    post_load_weights_calls: int = 0
     audit: Optional[AuditResult] = None
 
 
 def _check_device(tensor: torch.Tensor, expected_device: torch.device, what: str) -> None:
-    if tensor.device != expected_device:
+    if normalize_device(tensor.device) != normalize_device(expected_device):
         raise StreamError(
             f"{what} is on {tensor.device}, expected {expected_device}"
         )
@@ -794,9 +1045,18 @@ def _validate_layout(model: torch.nn.Module, recording: Recording) -> dict[str, 
     return params
 
 
+DELTA_TILE_BITS = 1 << 20
+
+
 def _decode_delta_spec(
     payload: torch.Tensor, spec: TensorSpec, expected_device: torch.device
 ):
+    """Validate a DELTA payload and return its bitmap view and values.
+
+    Validation uses the chunked ``popcount_ranges`` helper and the bitmap is
+    returned packed; callers unpack it tile by tile so temporary memory is
+    bounded by the tile size, independent of tensor size.
+    """
     _check_device(payload, expected_device, f"payload for {spec.name!r}")
     dtype = str_to_dtype(spec.dtype)
     elem_size = torch.empty((), dtype=dtype).element_size()
@@ -810,22 +1070,68 @@ def _decode_delta_spec(
         raise StreamError(f"{spec.name!r}: payload bounds exceed frame bytes")
     if spec.value_offset < bitmap_end:
         raise StreamError(f"{spec.name!r}: value offsets overlap bitmap bytes")
-    packed = payload[spec.bitmap_offset:bitmap_end].contiguous()
+    packed = payload[spec.bitmap_offset:bitmap_end]
     if not bitmap.tail_is_zero(packed, bit_length):
         raise StreamError(f"{spec.name!r}: non-zero bitmap tail padding")
-    popcount = bitmap.popcount(packed, bit_length)
+    starts = torch.tensor([0], dtype=torch.int64, device=packed.device)
+    lengths = torch.tensor([bit_length], dtype=torch.int64, device=packed.device)
+    popcount = int(bitmap.popcount_ranges(packed, starts, lengths)[0].item())
     if popcount != spec.value_count:
         raise StreamError(
             f"{spec.name!r}: bitmap popcount {popcount} != value_count "
             f"{spec.value_count}"
         )
-    mask = bitmap.unpack_bools(packed, bit_length)
-    indices = torch.nonzero(mask, as_tuple=False).squeeze(1)
     values_bytes = payload[spec.value_offset:value_end].clone()
     values = values_bytes.view(dtype)
     if values.numel() != spec.value_count:
         raise StreamError(f"{spec.name!r}: value bytes do not match value_count")
-    return indices, values
+    return packed, values
+
+
+def _iter_delta_tiles(
+    packed: torch.Tensor,
+    bit_length: int,
+    values: torch.Tensor,
+    *,
+    tile_bits: int = DELTA_TILE_BITS,
+):
+    """Yield ``(indices, tile_values)`` per bounded bitmap tile.
+
+    Tile counts are computed on device for all tiles first and synchronized
+    once per tensor; each tile is then unpacked independently with bounded
+    temporary memory.
+    """
+    ranges = []
+    position = 0
+    while position < bit_length:
+        chunk = min(tile_bits, bit_length - position)
+        ranges.append((position, chunk))
+        position += chunk
+    if not ranges:
+        return
+    count_tensors = [
+        bitmap.popcount_device(
+            bitmap.extract_bits(packed, pos, chunk), chunk
+        )
+        for pos, chunk in ranges
+    ]
+    counts = torch.stack(count_tensors).cpu().tolist()
+    value_position = 0
+    for (pos, chunk), count in zip(ranges, counts):
+        if count:
+            tile = bitmap.extract_bits(packed, pos, chunk)
+            mask = bitmap.unpack_bools(tile, chunk)
+            local_indices = (
+                torch.nonzero(mask, as_tuple=False).squeeze(1) + pos
+            )
+            tile_values = values[value_position : value_position + count]
+            yield local_indices, tile_values
+            value_position += count
+    if value_position != values.numel():
+        raise StreamError(
+            f"bitmap tiles consumed {value_position} values, expected "
+            f"{values.numel()}"
+        )
 
 
 def _decode_full_spec(
@@ -848,20 +1154,21 @@ def _decode_full_spec(
 
 
 def _map_changed_indices(target: SliceTarget, indices: torch.Tensor):
+    device = indices.device
     if indices.numel() == 0:
         return (
-            torch.empty(0, dtype=torch.int64),
-            torch.empty(0, dtype=torch.int64),
+            torch.empty(0, dtype=torch.int64, device=device),
+            torch.empty(0, dtype=torch.int64, device=device),
         )
-    rem = indices.to(torch.int64)
+    rem = indices.to(device=device, dtype=torch.int64)
     coords_rev = []
     for dim in reversed(target.src_root_shape):
         coords_rev.append(rem % dim)
         rem = rem // dim
     coords = list(reversed(coords_rev))
-    valid = torch.ones(indices.numel(), dtype=torch.bool)
+    valid = torch.ones(indices.numel(), dtype=torch.bool, device=device)
     dst_offsets = torch.full(
-        (indices.numel(),), target.dst_base, dtype=torch.int64
+        (indices.numel(),), target.dst_base, dtype=torch.int64, device=device
     )
     mapped_axes = set(target.axis_map)
     for view_dim, axis in enumerate(target.axis_map):
@@ -891,33 +1198,37 @@ def _apply_direct_tensor(
         )
     # A rank with no local SliceTarget for this tensor still validates the
     # payload (bitmap tail/popcount/value count) while consuming the stream.
-    indices, values = _decode_delta_spec(payload, spec, expected_device)
+    packed, values = _decode_delta_spec(payload, spec, expected_device)
     targets = recording.targets_by_tensor_id.get(spec.tensor_id, ())
     for target in targets:
-        param = params.get(target.param_name)
-        if param is None:
-            raise LayoutError(
-                f"parameter {target.param_name!r} disappeared"
-            )
-        dst_offsets, positions = _map_changed_indices(target, indices)
-        if positions.numel() == 0:
-            continue
         if spec.dtype != str(target.dtype):
             raise StreamError(
                 f"tensor {spec.tensor_id} dtype {spec.dtype} != target "
                 f"{target.dtype}"
             )
-        with torch.no_grad():
-            flat = param.data.view(-1)
-            flat.index_copy_(
-                0,
-                dst_offsets.to(device=flat.device),
-                values[positions].to(
-                    device=flat.device, dtype=param.dtype
-                ),
+        if target.param_name not in params:
+            raise LayoutError(
+                f"parameter {target.param_name!r} disappeared"
             )
-        result.direct_ops += 1
-        result.direct_elements += int(positions.numel())
+    for indices, tile_values in _iter_delta_tiles(
+        packed, spec.bit_length, values
+    ):
+        for target in targets:
+            param = params[target.param_name]
+            dst_offsets, positions = _map_changed_indices(target, indices)
+            if positions.numel() == 0:
+                continue
+            with torch.no_grad():
+                flat = param.data.view(-1)
+                flat.index_copy_(
+                    0,
+                    dst_offsets.to(device=flat.device),
+                    tile_values[positions].to(
+                        device=flat.device, dtype=param.dtype
+                    ),
+                )
+            result.direct_ops += 1
+            result.direct_elements += int(positions.numel())
 
 
 def _normalize_plan(
@@ -996,6 +1307,7 @@ def apply_stream(
     audit_loader: Optional[Callable[[torch.nn.Module], None]] = None,
     audit_freq: int = 0,
     audit_round: Optional[int] = None,
+    audit_max_snapshot_bytes: Optional[int] = None,
 ) -> ApplyResult:
     """Apply one delta frame stream and run required post-load hooks.
 
@@ -1003,12 +1315,14 @@ def apply_stream(
     ``expected_device`` (injected in CPU tests; defaults to the recording's
     device).  Direct DELTA tensors are written in place; FULL/dependency
     tensors are yielded to ``model.load_weights`` in stream order.  After the
-    end frame and all writes, ``model.post_load_weights()`` is called once if
-    present, then the device stream is synchronized before the receive buffers
-    are released.
+    end frame and all writes, post-load semantics match full loading: if this
+    round called ``model.load_weights``, any internal ``post_load_weights`` is
+    left as-is and no extra call is made; a pure-direct round calls it once iff
+    the recorded full load called it internally (``load_calls_post_load``).
+    The device stream is then synchronized before receive buffers are released.
     """
-    expected = (
-        torch.device(expected_device)
+    expected = normalize_device(
+        expected_device
         if expected_device is not None
         else recording.expected_device
     )
@@ -1018,8 +1332,12 @@ def apply_stream(
             "apply_stream requires a RoundControl, plan encodings, or M-A Plan"
         )
     params = _validate_layout(model, recording)
+    manifest_entries = list(recording.manifest)
+    validate_manifest_entries(manifest_entries)
+    manifest_by_id = {entry.tensor_id: entry for entry in manifest_entries}
     result = ApplyResult()
     seen_ids: set[int] = set()
+    last_tensor_id = -1
     frame_iter = iter(frames)
 
     def check_spec(spec: TensorSpec):
@@ -1031,6 +1349,11 @@ def apply_stream(
             raise ProtocolError(f"tensor_id {spec.tensor_id} out of range")
         if spec.tensor_id in seen_ids:
             raise StreamError(f"duplicate tensor_id {spec.tensor_id} in stream")
+        if spec.tensor_id <= last_tensor_id:
+            raise StreamError(
+                f"tensor_id {spec.tensor_id} is out of manifest order after "
+                f"{last_tensor_id}"
+            )
         expected_encoding = encodings[spec.tensor_id]
         if spec.encoding is not expected_encoding:
             raise ProtocolError(
@@ -1046,6 +1369,7 @@ def apply_stream(
         seen_ids.add(spec.tensor_id)
 
     def handle_frame(payload: torch.Tensor, meta: MetaFrame):
+        nonlocal last_tensor_id
         validate_frame_meta(
             meta,
             expected_attempt_id=control.attempt_id if control is not None else None,
@@ -1058,9 +1382,13 @@ def apply_stream(
             raise ProtocolError(
                 f"protocol_version {meta.protocol_version} cannot carry DELTA"
             )
+        validate_frame_tensor_specs(
+            meta, manifest_by_id, payload_numel=payload.numel()
+        )
         full_items = []
         for spec in meta.tensor_specs:
             check_spec(spec)
+            last_tensor_id = spec.tensor_id
             if spec.encoding is TensorEncoding.SKIP:
                 result.skipped_tensors += 1
                 continue
@@ -1077,52 +1405,56 @@ def apply_stream(
         return full_items
 
     has_full = any(enc is TensorEncoding.FULL for enc in encodings)
-    if has_full:
-        if not hasattr(model, "load_weights"):
-            raise StreamError("model has no load_weights for FULL tensors")
+    with _PostLoadCounter(model) as post_counter:
+        if has_full:
+            if not hasattr(model, "load_weights"):
+                raise StreamError(
+                    "model has no load_weights for FULL tensors"
+                )
 
-        def loader_generator():
+            def loader_generator():
+                for payload, meta in frame_iter:
+                    full_items = handle_frame(payload, meta)
+                    for item in full_items:
+                        yield item
+                    if meta.is_end:
+                        result.end_seen = True
+                        break
+
+            model.load_weights(loader_generator())
+            if not result.end_seen:
+                raise StreamError(
+                    "model.load_weights returned before the end frame"
+                )
+        else:
             for payload, meta in frame_iter:
                 full_items = handle_frame(payload, meta)
-                for item in full_items:
-                    yield item
+                if full_items:
+                    raise StreamError(
+                        "FULL tensor encountered in a direct-only plan"
+                    )
                 if meta.is_end:
                     result.end_seen = True
                     break
+            if not result.end_seen:
+                raise StreamError("delta stream ended without an end frame")
+            if recording.load_calls_post_load and post_counter.callable:
+                post_counter.call()
 
-        model.load_weights(loader_generator())
-        if not result.end_seen:
+        expected_ids = {
+            tid
+            for tid, enc in enumerate(encodings)
+            if enc is not TensorEncoding.SKIP
+        }
+        missing = expected_ids - seen_ids
+        extra = seen_ids - expected_ids
+        if missing or extra:
             raise StreamError(
-                "model.load_weights returned before the end frame"
+                f"plan/stream tensor mismatch: missing={sorted(missing)} "
+                f"extra={sorted(extra)}"
             )
-    else:
-        for payload, meta in frame_iter:
-            full_items = handle_frame(payload, meta)
-            if full_items:
-                raise StreamError(
-                    "FULL tensor encountered in a direct-only plan"
-                )
-            if meta.is_end:
-                result.end_seen = True
-                break
-        if not result.end_seen:
-            raise StreamError("delta stream ended without an end frame")
-
-    expected_ids = {
-        tid for tid, enc in enumerate(encodings) if enc is not TensorEncoding.SKIP
-    }
-    missing = expected_ids - seen_ids
-    extra = seen_ids - expected_ids
-    if missing or extra:
-        raise StreamError(
-            f"plan/stream tensor mismatch: missing={sorted(missing)} "
-            f"extra={sorted(extra)}"
-        )
-
-    post_load = getattr(model, "post_load_weights", None)
-    if callable(post_load):
-        post_load()
-        result.post_load_weights_called = True
+    result.post_load_weights_calls = post_counter.count
+    result.post_load_weights_called = post_counter.count > 0
 
     if expected.type == "cuda":
         torch.cuda.current_stream(expected).synchronize()
@@ -1135,7 +1467,9 @@ def apply_stream(
             raise StreamError(
                 "audit_freq requested an audit but no full loader was provided"
             )
-        result.audit = audit_model(model, audit_loader)
+        result.audit = audit_model(
+            model, audit_loader, max_snapshot_bytes=audit_max_snapshot_bytes
+        )
     return result
 
 
@@ -1155,6 +1489,16 @@ def _snapshot_tensors(model: torch.nn.Module) -> dict[str, tuple[torch.dtype, tu
     return snapshot
 
 
+def model_state_bytes(model: torch.nn.Module) -> int:
+    """Total raw bytes of all parameters and buffers on this model."""
+    total = 0
+    for param in model.parameters():
+        total += param.numel() * param.element_size()
+    for buf in model.buffers():
+        total += buf.numel() * buf.element_size()
+    return total
+
+
 def should_run_audit(audit_freq: int, round_number: int) -> bool:
     """Whether ``audit_freq`` triggers an audit on this round number."""
     if audit_freq <= 0:
@@ -1165,8 +1509,22 @@ def should_run_audit(audit_freq: int, round_number: int) -> bool:
 def audit_model(
     model: torch.nn.Module,
     full_loader: Callable[[torch.nn.Module], None],
+    *,
+    max_snapshot_bytes: Optional[int] = None,
 ) -> AuditResult:
-    """Snapshot parameters+buffers to host, replay full load, compare bytes."""
+    """Snapshot parameters+buffers to host, replay full load, compare bytes.
+
+    The snapshot holds one host copy of every parameter and buffer (for
+    DSV4.1 ~66 GiB per inference rank); callers should set
+    ``max_snapshot_bytes`` (or enforce an equivalent host-memory config check)
+    before enabling audit on large models.
+    """
+    required = model_state_bytes(model)
+    if max_snapshot_bytes is not None and required > max_snapshot_bytes:
+        raise DirectWriteError(
+            f"audit host snapshot needs {required} bytes but limit is "
+            f"{max_snapshot_bytes}"
+        )
     snapshot = _snapshot_tensors(model)
     full_loader(model)
     checked_bytes = 0

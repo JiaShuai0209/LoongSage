@@ -40,6 +40,7 @@ from tests.ut.backends.sglang._fake_sglang_model import (
     MANIFEST_ENTRIES,
     STATIC_EXCLUDED,
     FakeSGLangModel,
+    FakeSGLangModelV4,
     clone_sources,
     make_fake_sources,
     sources_to_dict,
@@ -252,6 +253,7 @@ def _training_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             timeout=30.0,
             gloo_port=channel_port,
             device="cpu",
+            reuse_buffer=True,
         )
         dist.init_process_group(
             "gloo",
@@ -340,6 +342,8 @@ def _training_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             "peak_resident_bitmap_bits": source.peak_resident_bitmap_bits,
             "max_tensor_bitmap_bits": source.max_tensor_bitmap_bits,
             "max_window_payload_bits": source.max_window_payload_bits,
+            "peak_resident_bitmap_bytes": source.peak_resident_bitmap_bytes,
+            "max_tensor_bitmap_bytes": source.max_tensor_bitmap_bytes,
             "channel_stats": {
                 "delta": channel.get_byte_stats().delta_bytes,
                 "full": channel.get_byte_stats().full_bytes,
@@ -369,6 +373,7 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             timeout=30.0,
             gloo_port=channel_port,
             device="cpu",
+            reuse_buffer=True,
         )
         dist.init_process_group(
             "gloo",
@@ -381,7 +386,7 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
         # is not a member of the training subgroup.
         dist.new_group(ranks=[0, 1])
         v0, v1 = _make_v0_v1()
-        model = FakeSGLangModel(tp_rank=0, tp_size=2)
+        model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
         recording = record_full_load(
             model,
             v0,
@@ -391,7 +396,8 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             expected_device="cpu",
         )
         assert recording.coverage_ok, recording.invalid_reasons
-        model.post_load_weights()
+        assert recording.load_calls_post_load is True
+        before_post = model.post_load_calls
         control = channel.receive_round_control(
             expected_table_epoch=TABLE_EPOCH,
             expected_manifest_digest=recording.manifest_digest,
@@ -409,9 +415,9 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             control=control,
             expected_device="cpu",
         )
-        reference = FakeSGLangModel(tp_rank=0, tp_size=2)
+        assert model.post_load_calls == before_post + 1
+        reference = FakeSGLangModelV4(tp_rank=0, tp_size=2)
         reference.load_weights(v1)
-        reference.post_load_weights()
         received_state = _state_bytes(model)
         reference_state = _state_bytes(reference)
         for name, raw in reference_state.items():
@@ -509,6 +515,9 @@ def test_streaming_pack_broadcast_apply_matches_full_reload_gloo():
     # Resident HF bitmap never exceeds one tensor bitmap + one window.
     assert training0["peak_resident_bitmap_bits"] <= (
         training0["max_tensor_bitmap_bits"] + WINDOW_BYTES * 8
+    )
+    assert training0["peak_resident_bitmap_bytes"] <= (
+        training0["max_tensor_bitmap_bytes"] + WINDOW_BYTES
     )
     assert receiver["post_load"] is True
     assert receiver["direct_ops"] >= 2

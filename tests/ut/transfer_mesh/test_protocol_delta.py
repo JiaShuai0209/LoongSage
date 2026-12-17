@@ -22,6 +22,8 @@ from coda.transfer_mesh import (
     manifest_digest,
     supports_delta,
     validate_frame_meta,
+    validate_frame_tensor_specs,
+    validate_manifest_entries,
 )
 
 
@@ -98,12 +100,23 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
     assert old_meta.protocol_version == 1
     assert old_meta.sync_mode is SyncMode.FULL
     assert old_meta.table_epoch == 0
+    assert old_meta.delta_enabled is False
     with pytest.raises(ProtocolVersionError):
         ChannelMeta(
             master_addr="127.0.0.1",
             world_size=2,
             train_world_size=1,
             protocol_version=1,
+            delta_enabled=True,
+            sync_mode=SyncMode.DELTA,
+        )
+    with pytest.raises(ProtocolError):
+        ChannelMeta(
+            master_addr="127.0.0.1",
+            world_size=2,
+            train_world_size=1,
+            protocol_version=2,
+            delta_enabled=False,
             sync_mode=SyncMode.DELTA,
         )
     new_meta = ChannelMeta(
@@ -111,6 +124,7 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
         world_size=2,
         train_world_size=1,
         protocol_version=2,
+        delta_enabled=True,
         sync_mode=SyncMode.DELTA,
         table_epoch=5,
         attempt_id=9,
@@ -118,6 +132,7 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
         target_version=2,
     )
     assert new_meta.protocol_version == 2
+    assert new_meta.delta_enabled is True
     assert new_meta.sync_mode is SyncMode.DELTA
 
 
@@ -127,7 +142,7 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
         ManifestEntry(0, "a.weight", (3,), "torch.float32"),
     ]
     digest = manifest_digest(entries)
-    assert digest == manifest_digest(list(reversed(entries)))
+    assert digest != manifest_digest(list(reversed(entries)))
     changed = [
         ManifestEntry(0, "a.weight", (3,), "torch.float32"),
         ManifestEntry(1, "b.weight", (4, 2), "torch.bfloat16"),
@@ -146,6 +161,7 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
     restored = RoundControl.deserialize(full.serialize())
     assert restored.manifest == full.manifest
     assert restored.manifest_digest == digest
+    assert restored.delta_enabled is True
     delta = RoundControl(
         sync_mode="delta",
         protocol_version=2,
@@ -166,6 +182,10 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
     assert RoundControl.deserialize(delta.serialize()).plan == bytes([0, 1, 2])
     with pytest.raises(ProtocolVersionError):
         RoundControl(sync_mode=SyncMode.DELTA, protocol_version=1)
+    with pytest.raises(ProtocolError):
+        RoundControl(
+            sync_mode=SyncMode.DELTA, protocol_version=2, delta_enabled=False
+        )
 
 
 def test_validate_frame_meta_rejects_stale_attempt_and_version_mismatch():
@@ -191,4 +211,133 @@ def test_validate_frame_meta_rejects_stale_attempt_and_version_mismatch():
         validate_frame_meta(
             MetaFrame(protocol_version=1, sync_mode=SyncMode.FULL),
             expected_sync_mode=SyncMode.DELTA,
+        )
+
+def test_validate_manifest_entries_requires_order_ids_unique_names():
+    good = [
+        ManifestEntry(0, "a", (2,), "torch.float32"),
+        ManifestEntry(1, "b", (3,), "torch.bfloat16"),
+    ]
+    assert validate_manifest_entries(good) == 2
+    with pytest.raises(ProtocolError, match="contiguous|order"):
+        validate_manifest_entries(
+            [good[1], good[0]]
+        )
+    with pytest.raises(ProtocolError, match="duplicate"):
+        validate_manifest_entries(
+            [
+                ManifestEntry(0, "x", (2,), "torch.float32"),
+                ManifestEntry(1, "x", (2,), "torch.float32"),
+            ]
+        )
+
+
+def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
+    entry = ManifestEntry(0, "w", (4, 4), "torch.float32")  # N=16
+
+    def make_spec(**overrides):
+        defaults = dict(
+            name="w",
+            shape=(4, 4),
+            offset=0,
+            dtype="torch.float32",
+            tensor_id=0,
+            encoding=TensorEncoding.DELTA,
+            bit_length=16,
+            value_count=2,
+            bitmap_offset=0,
+            value_offset=2,
+        )
+        defaults.update(overrides)
+        return TensorSpec(**defaults)
+
+    good = MetaFrame(
+        tensor_specs=[make_spec()],
+        payload_numel=10,
+        protocol_version=2,
+        sync_mode=SyncMode.DELTA,
+    )
+    validate_frame_tensor_specs(good, {0: entry})
+    # N=16 but shortened bit_length=8 with matching value_count=1/popcount.
+    with pytest.raises(ProtocolError, match="bit_length"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[
+                    make_spec(bit_length=8, value_count=1, value_offset=1)
+                ],
+                payload_numel=5,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    with pytest.raises(ProtocolError, match="shape"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[make_spec(shape=(8, 2))],
+                payload_numel=10,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    with pytest.raises(ProtocolError, match="dtype"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[make_spec(dtype="torch.bfloat16")],
+                payload_numel=10,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    # Overlapping bitmap/value segments.
+    with pytest.raises(ProtocolError, match="overlap|precede"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[make_spec(value_offset=1)],
+                payload_numel=9,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    # Gap in frame payload.
+    with pytest.raises(ProtocolError, match="gap|overlap"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[make_spec(value_offset=3)],
+                payload_numel=11,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    # Negative offset / out-of-bounds.
+    with pytest.raises(ProtocolError):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[make_spec(bitmap_offset=-1)],
+                payload_numel=10,
+                protocol_version=2,
+                sync_mode=SyncMode.DELTA,
+            ),
+            {0: entry},
+        )
+    # FULL shape/count bound.
+    with pytest.raises(ProtocolError, match="value_count"):
+        validate_frame_tensor_specs(
+            MetaFrame(
+                tensor_specs=[
+                    make_spec(
+                        encoding=TensorEncoding.FULL,
+                        value_count=4,
+                        value_offset=0,
+                    )
+                ],
+                payload_numel=64,
+                protocol_version=2,
+                sync_mode=SyncMode.FULL,
+            ),
+            {0: entry},
         )

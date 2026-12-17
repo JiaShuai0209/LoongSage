@@ -18,6 +18,7 @@ from coda.delta_sync.pack import (
 from coda.delta_sync.plan import PlanMismatchError, build_plan
 from coda.delta_sync.reorder import plan_tensor_windows
 from coda.delta_sync.types import TensorEncoding
+from coda.transfer_mesh.protocol import ManifestEntry, RoundControl, SyncMode, manifest_digest
 
 
 class _FakeSender:
@@ -46,6 +47,10 @@ class _FakeSender:
 
     def send_end(self):
         self.end_called += 1
+
+    def send_abort(self, reason=""):
+        self.aborted = getattr(self, "aborted", 0) + 1
+        self.abort_reason = reason
 
 
 def _fixture_table():
@@ -173,14 +178,12 @@ def test_streaming_packer_packs_full_skip_and_delta_tensors():
         tile_bits=8,
     )
     sender = _FakeSender()
-    control = object()
     packer = StreamingWeightPacker(
         table,
         plan,
         source,
         sender,
         broadcast_source=True,
-        control=control,
     )
     gen = torch.Generator().manual_seed(11)
     tensors = {
@@ -193,7 +196,7 @@ def test_streaming_packer_packs_full_skip_and_delta_tensors():
         "w0", "w1", "w2", "w3"
     )]
     stats = packer.run(exported)
-    assert sender.control is control
+    assert sender.control is None
     assert sender.end_called == 1
     assert stats.skip_tensors == 1
     assert stats.full_tensors == 1
@@ -249,24 +252,44 @@ def test_streaming_packer_popcount_mismatch_raises_plan_mismatch():
         packer.run(tensors)
 
 
-def test_non_broadcast_source_consumes_without_packing():
+def test_non_broadcast_source_consumes_without_packing(monkeypatch):
     table, (t0, *_rest) = _fixture_table()
     plan = build_plan(
         table,
         global_counts=[3, 0, 0, 0],
         dense_fallback_byte_ratio=10.0,
     )
-    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16])
-    source = StreamingBitmapSource(
-        table,
-        plan,
-        packed_local,
-        rank=0,
-        world_size=1,
-        reorder_rank=0,
-        window_bytes=4,
-        tile_bits=8,
+
+    class _StubSource:
+        rank = 1
+        reorder_rank = 0
+        world_size = 2
+        window_bytes = 4
+        tile_bits = 8
+        group = None
+        is_reorder_rank = False
+
+        def __init__(self):
+            self.seen = []
+            self.finished = False
+            self.decision = None
+
+        def bitmap_for(self, tensor_id):
+            self.seen.append(tensor_id)
+            return None
+
+        def finish(self):
+            self.finished = True
+
+        def bind_decision(self, decision):
+            self.decision = decision
+
+    import coda.delta_sync.pack as pack_mod
+
+    monkeypatch.setattr(
+        pack_mod, "agree_round_decision", lambda decision, **kwargs: decision
     )
+    source = _StubSource()
     sender = _FakeSender()
     packer = StreamingWeightPacker(
         table, plan, source, sender, broadcast_source=False
@@ -279,8 +302,153 @@ def test_non_broadcast_source_consumes_without_packing():
             ("w3", torch.zeros(4)),
         ]
     )
+    assert source.seen == [t0]
+    assert source.finished is True
     assert sender.full_calls == []
     assert sender.delta_calls == []
     assert sender.end_called == 0
     assert stats.delta_tensors == 0
-    assert source._finished
+
+def _control_for_table(table, plan, table_epoch=0, attempt_id=0):
+    entries = [
+        ManifestEntry(
+            tensor_id=spec.tensor_id,
+            hf_name=spec.hf_name,
+            shape=tuple(spec.shape),
+            dtype=str(spec.dtype),
+        )
+        for spec in table.tensors
+    ]
+    return RoundControl(
+        sync_mode=SyncMode.DELTA,
+        protocol_version=2,
+        delta_enabled=True,
+        table_epoch=table_epoch,
+        attempt_id=attempt_id,
+        base_version=plan.base_version,
+        target_version=1,
+        group_epoch=0,
+        manifest=entries,
+        manifest_digest=manifest_digest(entries),
+        plan=plan.encodings_bytes(),
+        tensor_count=len(entries),
+    )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["short", "extra", "order", "dtype"],
+)
+def test_packer_manifest_order_completeness_dtype_and_no_success_end(variant):
+    table, (t0, t1, t2, t3) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 2, 1],
+        global_full_flags=[False, False, False, True],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16, 23, 52])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+    sender = _FakeSender()
+    control = _control_for_table(table, plan)
+    packer = StreamingWeightPacker(
+        table,
+        plan,
+        source,
+        sender,
+        broadcast_source=True,
+        control=control,
+    )
+    gen = torch.Generator().manual_seed(3)
+    tensors = [
+        torch.randn(table.tensor(tid).shape, generator=gen, dtype=torch.float32)
+        for tid in (t0, t1, t2, t3)
+    ]
+    exported = [
+        ("w0", tensors[0]),
+        ("w1", tensors[1]),
+        ("w2", tensors[2]),
+        ("w3", tensors[3]),
+    ]
+    if variant == "short":
+        exported = exported[:-1]
+    elif variant == "extra":
+        exported = exported + [("w3", tensors[3])]
+    elif variant == "order":
+        exported = [exported[1], exported[0]] + exported[2:]
+    elif variant == "dtype":
+        exported = [("w0", tensors[0].to(torch.float16))] + exported[1:]
+    with pytest.raises(PlanMismatchError):
+        packer.run(exported)
+    assert sender.end_called == 0
+    assert getattr(sender, "aborted", 0) == 1
+    assert sender.control is control
+
+def test_packer_consumes_lazy_export_generator_in_lockstep():
+    table, (t0, t1, t2, t3) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 2, 1],
+        global_full_flags=[False, False, False, True],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16, 23, 52])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+
+    events = []
+
+    class _EventSender(_FakeSender):
+        def send_full(self, **kwargs):
+            events.append(("send_full", kwargs["name"]))
+            super().send_full(**kwargs)
+
+        def send_delta(self, **kwargs):
+            events.append(("send_delta", kwargs["name"]))
+            super().send_delta(**kwargs)
+
+        def send_end(self):
+            events.append(("send_end", None))
+            super().send_end()
+
+    sender = _EventSender()
+    packer = StreamingWeightPacker(
+        table, plan, source, sender, broadcast_source=True
+    )
+    gen = torch.Generator().manual_seed(5)
+    names = ["w0", "w1", "w2", "w3"]
+    shapes = [table.tensor(spec.tensor_id).shape for spec in table.tensors]
+
+    def export_generator():
+        for name, shape in zip(names, shapes):
+            events.append(("yield", name))
+            yield name, torch.randn(shape, generator=gen, dtype=torch.float32)
+
+    packer.run(export_generator())
+    assert events == [
+        ("yield", "w0"),
+        ("send_delta", "w0"),
+        ("yield", "w1"),
+        ("yield", "w2"),
+        ("send_delta", "w2"),
+        ("yield", "w3"),
+        ("send_full", "w3"),
+        ("send_end", None),
+    ]

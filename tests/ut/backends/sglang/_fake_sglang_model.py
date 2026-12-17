@@ -152,6 +152,14 @@ class FakeSGLangModel(nn.Module):
             )
 
 
+class FakeSGLangModelV4(FakeSGLangModel):
+    """V4-style variant whose ``load_weights`` calls ``post_load_weights``."""
+
+    def load_weights(self, weights) -> None:
+        super().load_weights(weights)
+        self.post_load_weights()
+
+
 def make_fake_sources(seed: int = 0, dtype: torch.dtype = torch.float32):
     """Version-0 source tensors in manifest order."""
     gen = torch.Generator().manual_seed(seed)

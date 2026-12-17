@@ -29,5 +29,6 @@ class FullSendReason(Enum):
     GROUP_MEMBER_CHANGED = auto()
     DENSE_FALLBACK = auto()
     MANDATORY_RELOAD = auto()
+    RECEIVER_NON_DIRECT = auto()
     RANK_FLAGGED = auto()
     ROUND_INVALIDATED = auto()

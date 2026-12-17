@@ -178,12 +178,12 @@ def or_bool_mask(
         done += chunk
 
 
-def popcount(packed: torch.Tensor, bit_length: int) -> int:
-    """Count set bits among the first ``bit_length`` bits of ``packed``."""
+def popcount_device(packed: torch.Tensor, bit_length: int) -> torch.Tensor:
+    """Count set bits as a device scalar tensor (no host synchronization)."""
     if bit_length < 0:
         raise ValueError(f"popcount: negative bit_length {bit_length}")
     if bit_length == 0:
-        return 0
+        return torch.zeros((), dtype=torch.int64, device=packed.device)
     bytes_needed = packed_bytes(bit_length)
     if packed.numel() < bytes_needed:
         raise ValueError(
@@ -192,8 +192,13 @@ def popcount(packed: torch.Tensor, bit_length: int) -> int:
         )
     buf = packed[:bytes_needed].clone()
     _mask_tail_bits(buf, bit_length)
-    table = _POPCOUNT_TABLE.to(packed.device)
-    return int(table[buf.long()].sum().item())
+    table = _POPCOUNT_TABLE.to(packed.device).to(torch.int64)
+    return table[buf.long()].sum(dtype=torch.int64)
+
+
+def popcount(packed: torch.Tensor, bit_length: int) -> int:
+    """Count set bits among the first ``bit_length`` bits of ``packed``."""
+    return int(popcount_device(packed, bit_length).item())
 
 
 def tail_is_zero(packed: torch.Tensor, bit_length: int) -> bool:
@@ -224,13 +229,15 @@ def popcount_range(
     if tile_bits <= 0:
         raise ValueError("tile_bits must be positive")
     _require_range(packed, bit_offset, bit_length, "popcount_range")
-    total = 0
+    total = torch.zeros((), dtype=torch.int64, device=packed.device)
     done = 0
     while done < bit_length:
         chunk = min(tile_bits, bit_length - done)
-        total += popcount(extract_bits(packed, bit_offset + done, chunk), chunk)
+        total = total + popcount_device(
+            extract_bits(packed, bit_offset + done, chunk), chunk
+        )
         done += chunk
-    return total
+    return int(total.item())
 
 
 # Chunk size for vectorized range popcounts.  Every temporary tensor inside
