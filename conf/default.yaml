@@ -393,3 +393,12 @@ trainer:
   env_vars:
     # Inject per-rank env vars into the train worker Ray actors (runtime_env).
     PYTORCH_ALLOC_CONF: expandable_segments:True
+
+transfer_mesh:
+  delta_sync:
+    # Default off: A-mode legacy full sync is byte-for-byte unchanged.
+    enable: false
+    mode: A                          # A legacy full | B source-only full | C delta
+    timeout: 600.0                   # seconds; ray.wait bound + report-exchange gloo timeout
+    audit_freq: 0                    # >0: every N-th sync round runs the full audit comparison
+    dense_fallback_byte_ratio: 0.8   # delta bytes / full bytes threshold
