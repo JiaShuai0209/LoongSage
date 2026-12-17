@@ -31,7 +31,6 @@ from coda.controller.weight_sync_commit import (
     WeightSyncSettings,
     build_weight_sync_channel_meta,
     collect_with_timeout,
-    execute_recovery,
 )
 from coda.delta_sync.config import parse_delta_sync_config
 from coda.delta_sync.metrics import merge_weight_sync_metrics
@@ -324,19 +323,6 @@ class Trainer:
         logger.info("[channel_meta] ChannelMeta: %s", meta)
         return meta
 
-    def _execute_weight_sync_recovery(self, recovery) -> None:
-        logger.warning(
-            "[weight_sync] recovering target=%d table_epoch=%d engines=%s",
-            recovery.target_version,
-            recovery.table_epoch,
-            recovery.failed_engine_ids,
-        )
-        execute_recovery(
-            recovery,
-            kill_fn=self.rollout_manager.kill_engines,
-            recover_fn=self.rollout_manager.recover_faulty_engines,
-        )
-
     def _update_merged_receiver_rules(self, train_values) -> None:
         rules_list = []
         for value in train_values:
@@ -365,10 +351,7 @@ class Trainer:
         audit_rollout_values: list = []
         plan = None
         while True:
-            if (
-                self.config.rollout.use_fault_tolerance
-                and not state.awaiting_recovery
-            ):
+            if self.config.rollout.use_fault_tolerance:
                 logger.info("[channel_meta] recovering faulty engines ...")
                 t0 = time.perf_counter()
                 self.rollout_manager.recover_faulty_engines()
@@ -376,9 +359,7 @@ class Trainer:
             new_engines = self.rollout_manager.num_new_engines > 0
             if plan is None:
                 plan = state.begin_round(
-                    target_version=(
-                        target_version if not state.awaiting_recovery else None
-                    ),
+                    target_version=target_version,
                     new_engines=new_engines,
                     receiver_rules=self._merged_receiver_rules,
                     rollout_targets=self.rollout_manager.rollout_engine_targets(),
@@ -406,12 +387,7 @@ class Trainer:
                 timed_out=timed_out,
             )
             if not outcome.success:
-                recovery = state.fail_round(plan, outcome)
-                t0 = time.perf_counter()
-                self._execute_weight_sync_recovery(recovery)
-                recovery_seconds += time.perf_counter() - t0
-                plan = None
-                continue
+                state.fail_round(plan, outcome)
             train_values = [item.value for item in train_items if item.value is not None]
             rollout_values = [item.value for item in rollout_items if item.value is not None]
             if plan.audit_round:

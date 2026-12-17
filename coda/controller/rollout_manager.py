@@ -251,38 +251,6 @@ class RolloutManager:
                 rank_base += engine_world_size
         return targets
 
-    def kill_engines(self, engine_ids) -> None:
-        """Kill engines fail-closed and independently confirm they exited.
-
-        ``ReplicaGroup.terminate_engine`` does not swallow shutdown/ray.kill
-        errors; ``terminate_and_confirm`` additionally requires an explicit
-        exit confirmation before returning.  Any failure propagates and the
-        caller must stop rather than start recovery.
-        """
-        from coda.controller.weight_sync_commit import terminate_and_confirm
-
-        mapping = {}
-        engine_id = 0
-        for replica in self.replica_groups:
-            engines = list(replica.engines)
-            for local_index, _engine in enumerate(engines):
-                mapping[engine_id] = (replica, local_index)
-                engine_id += 1
-        wanted = sorted({int(engine_id) for engine_id in engine_ids})
-        for engine_id in wanted:
-            if engine_id not in mapping:
-                raise RuntimeError(f"unknown rollout engine id {engine_id}")
-
-        def kill_fn(engine_id: int):
-            replica, local_index = mapping[engine_id]
-            replica.terminate_engine(local_index)
-
-        def confirm_fn(engine_id: int) -> bool:
-            replica, local_index = mapping[engine_id]
-            return bool(replica.confirm_engine_exited(local_index))
-
-        terminate_and_confirm(wanted, kill_fn=kill_fn, confirm_fn=confirm_fn)
-
     def async_update_weights(self, meta: ChannelMeta, weight_version: int):
         """Async update weights for all rollout engines.
 

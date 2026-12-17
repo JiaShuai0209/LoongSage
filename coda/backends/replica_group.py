@@ -2,7 +2,6 @@
 
 import logging
 import threading
-import time
  
 import ray
 import requests
@@ -22,25 +21,6 @@ _BASE_PORT_BY_WORKER_TYPE = {
     "prefill": 4000,
     "decode": 6000,
 }
-
-
-def _confirm_actor_exited(actor, timeout: float = 10.0) -> bool:
-    """Return True only on explicit RayActorError proof that the actor is dead.
-
-    A live actor may raise a RayTaskError (e.g. health_generate HTTP failure),
-    and timeouts/unreachable errors are not proof of exit: those keep polling
-    until the deadline and then return False (fail closed).
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            ray.get(actor.health_generate.remote(timeout=0.5), timeout=1.0)
-        except ray.exceptions.RayActorError:
-            return True
-        except (ray.exceptions.RayError, TimeoutError, OSError, RuntimeError):
-            pass
-        time.sleep(0.2)
-    return False
 
 
 class ReplicaGroup:
@@ -70,9 +50,6 @@ class ReplicaGroup:
         # Serializes kill_engine (health monitor thread) with recovery (trainer thread): recovery
         # never sees a half-killed engine, nor rebuilds on GPUs an old engine still holds.
         self.lock = threading.Lock()
-        # Slots cleared by the strict terminate_engine path after explicit
-        # actor-death + server-process-exit confirmation.
-        self._confirmed_exited_slots: set[int] = set()
  
     @property
     def _nodes_per_engine(self):
@@ -176,7 +153,6 @@ class ReplicaGroup:
         for (slot, engine), worker_url in zip(new_engines, worker_urls, strict=True):
             self.all_engines[slot] = engine
             self.worker_urls[slot] = worker_url
-            self._confirmed_exited_slots.discard(slot)
         self.num_new_engines = len(new_engines)
 
     def _remove_worker_from_router(self, worker_url: str, timeout: float = 30.0) -> None:
@@ -197,94 +173,42 @@ class ReplicaGroup:
             logger.warning(f"Failed to remove worker {worker_url} from router (e: {e})")
 
     def kill_engine(self, rollout_engine_id: int, shutdown_timeout: float = 180.0):
-        """Strict engine termination (same fail-closed path as Controller recovery)."""
-        return self.terminate_engine(rollout_engine_id, shutdown_timeout)
+        """Kill an engine and all its replicas in the replica group.
 
-    def terminate_engine(
-        self,
-        rollout_engine_id: int,
-        shutdown_timeout: float = 180.0,
-        *,
-        confirm_fn=None,
-        process_confirm_fn=None,
-    ) -> None:
-        """Kill an engine fail-closed and confirm actor death and process exit.
+        Holds ``self.lock`` for the whole kill, so recovery only sees the engine
+        fully alive or fully gone. The worker is removed from the router first, so no new
+        request reaches it, and so the removal does not depend on a possibly hung actor.
 
-        Requires: shutdown request succeeds, the SGLang server process is
-        confirmed exited, ray.kill succeeds, and the actor is confirmed dead
-        (RayActorError).  A slot already cleared without going through this
-        confirmation is rejected rather than treated as exited.
+        Args:
+            rollout_engine_id: The ID of the engine to kill.
+            shutdown_timeout: Seconds to wait for each actor's ``shutdown()`` before killing it anyway.
         """
         slots = range(
             rollout_engine_id * self._nodes_per_engine,
             (rollout_engine_id + 1) * self._nodes_per_engine,
         )
-        confirm = confirm_fn or _confirm_actor_exited
         with self.lock:
-            errors: list[str] = []
+            logger.info(f"Killing replica group {rollout_engine_id}...")
             for i in slots:
                 if self.worker_urls[i] is not None:
                     self._remove_worker_from_router(self.worker_urls[i])
+                    self.worker_urls[i] = None
             for i in slots:
                 engine = self.all_engines[i]
-                if engine is None:
-                    if i in self._confirmed_exited_slots:
-                        continue
-                    errors.append(
-                        f"slot {i}: already empty without an exit confirmation"
-                    )
-                    continue
-                try:
-                    ray.get(engine.shutdown.remote(), timeout=shutdown_timeout)
-                except ray.exceptions.RayError as exc:
-                    errors.append(
-                        f"slot {i}: shutdown failed: {type(exc).__name__}: {exc}"
-                    )
-                    continue
-                try:
-                    if process_confirm_fn is not None:
-                        process_exited = bool(process_confirm_fn(engine))
-                    else:
-                        process_exited = bool(
-                            ray.get(engine.confirm_shutdown.remote(), timeout=10.0)
-                        )
-                except (ray.exceptions.RayError, TimeoutError, OSError) as exc:
-                    errors.append(
-                        f"slot {i}: process exit confirmation failed: "
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                    continue
-                if not process_exited:
-                    errors.append(f"slot {i}: server process still alive after shutdown")
-                    continue
-                try:
-                    ray.kill(engine)
-                except ray.exceptions.RayError as exc:
-                    errors.append(
-                        f"slot {i}: ray.kill failed: {type(exc).__name__}: {exc}"
-                    )
-                    continue
-                if not confirm(engine):
-                    errors.append(f"slot {i}: actor exit not confirmed")
-                    continue
+                if engine:
+                    logger.info(f"Shutting down and killing engine at index {i}")
+                    try:
+                        ray.get(engine.shutdown.remote(), timeout=shutdown_timeout)
+                    except Exception as e:
+                        logger.warning(f"Shutdown of engine at index {i} failed, killing it anyway (e: {e})")
+                    try:
+                        ray.kill(engine)
+                        logger.info(f"Successfully killed engine at index {i}")
+                    except Exception as e:
+                        logger.warning(f"Fail to kill engine at index {i} (e: {e})")
+                else:
+                    logger.info(f"Engine at index {i} is already None")
                 self.all_engines[i] = None
-                self.worker_urls[i] = None
-                self._confirmed_exited_slots.add(i)
-            if errors:
-                raise RuntimeError(
-                    f"engine {rollout_engine_id} kill not confirmed: {errors}"
-                )
-
-    def confirm_engine_exited(self, rollout_engine_id: int) -> bool:
-        slots = range(
-            rollout_engine_id * self._nodes_per_engine,
-            (rollout_engine_id + 1) * self._nodes_per_engine,
-        )
-        return all(
-            self.all_engines[i] is None
-            and i in self._confirmed_exited_slots
-            for i in slots
-        )
 
     def offload(self, tags: list[str] | None = None):
         """Fire release_memory_occupation on all engines (non-blocking).

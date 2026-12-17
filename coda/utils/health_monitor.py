@@ -195,17 +195,7 @@ class RolloutHealthMonitor:
                 f"Health check failed for rollout engine {rollout_engine_id} "
                 f"(ray timeout or error). Killing actor. Exception: {e}"
             )
-            try:
-                self._replica_group.terminate_engine(
-                    rollout_engine_id=rollout_engine_id
-                )
-            except (RuntimeError, ray.exceptions.RayError) as exc:
-                logger.error(
-                    "Strict engine termination not confirmed for rollout engine %s; "
-                    "leaving it for recovery: %s",
-                    rollout_engine_id,
-                    exc,
-                )
+            self._replica_group.kill_engine(rollout_engine_id=rollout_engine_id)
         else:
             logger.info(f"Health check passed for rollout engine {rollout_engine_id}")
 

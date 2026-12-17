@@ -40,13 +40,8 @@ class WeightSyncFailStop(RuntimeError):
     """Unrecoverable weight-sync failure: the service must stop."""
 
 
-class KillConfirmationError(RuntimeError):
-    """An engine could not be killed and confirmed exited."""
-
-
 class SyncPhase(str, Enum):
     READY = "ready"
-    RECOVERING = "recovering"
     FAILED = "failed"
 
 
@@ -68,7 +63,6 @@ class RoundPlan:
     receiver_rules_digest: str
     force_full_reason: Optional[FullSendReason]
     round_number: int
-    is_recovery: bool
     new_engines: bool
     rollout_targets: tuple[tuple[int, int], ...] = ()
 
@@ -94,15 +88,6 @@ class RoundOutcome:
     train_pending: int = 0
     rollout_pending: int = 0
 
-
-@dataclass(frozen=True)
-class RecoveryPlan:
-    target_version: int
-    table_epoch: int
-    group_epoch: int
-    recreate: bool
-    force_full_reason: FullSendReason
-    failed_engine_ids: tuple[int, ...]
 
 
 def _ref_index(refs: Sequence[Any]) -> dict[Any, int]:
@@ -178,34 +163,6 @@ def collect_with_timeout(
             )
     timed_out = bool(pending)
     return results, timed_out
-
-
-def terminate_and_confirm(
-    engine_ids: Sequence[int],
-    *,
-    kill_fn: Callable[[int], None],
-    confirm_fn: Callable[[int], bool],
-) -> None:
-    """Kill each engine and independently confirm exit; fail closed otherwise."""
-    for engine_id in engine_ids:
-        kill_fn(int(engine_id))
-    for engine_id in engine_ids:
-        confirmed = bool(confirm_fn(int(engine_id)))
-        if not confirmed:
-            raise KillConfirmationError(
-                f"engine {engine_id} is still alive after kill"
-            )
-
-
-def execute_recovery(
-    recovery: RecoveryPlan,
-    *,
-    kill_fn: Callable[[Sequence[int]], None],
-    recover_fn: Callable[[], None],
-) -> None:
-    """Run C3 recovery: kill+confirm first; only then rebuild engines."""
-    kill_fn(recovery.failed_engine_ids)
-    recover_fn()
 
 
 def _rules_digest(rules: Optional[Mapping[str, Any]]) -> str:
@@ -290,18 +247,9 @@ class WeightSyncCommitStateMachine:
         self._receiver_rules: Optional[dict] = None
         self._last_round_all_committed = False
         self._last_committed_table_epoch: Optional[int] = None
-        self._awaiting_recovery = False
-        self._recovery_target: Optional[int] = None
-        self._recovery_count = 0
         self._failed_stop_error: Optional[str] = None
         self._awaiting_audit = False
         self._pending_audit_plan: Optional[RoundPlan] = None
-        self._recovery_targets: tuple[tuple[int, int], ...] = ()
-        self._recovery_in_progress = False
-
-    @property
-    def awaiting_recovery(self) -> bool:
-        return self._awaiting_recovery
 
     @property
     def awaiting_audit(self) -> bool:
@@ -311,13 +259,7 @@ class WeightSyncCommitStateMachine:
     def phase(self) -> SyncPhase:
         if self._failed_stop_error is not None:
             return SyncPhase.FAILED
-        if self._awaiting_recovery:
-            return SyncPhase.RECOVERING
         return SyncPhase.READY
-
-    @property
-    def recovery_target_version(self) -> Optional[int]:
-        return self._recovery_target
 
     @property
     def receiver_rules(self) -> Optional[dict]:
@@ -332,19 +274,10 @@ class WeightSyncCommitStateMachine:
         return self._failed_stop_error
 
     def allow_sampling(self) -> bool:
-        return (
-            self._failed_stop_error is None
-            and not self._awaiting_recovery
-            and not self._recovery_in_progress
-            and not self._awaiting_audit
-        )
+        return self._failed_stop_error is None and not self._awaiting_audit
 
     def allow_training(self) -> bool:
         return self.allow_sampling()
-
-    @property
-    def recovery_count(self) -> int:
-        return self._recovery_count
 
     def begin_round(
         self,
@@ -360,28 +293,17 @@ class WeightSyncCommitStateMachine:
             raise RuntimeError(
                 "previous round still requires its audit FULL transfer"
             )
-        is_recovery = self._awaiting_recovery
-        if is_recovery:
-            recovery_target = self._recovery_target
-            if target_version is not None and int(target_version) != recovery_target:
-                raise ValueError(
-                    f"recovery must resend target {recovery_target}, got {target_version}"
-                )
-            target = int(recovery_target)
-            self._awaiting_recovery = False
-            self._recovery_in_progress = True
-        else:
-            target = (
-                self.committed_version + 1
-                if target_version is None
-                else int(target_version)
+        target = (
+            self.committed_version + 1
+            if target_version is None
+            else int(target_version)
+        )
+        if target <= self.committed_version:
+            raise ValueError(
+                f"target_version {target} must exceed committed_version "
+                f"{self.committed_version}"
             )
-            if target <= self.committed_version:
-                raise ValueError(
-                    f"target_version {target} must exceed committed_version "
-                    f"{self.committed_version}"
-                )
-            self.round_number += 1
+        self.round_number += 1
         self.attempt_counter += 1
         attempt = self.attempt_counter
         base = self.committed_version
@@ -398,14 +320,12 @@ class WeightSyncCommitStateMachine:
             self._receiver_rules = new_rules
             self._rule_digest = new_digest
 
-        recreate = bool(new_engines or is_recovery)
-        if recreate and not is_recovery:
+        recreate = bool(new_engines)
+        if recreate:
             self.group_epoch += 1
 
         force_reason: Optional[FullSendReason] = None
-        if is_recovery:
-            force_reason = FullSendReason.RECOVERY_FULL
-        elif not self.settings.delta_capable:
+        if not self.settings.delta_capable:
             force_reason = FullSendReason.DELTA_DISABLED
         elif new_engines:
             force_reason = FullSendReason.MANDATORY_RELOAD
@@ -428,13 +348,10 @@ class WeightSyncCommitStateMachine:
 
         audit_due = (
             self.settings.audit_freq > 0
-            and not is_recovery
             and self.round_number % self.settings.audit_freq == 0
         )
         audit_due_after = bool(audit_due and sync_mode is SyncMode.DELTA)
         targets = self._normalize_rollout_targets(rollout_targets)
-        if is_recovery and rollout_targets is None and self._recovery_targets:
-            targets = self._recovery_targets
 
         return RoundPlan(
             attempt_id=attempt,
@@ -453,7 +370,6 @@ class WeightSyncCommitStateMachine:
             receiver_rules_digest=self._rule_digest,
             force_full_reason=force_reason,
             round_number=self.round_number,
-            is_recovery=is_recovery,
             new_engines=bool(new_engines),
             rollout_targets=targets,
         )
@@ -509,7 +425,6 @@ class WeightSyncCommitStateMachine:
             receiver_rules_digest=source.receiver_rules_digest,
             force_full_reason=FullSendReason.AUDIT_ROUND,
             round_number=source.round_number,
-            is_recovery=False,
             new_engines=False,
             rollout_targets=source.rollout_targets,
         )
@@ -767,43 +682,13 @@ class WeightSyncCommitStateMachine:
             rollout_pending=rollout_pending,
         )
 
-    def fail_round(self, plan: RoundPlan, outcome: RoundOutcome) -> RecoveryPlan:
+    def fail_round(self, plan: RoundPlan, outcome: RoundOutcome) -> None:
+        """Any failed sync round is fail-stop: no version advance, no bitmap clear."""
         if outcome.success:
             raise ValueError("fail_round requires a failed outcome")
-        if outcome.failure_side == "training":
-            self._failed_stop_error = outcome.error or "training side failed"
-            raise WeightSyncFailStop(self._failed_stop_error)
-        if not self.settings.use_fault_tolerance:
-            self._failed_stop_error = (
-                f"inference failure with use_fault_tolerance=false: {outcome.error}"
-            )
-            raise WeightSyncFailStop(self._failed_stop_error)
-        self._awaiting_recovery = True
-        self._recovery_in_progress = False
-        self._awaiting_audit = False
-        self._pending_audit_plan = None
-        self._recovery_target = plan.target_version
-        self._recovery_targets = plan.rollout_targets
-        self.table_epoch += 1
-        self.group_epoch += 1
-        self._last_round_all_committed = False
-        self._last_committed_table_epoch = None
-        self._recovery_count += 1
-        killed = outcome.failed_engine_ids or tuple(
-            range(self.settings.rollout_engine_count)
-        )
-        return RecoveryPlan(
-            target_version=plan.target_version,
-            table_epoch=self.table_epoch,
-            group_epoch=self.group_epoch,
-            recreate=True,
-            force_full_reason=FullSendReason.RECOVERY_FULL,
-            failed_engine_ids=tuple(sorted(killed)),
-        )
-
-    def abandon_recovery(self, error: str) -> None:
-        self._failed_stop_error = str(error)
-        self._awaiting_recovery = False
+        detail = outcome.error or f"{outcome.failure_side or 'sync'} failure"
+        self._failed_stop_error = detail
+        raise WeightSyncFailStop(detail)
 
     def commit_round(
         self,
@@ -871,9 +756,6 @@ class WeightSyncCommitStateMachine:
             raise WeightSyncFailStop(error)
         self.committed_version = plan.target_version
         self._last_committed_table_epoch = plan.table_epoch
-        self._awaiting_recovery = False
-        self._recovery_in_progress = False
-        self._recovery_target = None
         if plan.audit_due_after:
             self._awaiting_audit = True
             self._pending_audit_plan = plan

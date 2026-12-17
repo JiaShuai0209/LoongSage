@@ -39,10 +39,7 @@ FetchedResult = _mod.FetchedResult
 SyncPhase = _mod.SyncPhase
 WeightSyncCommitStateMachine = _mod.WeightSyncCommitStateMachine
 WeightSyncFailStop = _mod.WeightSyncFailStop
-KillConfirmationError = _mod.KillConfirmationError
 collect_with_timeout = _mod.collect_with_timeout
-terminate_and_confirm = _mod.terminate_and_confirm
-execute_recovery = _mod.execute_recovery
 
 
 def _settings(**overrides):
@@ -250,7 +247,7 @@ def test_all_success_advances_only_after_commit_confirmations():
     "failure_kind",
     ["rollout_success_false", "rollout_end_false", "rollout_timeout"],
 )
-def test_inference_failure_never_commits_and_recovers_same_target_full(failure_kind):
+def test_inference_failure_fail_stops_without_commit(failure_kind):
     state = _ready_state()
     plan = state.begin_round()
     assert plan.sync_mode is SyncMode.DELTA
@@ -271,40 +268,15 @@ def test_inference_failure_never_commits_and_recovers_same_target_full(failure_k
     )
     assert not outcome.success
     assert outcome.failure_side == "inference"
-    recovery = state.fail_round(plan, outcome)
-    assert state.committed_version == 1
-    assert state.awaiting_recovery
-    assert not state.allow_sampling() and not state.allow_training()
-    assert recovery.target_version == plan.target_version
-    assert recovery.table_epoch == plan.table_epoch + 1
-    assert recovery.recreate is True
-    assert recovery.force_full_reason is FullSendReason.RECOVERY_FULL
     expected_engine = 0 if failure_kind == "rollout_end_false" else 1
-    assert recovery.failed_engine_ids == (expected_engine,)
-
-    recovery_plan = state.begin_round()
-    assert recovery_plan.is_recovery
-    assert recovery_plan.target_version == plan.target_version
-    assert recovery_plan.sync_mode is SyncMode.FULL
-    assert recovery_plan.recreate is True
-    assert recovery_plan.table_epoch == recovery.table_epoch
-    assert recovery_plan.attempt_id == plan.attempt_id + 1
-    assert not state.allow_sampling()
-    outcome2 = state.evaluate_round(
-        recovery_plan,
-        train_results=_train_items(
-            recovery_plan, reports=_receiver_reports(recovery_plan)
-        ),
-        rollout_results=_engine_items(recovery_plan),
-    )
-    assert outcome2.success
-    state.commit_round(recovery_plan, _commit_items(recovery_plan))
-    assert state.committed_version == plan.target_version
-    assert state.allow_sampling()
-    next_plan = state.begin_round()
-    assert next_plan.target_version == plan.target_version + 1
-    assert next_plan.sync_mode is SyncMode.DELTA
-    assert next_plan.table_epoch == recovery.table_epoch
+    assert outcome.failed_engine_ids == (expected_engine,)
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(plan, outcome)
+    assert state.committed_version == 1
+    assert state.phase is SyncPhase.FAILED
+    assert not state.allow_sampling() and not state.allow_training()
+    with pytest.raises(WeightSyncFailStop):
+        state.begin_round()
 
 
 def test_training_timeout_or_failure_fail_stops_even_with_fault_tolerance():
@@ -409,18 +381,16 @@ def test_receiver_failure_in_source_report_is_inference_not_training():
         receiver_failed_ranks=(3,),
     )
     rollout = _engine_items(plan)  # HTTP update + end both success
-    outlier = None
-    outlier = state.evaluate_round(
+    outcome = state.evaluate_round(
         plan, train_results=train, rollout_results=rollout
     )
-    assert not outlier.success
-    assert outlier.failure_side == "inference"
-    assert outlier.failed_engine_ids == (1,)
+    assert not outcome.success
+    assert outcome.failure_side == "inference"
+    assert outcome.failed_engine_ids == (1,)
     assert state.committed_version == 1
-    recovery = state.fail_round(plan, outlier)
-    assert recovery.failed_engine_ids == (1,)
-    assert recovery.recreate and recovery.force_full_reason is FullSendReason.RECOVERY_FULL
-    assert state.awaiting_recovery
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(plan, outcome)
+    assert state.phase is SyncPhase.FAILED
     assert not state.allow_sampling()
 
 
@@ -554,7 +524,7 @@ def test_audit_round_runs_after_delta_commit_and_does_not_advance_version():
     assert next_plan.sync_mode is SyncMode.DELTA
 
 
-def test_audit_mismatch_blocks_and_recovers_without_advancing_version():
+def test_audit_mismatch_fail_stops_without_advancing_version():
     state = _ready_state(audit_freq=1)
     plan = state.begin_round()
     state.evaluate_round(
@@ -575,28 +545,11 @@ def test_audit_mismatch_blocks_and_recovers_without_advancing_version():
     )
     assert not audit_outcome.success
     assert audit_outcome.failure_side == "inference"
-    recovery = state.fail_round(audit_plan, audit_outcome)
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(audit_plan, audit_outcome)
     assert state.committed_version == committed_after_delta
-    assert recovery.target_version == committed_after_delta
-    assert recovery.table_epoch == audit_plan.table_epoch + 1
-    assert recovery.recreate is True
+    assert state.phase is SyncPhase.FAILED
     assert not state.allow_sampling()
-    recovery_plan = state.begin_round()
-    assert recovery_plan.is_recovery
-    assert recovery_plan.target_version == committed_after_delta
-    assert recovery_plan.sync_mode is SyncMode.FULL
-    out = state.evaluate_round(
-        recovery_plan,
-        train_results=_train_items(
-            recovery_plan, reports=_receiver_reports(recovery_plan)
-        ),
-        rollout_results=_engine_items(recovery_plan),
-    )
-    assert out.success
-    state.commit_round(recovery_plan, _commit_items(recovery_plan))
-    assert state.committed_version == committed_after_delta
-    assert state.allow_sampling()
-    assert state.begin_round().sync_mode is SyncMode.DELTA
 
 
 def test_audit_result_ok_false_never_commits_regular_round():
@@ -678,76 +631,6 @@ def test_collect_with_timeout_separates_pending_errors_and_values():
     assert items[0].value == {"ok": True}
     assert "boom" in items[1].error
     assert items[2].pending is True
-
-
-def test_kill_confirmation_fail_closed_and_no_recovery_on_kill_error():
-    calls = []
-
-    def kill_fn(engine_id):
-        calls.append(engine_id)
-
-    def confirm_false(engine_id):
-        return False
-
-    with pytest.raises(KillConfirmationError):
-        terminate_and_confirm([0, 1], kill_fn=kill_fn, confirm_fn=confirm_false)
-    assert calls == [0, 1]
-
-    def kill_raises(engine_id):
-        raise RuntimeError("ray.kill failed")
-
-    confirmed = []
-    with pytest.raises(RuntimeError, match="ray.kill failed"):
-        terminate_and_confirm(
-            [0], kill_fn=kill_raises, confirm_fn=lambda e: confirmed.append(e) or True
-        )
-    assert confirmed == []
-
-    terminate_and_confirm(
-        [0], kill_fn=lambda e: calls.append(e), confirm_fn=lambda e: True
-    )
-
-    state = _ready_state()
-    plan = state.begin_round()
-    rollout = _engine_items(plan)
-    rollout[0].value.success = False
-    outcome = state.evaluate_round(
-        plan,
-        train_results=_train_items(plan, reports=_receiver_reports(plan)),
-        rollout_results=rollout,
-    )
-    recovery = state.fail_round(plan, outcome)
-    recovered = []
-
-    def bad_kill(engine_ids):
-        raise RuntimeError("ray.kill failed; engine not confirmed dead")
-
-    with pytest.raises(RuntimeError, match="ray.kill failed"):
-        execute_recovery(
-            recovery, kill_fn=bad_kill, recover_fn=lambda: recovered.append(True)
-        )
-    assert recovered == []
-    assert state.committed_version == 1
-
-
-def test_execute_recovery_orders_kill_before_recover():
-    state = _ready_state()
-    plan = state.begin_round()
-    rollout = _engine_items(plan)
-    rollout[0].value.success = False
-    outcome = state.evaluate_round(
-        plan,
-        train_results=_train_items(plan, reports=_receiver_reports(plan)),
-        rollout_results=rollout,
-    )
-    recovery = state.fail_round(plan, outcome)
-    order = []
-    execute_recovery(
-        recovery,
-        kill_fn=lambda ids: order.append(("kill", tuple(ids))),
-        recover_fn=lambda: order.append(("recover", None)),
-    )
-    assert [item[0] for item in order] == ["kill", "recover"]
 
 
 def test_cross_node_single_replica_uses_one_http_receipt_for_16_ranks():
@@ -848,10 +731,10 @@ def test_cross_node_single_replica_uses_one_http_receipt_for_16_ranks():
     assert not missing.success
     assert missing.failure_side == "inference"
     assert missing.failed_engine_ids == (0,)
-    recovery = state2.fail_round(plan2, missing)
-    assert recovery.failed_engine_ids == (0,)
-    assert recovery.target_version == 1
+    with pytest.raises(WeightSyncFailStop):
+        state2.fail_round(plan2, missing)
     assert state2.committed_version == 0
+    assert state2.phase is SyncPhase.FAILED
 
     # One failed receiver rank on the two-node replica maps to the single engine.
     state3 = WeightSyncCommitStateMachine(settings)
@@ -865,6 +748,8 @@ def test_cross_node_single_replica_uses_one_http_receipt_for_16_ranks():
     assert failed.failure_side == "inference"
     assert failed.failed_receiver_ranks == (40,)
     assert failed.failed_engine_ids == (0,)
+    with pytest.raises(WeightSyncFailStop):
+        state3.fail_round(plan3, failed)
     assert state3.committed_version == 0
 
 

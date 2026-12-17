@@ -209,8 +209,7 @@ def test_default_train_loop_failure_stops_before_next_round():
             raise trainer_mod.__dict__.get("WeightSyncFailStop", RuntimeError)("stop")
         return target
 
-    source_func = trainer_mod.Trainer._execute_weight_sync_recovery
-    fail_stop = source_func.__globals__.get("WeightSyncFailStop", RuntimeError)
+    fail_stop = RuntimeError
 
     def sync_fail(target, step=None):
         syncs.append((target, step))
