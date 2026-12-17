@@ -57,8 +57,9 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
         dist.barrier(group=group)
         builder = ContributionTableBuilder()
         tid = builder.add_tensor("w", (4,), torch.float32)
-        builder.add_regions(tid, direct_regions(0, 0, (4,)))
-        table = builder.build(local_bit_lengths={0: 4, 1: 0})
+        owner_rank = rank if scenario == "geometry" else 0
+        builder.add_regions(tid, direct_regions(owner_rank, 0, (4,)))
+        table = builder.build(local_bit_lengths={0: 4, 1: 4})
         counts = [1]
         if scenario == "encoding" and rank == 1:
             counts = [0]
@@ -66,10 +67,15 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
             table, counts, dense_fallback_byte_ratio=10.0
         )
         window_bytes = 2 if (scenario == "window" and rank == 1) else 1
+        source_plan = plan
+        if scenario == "source_plan" and rank == 1:
+            source_plan = build_plan(
+                table, [0], dense_fallback_byte_ratio=10.0
+            )
         local_bitmap = bitmap.pack_bools(torch.zeros(4, dtype=torch.bool))
         source = StreamingBitmapSource(
             table,
-            plan,
+            source_plan,
             local_bitmap,
             rank=rank,
             world_size=2,
@@ -133,7 +139,9 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
         )
 
 
-@pytest.mark.parametrize("scenario", ["encoding", "window", "control"])
+@pytest.mark.parametrize(
+    "scenario", ["encoding", "window", "control", "geometry", "source_plan"]
+)
 def test_round_decision_mismatch_fails_all_ranks_before_control_or_data(scenario):
     dist_file = os.path.join(
         "/private/tmp",
@@ -180,6 +188,11 @@ def test_round_decision_mismatch_fails_all_ranks_before_control_or_data(scenario
                 f"rank {item.get('rank')} failed: {item.get('error')}\n"
                 f"{item.get('tb', '')}"
             )
-        assert "decision mismatch" in item["raised"] or "control" in item["raised"]
+        assert (
+            "decision mismatch" in item["raised"]
+            or "control" in item["raised"]
+            or "geometry" in item["raised"]
+            or "source.plan" in item["raised"]
+        )
         assert item["calls"] == 0
         assert item["next_index"] == 0

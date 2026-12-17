@@ -746,11 +746,12 @@ def test_map_changed_indices_temporaries_follow_input_device(monkeypatch):
     monkeypatch.setattr(torch, "ones", checked_ones)
     monkeypatch.setattr(torch, "full", checked_full)
     indices = torch.tensor([1, 5, 9], dtype=torch.int64)
-    dst, pos = direct_write._map_changed_indices(target, indices)
-    assert dst.device == indices.device and pos.device == indices.device
+    dst, valid = direct_write._map_changed_indices(target, indices)
+    assert dst.device == indices.device and valid.device == indices.device
+    assert valid.tolist() == [True, True, True]
     empty_indices = torch.empty(0, dtype=torch.int64)
-    dst0, pos0 = direct_write._map_changed_indices(target, empty_indices)
-    assert dst0.device == empty_indices.device and pos0.device == empty_indices.device
+    dst0, valid0 = direct_write._map_changed_indices(target, empty_indices)
+    assert dst0.device == empty_indices.device and valid0.device == empty_indices.device
     assert devices
 
 
@@ -869,17 +870,12 @@ def test_tiled_delta_unpack_matches_full_order_and_is_bounded():
     mask = torch.zeros(11, dtype=torch.bool)
     mask[[1, 4, 8, 10]] = True
     packed = bitmap.pack_bools(mask)
-    values = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
-    indices = []
-    collected = []
-    for tile_indices, tile_values in direct_write._iter_delta_tiles(
-        packed, 11, values, tile_bits=3
-    ):
-        assert tile_indices.numel() == tile_values.numel()
-        indices.append(tile_indices)
-        collected.append(tile_values)
-    assert torch.equal(torch.cat(indices), torch.tensor([1, 4, 8, 10]))
-    assert torch.equal(torch.cat(collected), values)
+    expected = torch.tensor([1, 4, 8, 10], dtype=torch.int64)
+    for tile_bits in (1, 3, 5, 16):
+        indices = direct_write._compact_changed_indices(
+            packed, 11, 4, tile_bits=tile_bits
+        )
+        assert torch.equal(indices, expected)
 
 def test_apply_rejects_short_bit_length_spec_before_any_write():
     model, old_sources, recording = _record()
@@ -979,4 +975,162 @@ def test_normalize_device_resolves_cuda_index(monkeypatch):
     assert channel_loader.default_expected_device() == torch.device("cuda:3")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert channel_loader.default_expected_device() == torch.device("cpu")
+
+class _OpCounter:
+    def __init__(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        self.local_scalar = 0
+        self.nonzero = 0
+        self._base = TorchDispatchMode
+        self._mode = self._make_mode()
+
+    def _make_mode(self):
+        outer = self
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _Mode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                name = func._schema.name
+                if name == "aten::_local_scalar_dense":
+                    outer.local_scalar += 1
+                elif name == "aten::nonzero":
+                    outer.nonzero += 1
+                return func(*args, **(kwargs or {}))
+
+        return _Mode()
+
+    def __enter__(self):
+        self._mode.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._mode.__exit__(*exc)
+
+
+def test_pack_validation_and_selection_host_reads_constant_across_chunks(monkeypatch):
+    import coda.delta_sync.pack as pack_mod
+
+    n = 96
+    gen = torch.Generator().manual_seed(21)
+    mask = torch.rand(n, generator=gen) < 0.2
+    k = int(mask.sum().item())
+    packed = bitmap.pack_bools(mask)
+    tensor = torch.randn(n, generator=gen, dtype=torch.float32)
+    results = []
+    for chunk_bytes, tile_bits in ((1, 2), (8, 7), (32, 64)):
+        monkeypatch.setattr(bitmap, "_POPCOUNT_CHUNK_BYTES", chunk_bytes)
+        monkeypatch.setattr(pack_mod, "_PACK_TILE_BITS", tile_bits)
+        with _OpCounter() as counter:
+            observed, tail_ok = bitmap.popcount_and_tail_ok(packed, n)
+            values = pack_mod._select_changed_values(
+                tensor, packed, n, observed
+            )
+        assert observed == k and tail_ok
+        assert torch.equal(values, tensor[mask])
+        results.append((counter.local_scalar, counter.nonzero))
+    assert len(set(results)) == 1
+    assert results[0][1] == 0
+
+
+def test_apply_delta_host_reads_constant_when_bitmap_tiles_grow(monkeypatch):
+    results = []
+    for chunk_bytes, tile_bits in ((1, 1), (4, 3), (64, 64)):
+        monkeypatch.setattr(bitmap, "_POPCOUNT_CHUNK_BYTES", chunk_bytes)
+        monkeypatch.setattr(direct_write, "DELTA_TILE_BITS", tile_bits)
+        model, old_sources, recording = _record()
+        new_sources = clone_sources(old_sources)
+        sources_to_dict(new_sources)["col.weight"][0, 0] += 7.0
+        sources_to_dict(new_sources)["col.weight"][3, 1] += 7.0
+        encodings = (TensorEncoding.DELTA,) + tuple(
+            TensorEncoding.SKIP for _ in MANIFEST_ENTRIES[1:]
+        )
+        frames = _build_frames(
+            old_sources, new_sources, encodings, recording.table_epoch
+        )
+        control = _control_for(recording, encodings)
+        with _OpCounter() as counter:
+            apply_stream(
+                model,
+                frames,
+                recording,
+                control=control,
+                expected_device="cpu",
+            )
+        results.append((counter.local_scalar, counter.nonzero))
+    assert len(set(results)) == 1
+    assert results[0][1] == 0
+
+
+def test_delta_request_table_epoch_mismatch_rejected_without_write_or_version():
+    model, old_sources, recording = _record()
+    recording.protocol_version = 2
+    recording.base_version = 0
+    recording.target_version = 0
+    recording.group_epoch = 0
+    model._coda_delta_recording = recording
+    new_sources = clone_sources(old_sources)
+    sources_to_dict(new_sources)["col.weight"][0, 0] += 9.0
+    encodings = (TensorEncoding.DELTA,) + tuple(
+        TensorEncoding.SKIP for _ in MANIFEST_ENTRIES[1:]
+    )
+    frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
+    control = _control_for(recording, encodings, attempt_id=2)
+    control.base_version = 0
+    control.target_version = 1
+
+    class _Channel:
+        def __init__(self):
+            self.receive_calls = 0
+
+        def receive_round_control(self, **kwargs):
+            self.receive_calls += 1
+            return control
+
+        def iter_frames(self, **kwargs):
+            yield from frames
+
+    channel = _Channel()
+    meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=1,
+        train_world_size=1,
+        protocol_version=2,
+        delta_enabled=True,
+        table_epoch=recording.table_epoch + 1,  # only request epoch is wrong
+        attempt_id=2,
+        base_version=0,
+        target_version=1,
+        group_epoch=0,
+        sync_mode=SyncMode.DELTA,
+    )
+    before_weight = model.col.weight.detach().clone()
+    with pytest.raises(ProtocolError, match="table_epoch"):
+        channel_loader.load_delta_round(model, channel, meta)
+    assert channel.receive_calls == 0
+    assert torch.equal(model.col.weight, before_weight)
+    assert recording.target_version == 0
+    assert recording.base_version == 0
+
+
+def test_popcount_ranges_host_reads_constant_across_chunks(monkeypatch):
+    gen = torch.Generator().manual_seed(31)
+    packed = torch.randint(0, 256, (64,), generator=gen, dtype=torch.uint8)
+    starts = torch.randint(0, 64 * 8 - 1, (20,), generator=gen, dtype=torch.int64)
+    lengths = (torch.rand(20, generator=gen) * (64 * 8 - starts + 1)).long()
+    # Force multi-byte middle spans.
+    starts[:4] = torch.tensor([0, 12, 37, 100])
+    lengths[:4] = torch.tensor([64, 90, 150, 250])
+    results = []
+    expected = None
+    for chunk_bytes in (1, 7, 64):
+        monkeypatch.setattr(bitmap, "_POPCOUNT_CHUNK_BYTES", chunk_bytes)
+        with _OpCounter() as counter:
+            counts = bitmap.popcount_ranges(packed, starts, lengths)
+        if expected is None:
+            expected = counts
+        else:
+            assert torch.equal(counts, expected)
+        results.append((counter.local_scalar, counter.nonzero))
+    assert len(set(results)) == 1
 

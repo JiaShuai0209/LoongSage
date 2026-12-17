@@ -38,6 +38,14 @@ class SyncMode(str, Enum):
     DELTA = "delta"
 
 
+class TransferMode(str, Enum):
+    """Transport/bucket mode: A legacy baseline, B full optimization, C delta."""
+
+    A = "A"
+    B = "B"
+    C = "C"
+
+
 def supports_delta(protocol_version: int) -> bool:
     return int(protocol_version) >= PROTOCOL_VERSION
 

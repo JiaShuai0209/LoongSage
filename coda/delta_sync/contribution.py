@@ -31,8 +31,10 @@ parameter in a tied output) are handled by naming exactly one owner copy.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
+import struct
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Mapping, Optional, Sequence
 
@@ -145,6 +147,38 @@ class LocalIntervals:
     tensor_ids: torch.Tensor
 
 
+def compute_geometry_digest(table: "ContributionTable") -> str:
+    """Deterministic digest of all tensor specs and ordered region geometry."""
+    digest = hashlib.sha256()
+    digest.update(struct.pack("<I", len(table.tensors)))
+    for spec in table.tensors:
+        digest.update(struct.pack("<II?", int(spec.tensor_id), len(spec.shape), spec.countable))
+        name = spec.hf_name.encode("utf-8")
+        digest.update(struct.pack("<I", len(name)))
+        digest.update(name)
+        digest.update(struct.pack("<I", len(str(spec.dtype))))
+        digest.update(str(spec.dtype).encode("utf-8"))
+        digest.update(struct.pack("<I", int(spec.full_send_reason.value) if spec.full_send_reason is not None else 0))
+        for dim in spec.shape:
+            digest.update(struct.pack("<q", int(dim)))
+        regions = table.regions[spec.tensor_id]
+        digest.update(struct.pack("<I", len(regions)))
+        for region in regions:
+            digest.update(
+                struct.pack(
+                    "<qqqII",
+                    int(region.rank),
+                    int(region.local_bit_offset),
+                    int(region.hf_bit_offset),
+                    len(region.dims),
+                    len(region.local_strides),
+                )
+            )
+            for value in (*region.dims, *region.local_strides, *region.hf_strides):
+                digest.update(struct.pack("<q", int(value)))
+    return digest.hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ContributionTable:
     """Final output specs and the unique rank contributions for each."""
@@ -152,6 +186,12 @@ class ContributionTable:
     tensors: tuple[OutputTensorSpec, ...]
     regions: tuple[tuple[BitRegion, ...], ...]
     local_intervals: tuple[LocalIntervals, ...] = ()
+    geometry_digest: str = ""
+
+    def get_geometry_digest(self) -> str:
+        if self.geometry_digest:
+            return self.geometry_digest
+        return compute_geometry_digest(self)
 
     @property
     def tensor_count(self) -> int:
@@ -540,6 +580,7 @@ class ContributionTableBuilder:
             tensors=table.tensors,
             regions=table.regions,
             local_intervals=intervals,
+            geometry_digest=compute_geometry_digest(table),
         )
 
 

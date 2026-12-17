@@ -38,6 +38,7 @@ from .protocol import (
     StaleAttemptError,
     SyncMode,
     TensorSpec,
+    TransferMode,
     manifest_digest,
     str_to_dtype,
     supports_delta,
@@ -168,7 +169,8 @@ class TransferMeshChannel:
         timeout: float = 300.0,
         gloo_port: int = 29500,
         device: str | torch.device | None = None,
-        reuse_buffer: bool = False,
+        reuse_buffer: bool | None = None,
+        mode: TransferMode | str | None = None,
     ):
         """Initialize TransferMesh channel.
 
@@ -184,11 +186,12 @@ class TransferMeshChannel:
             timeout: Operation timeout in seconds
             gloo_port: TCP port for the Gloo TCPStore rendezvous.
             device: Optional torch device (CPU is supported for local tests).
-            reuse_buffer: B/C streaming mode flag.  False (default, A path)
-                discards the bucket buffer after each flush and calls
-                ``ipc_collect`` exactly like the legacy baseline; True reuses
-                a normal bucket buffer when no IPC receiver exists and only
-                collects IPC memory when IPC receivers exist.
+            reuse_buffer: Optional explicit override.  Normally derived from
+                ``mode``.
+            mode: Explicit transfer mode: ``A`` legacy baseline (discard and
+                unconditional ipc_collect), ``B`` broadcast-source-only full
+                path with non-IPC bucket reuse, ``C`` delta path with reuse.
+                Independent from ``ChannelMeta.delta_enabled``.
         """
         self.master_addr: str = master_addr
         self.addr: str = addr
@@ -235,7 +238,18 @@ class TransferMeshChannel:
         self._buffer_offset: int = 0
         self._pending_specs: list[TensorSpec] = []
 
-        self.reuse_buffer: bool = bool(reuse_buffer)
+        if mode is None:
+            self.mode = TransferMode.B if reuse_buffer else TransferMode.A
+        else:
+            self.mode = (
+                mode if isinstance(mode, TransferMode)
+                else TransferMode(str(mode).upper())
+            )
+        self.reuse_buffer: bool = (
+            bool(reuse_buffer)
+            if reuse_buffer is not None
+            else self.mode in (TransferMode.B, TransferMode.C)
+        )
         self._buffer_is_temporary: bool = False
         # Delta-sync protocol state and byte counters
         self._byte_stats = ByteStats()
@@ -693,6 +707,10 @@ class TransferMeshChannel:
             raise ProtocolError(
                 "round control must be broadcast before sending v2 tensors"
             )
+        if self.rank != self.src_rank:
+            raise ProtocolError(
+                "only broadcast source may pack v2 tensors"
+            )
         self._append_full(name, tensor, tensor_id=tensor_id)
 
     def send_delta(
@@ -712,6 +730,10 @@ class TransferMeshChannel:
         if self._round_control is None:
             raise ProtocolError(
                 "round control must be broadcast before sending v2 tensors"
+            )
+        if self.rank != self.src_rank:
+            raise ProtocolError(
+                "only broadcast source may pack v2 tensors"
             )
         if packed_bitmap.dtype != torch.uint8:
             raise ValueError("packed_bitmap must be uint8")
@@ -759,21 +781,57 @@ class TransferMeshChannel:
             self._flush_bucket()
 
     def send_end(self) -> None:
-        """Flush the current bucket and emit the end frame."""
+        """End the local round on every sender rank.
+
+        Only the broadcast source emits a wire end frame; non-source senders
+        clear their local round state without creating fake frames or bytes.
+        """
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_end()")
         if self._dirty:
             raise ProtocolError("channel is dirty after an aborted/failed round")
-        if self._round_control is None:
+        if not self._round_active or self._round_control is None:
             raise ProtocolError("no active round control to end")
-        self._flush_bucket(is_end=True)
+        if self.rank == self.src_rank:
+            self._flush_bucket(is_end=True)
+        else:
+            self._pending_specs.clear()
+            self._buffer_offset = 0
+            self._round_control = None
+            self._bucket_seq = 0
+            self._round_active = False
 
     def send_abort(self, reason: str = "") -> None:
-        """Terminate the current round with an aborted end frame."""
+        """Abort the current round locally on every sender rank.
+
+        The broadcast source sends an aborted wire end frame; non-source
+        senders only invalidate local state (no wire frame, no byte stats).
+        """
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_abort()")
         self._abort_reason = str(reason)
-        self._flush_bucket(is_end=True, aborted=True)
+        if self.rank == self.src_rank and self._round_active:
+            self._flush_bucket(is_end=True, aborted=True)
+        else:
+            self._pending_specs.clear()
+            self._buffer_offset = 0
+            self._round_control = None
+            self._bucket_seq = 0
+            self._round_active = False
+            self._dirty = True
+
+    def mark_dirty(self, reason: str = "") -> None:
+        """Mark the channel unusable after a failed cleanup/abort."""
+        if reason:
+            self._abort_reason = str(reason)
+        self._pending_specs.clear()
+        self._buffer_offset = 0
+        self._round_control = None
+        self._bucket_seq = 0
+        self._round_active = False
+        self._receive_active = False
+        self._received_control = None
+        self._dirty = True
 
     def broadcast_round_control(self, control: RoundControl) -> None:
         """Begin a v2 round and broadcast control on the all-rank Gloo group.
@@ -1132,7 +1190,8 @@ def create_channel(
     timeout: float = 300.0,
     gloo_port: int = 29500,
     device: str | torch.device | None = None,
-    reuse_buffer: bool = False,
+    reuse_buffer: bool | None = None,
+    mode: TransferMode | str | None = None,
 ) -> TransferMeshChannel:
     """Create and initialize a TransferMeshChannel.
 
@@ -1164,6 +1223,7 @@ def create_channel(
         gloo_port=gloo_port,
         device=device,
         reuse_buffer=reuse_buffer,
+        mode=mode,
     )
 
     channel.init_groups()
@@ -1226,6 +1286,10 @@ class ChannelMeta:
     delta_enabled : bool
         Explicit delta-sync feature switch.  Defaults to ``False`` so A/B
         baseline full rounds skip recording and control frames entirely.
+    mode : TransferMode or str
+        Explicit transport mode A/B/C, independent from ``delta_enabled``.
+        ``A`` keeps legacy bucket allocation/discard/ipc_collect semantics;
+        ``B`` reuses buckets without delta recording; ``C`` is the delta path.
     table_epoch / attempt_id / base_version / target_version / group_epoch : int
         Round identity carried in control frames and validated by the loader.
     engine_id : int
@@ -1253,6 +1317,7 @@ class ChannelMeta:
     protocol_version: int = LEGACY_PROTOCOL_VERSION
     sync_mode: SyncMode = SyncMode.FULL
     delta_enabled: bool = False
+    mode: TransferMode = TransferMode.A
     table_epoch: int = 0
     attempt_id: int = 0
     base_version: int = 0
@@ -1262,6 +1327,8 @@ class ChannelMeta:
     def __post_init__(self) -> None:
         if not isinstance(self.sync_mode, SyncMode):
             self.sync_mode = SyncMode(str(self.sync_mode))
+        if not isinstance(self.mode, TransferMode):
+            self.mode = TransferMode(str(self.mode).upper())
         if self.sync_mode is SyncMode.DELTA:
             if not self.delta_enabled:
                 raise ProtocolError("DELTA ChannelMeta requires delta_enabled=True")
@@ -1394,6 +1461,19 @@ def _get_or_recreate_channel(meta: ChannelMeta, role: Role) -> TransferMeshChann
             f"Set recreate=True to close the existing channel first."
         )
 
+    if (
+        _channel is not None
+        and not meta.recreate
+        and getattr(_channel, "mode", None) != meta.mode
+    ):
+        logger.info(
+            "Channel mode changed (%s -> %s); recreating channel.",
+            getattr(_channel, "mode", None),
+            meta.mode,
+        )
+        _channel.close()
+        _channel = None
+
     if _channel is None:
         # Resolve dynamic fields
         addr = _get_local_ip(meta.local_ip)
@@ -1413,7 +1493,7 @@ def _get_or_recreate_channel(meta: ChannelMeta, role: Role) -> TransferMeshChann
             buffer_size_bytes=meta.buffer_size_bytes,
             timeout=meta.timeout,
             gloo_port=meta.gloo_port,
-            reuse_buffer=meta.delta_enabled,
+            mode=meta.mode,
         )
         logger.info(
             "Channel created (rank=%s, world_size=%s, rank_base=%s, role=%s, engine_id=%s, gpu_id=%s).",

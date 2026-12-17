@@ -165,8 +165,13 @@ def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
             "delta update requested before a full recording round established "
             "the load mapping"
         )
+    if meta.table_epoch != recording.table_epoch:
+        raise ProtocolError(
+            f"table_epoch mismatch: request {meta.table_epoch}, recording "
+            f"{recording.table_epoch}"
+        )
     control = channel.receive_round_control(
-        expected_table_epoch=recording.table_epoch,
+        expected_table_epoch=meta.table_epoch,
         expected_manifest_digest=recording.manifest_digest,
         expected_attempt_id=meta.attempt_id,
         expected_sync_mode=SyncMode.DELTA,
@@ -197,7 +202,7 @@ def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
         )
     frames = channel.iter_frames(
         expected_attempt_id=meta.attempt_id,
-        expected_table_epoch=recording.table_epoch,
+        expected_table_epoch=meta.table_epoch,
         expected_sync_mode=SyncMode.DELTA,
         expected_protocol_version=PROTOCOL_VERSION,
         expected_base_version=meta.base_version,

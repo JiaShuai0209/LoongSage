@@ -11,7 +11,8 @@ the window machinery.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from typing import Iterable, Optional
 
 import torch
@@ -35,6 +36,8 @@ from coda.transfer_mesh.protocol import (
     manifest_digest,
     validate_manifest_entries,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class StreamingBitmapSink:
@@ -296,30 +299,58 @@ class StreamingBitmapSource:
         return self._finish_result
 
 
+_PACK_TILE_BITS = 1 << 20
+
+
 def _select_changed_values(
     tensor: torch.Tensor,
     packed_bitmap: torch.Tensor,
     bit_length: int,
+    value_count: int,
     *,
-    tile_bits: int = 1 << 20,
+    tile_bits: Optional[int] = None,
 ) -> torch.Tensor:
-    """Select ``tensor.flatten()[mask]`` tile by tile with bounded temp memory."""
+    """Select changed values into fixed capacity ``value_count`` on device.
+
+    Bitmap tiles are compacted with device-side prefix offsets and scatter into
+    a preallocated ``value_count + 1`` buffer; no dynamic boolean indexing and
+    no per-tile host reads occur.
+    """
+    if tile_bits is None:
+        tile_bits = _PACK_TILE_BITS
+    if tile_bits <= 0:
+        raise ValueError("tile_bits must be positive")
     flat = tensor.reshape(-1)
-    parts: list[torch.Tensor] = []
+    if value_count == 0:
+        return flat[:0].clone()
+    ranges = []
     position = 0
     while position < bit_length:
         chunk = min(tile_bits, bit_length - position)
-        tile = bitmap.extract_bits(packed_bitmap, position, chunk)
+        ranges.append((position, chunk))
+        position += chunk
+    counts = torch.stack(
+        [
+            bitmap.popcount_device(
+                bitmap.extract_bits(packed_bitmap, pos, chunk), chunk
+            )
+            for pos, chunk in ranges
+        ]
+    )
+    offsets = torch.cumsum(counts, dim=0) - counts
+    output = flat.new_empty(value_count + 1)
+    dummy = value_count
+    for (pos, chunk), offset in zip(ranges, offsets):
+        tile = bitmap.extract_bits(packed_bitmap, pos, chunk)
         mask = bitmap.unpack_bools(tile, chunk)
         if mask.device != flat.device:
             mask = mask.to(flat.device)
-        selected = flat[position : position + chunk][mask]
-        if selected.numel():
-            parts.append(selected)
-        position += chunk
-    if not parts:
-        return flat[:0].clone()
-    return torch.cat(parts).contiguous()
+        prefix = torch.cumsum(mask.to(torch.int64), dim=0) - 1
+        dest = torch.where(
+            mask, prefix + offset, torch.full_like(prefix, dummy)
+        )
+        output.scatter_(0, dest, flat[pos : pos + chunk])
+    return output[:value_count]
 
 
 def _table_manifest_entries(table: ContributionTable) -> tuple[ManifestEntry, ...]:
@@ -372,6 +403,7 @@ class RoundDecision:
     tile_bits: int
     table_tensor_count: int
     table_digest: str
+    table_geometry_digest: str
     plan_encodings: tuple[int, ...]
     changed_counts: tuple[int, ...]
     plan_table_epoch: int
@@ -384,6 +416,7 @@ class RoundDecision:
     group_epoch: int
     control_present: bool
     control_digest: str
+    local_error: str = ""
 
     def canonical(self) -> tuple:
         return (
@@ -392,6 +425,7 @@ class RoundDecision:
             self.tile_bits,
             self.table_tensor_count,
             self.table_digest,
+            self.table_geometry_digest,
             self.plan_encodings,
             self.changed_counts,
             self.plan_table_epoch,
@@ -404,6 +438,7 @@ class RoundDecision:
             self.group_epoch,
             self.control_present,
             self.control_digest,
+            self.local_error,
         )
 
 
@@ -443,6 +478,7 @@ def build_round_decision(
         tile_bits=tile_bits,
         table_tensor_count=table.tensor_count,
         table_digest=manifest_digest(entries),
+        table_geometry_digest=table.get_geometry_digest(),
         plan_encodings=tuple(
             int(plan.encoding_for(spec.tensor_id).value)
             for spec in table.tensors
@@ -473,6 +509,10 @@ def agree_round_decision(
     control frame or data window is sent.
     """
     if world_size <= 1:
+        if decision.local_error:
+            raise ProtocolError(
+                f"round local validation failed: {decision.local_error}"
+            )
         if not decision.broadcast_source or decision.rank != decision.reorder_rank:
             raise ProtocolError(
                 "single-rank round must have the reorder rank as broadcast source"
@@ -491,9 +531,13 @@ def agree_round_decision(
         if item.canonical() != base:
             raise ProtocolError(
                 "round decision mismatch across training ranks "
-                f"(rank {decision.rank} disagreed on plan, window, control or "
-                "round identity)"
+                f"(rank {decision.rank} disagreed on plan, window, control, "
+                "table geometry or local validation)"
             )
+    if gathered[0].local_error:
+        raise ProtocolError(
+            f"round local validation failed on all ranks: {gathered[0].local_error}"
+        )
     sources = [item for item in gathered if item.broadcast_source]
     if len(sources) != 1:
         raise ProtocolError(
@@ -508,6 +552,127 @@ def agree_round_decision(
     return gathered[decision.rank] if decision.rank < len(gathered) else decision
 
 
+def local_round_decision_error(
+    decision: RoundDecision,
+    *,
+    table: ContributionTable,
+    plan: Plan,
+    source: StreamingBitmapSource,
+    control: Optional[RoundControl],
+) -> str:
+    """Return a deterministic local validation error string (empty if ok)."""
+    try:
+        entries = _table_manifest_entries(table)
+        if decision.table_tensor_count != len(entries):
+            return "round decision tensor count mismatch"
+        if decision.table_digest != manifest_digest(entries):
+            return "round decision table manifest digest mismatch"
+        if decision.table_geometry_digest != table.get_geometry_digest():
+            return "round decision table geometry digest mismatch"
+        expected_encodings = tuple(
+            int(plan.encoding_for(spec.tensor_id).value)
+            for spec in table.tensors
+        )
+        if decision.plan_encodings != expected_encodings:
+            return "round decision plan encodings mismatch"
+        if decision.changed_counts != tuple(int(c) for c in plan.changed_counts):
+            return "round decision changed counts mismatch"
+        if decision.plan_table_epoch != plan.table_epoch:
+            return "round decision plan table_epoch mismatch"
+        if decision.plan_attempt_id != plan.attempt_id:
+            return "round decision plan attempt_id mismatch"
+        if decision.plan_base_version != plan.base_version:
+            return "round decision plan base_version mismatch"
+        if (
+            decision.rank != source.rank
+            or decision.reorder_rank != source.reorder_rank
+            or decision.window_bytes != source.window_bytes
+            or decision.tile_bits != source.tile_bits
+        ):
+            return "round decision source parameters mismatch"
+        # Source and packer must share the same plan/table/window decision.
+        if getattr(source, "plan", None) is not plan:
+            src_plan = getattr(source, "plan", None)
+            if src_plan is None:
+                return "source has no plan"
+            src_enc = tuple(
+                int(src_plan.encoding_for(spec.tensor_id).value)
+                for spec in table.tensors
+            )
+            if (
+                src_enc != expected_encodings
+                or tuple(int(c) for c in src_plan.changed_counts)
+                != tuple(int(c) for c in plan.changed_counts)
+                or src_plan.table_epoch != plan.table_epoch
+                or src_plan.attempt_id != plan.attempt_id
+                or src_plan.base_version != plan.base_version
+            ):
+                return "source.plan differs from packer plan"
+        src_table = getattr(source, "table", None)
+        if src_table is not None and src_table.get_geometry_digest() != table.get_geometry_digest():
+            return "source.table geometry differs from packer table"
+        expected_ids = [
+            spec.tensor_id
+            for spec in table.tensors
+            if spec.countable
+            and plan.encoding_for(spec.tensor_id) is TensorEncoding.DELTA
+        ]
+        if getattr(source, "delta_tensor_ids", ()) != tuple(expected_ids):
+            return "source DELTA tensor order differs from plan"
+        if decision.broadcast_source != source.is_reorder_rank:
+            return "broadcast source must be the reorder rank"
+        if control is None:
+            if decision.control_present:
+                return "control frame present on only some ranks"
+            return ""
+        if not decision.control_present:
+            return "control frame missing on this rank"
+        if decision.control_digest != _control_fingerprint(control):
+            return "round decision control fingerprint mismatch"
+        if control.sync_mode is SyncMode.FULL:
+            if tuple(int(e.value) for e in plan.encodings) != tuple(
+                int(TensorEncoding.FULL.value) for _ in table.tensors
+            ):
+                return "FULL control requires every tensor planned FULL"
+            if control.table_epoch != plan.table_epoch:
+                return "control table_epoch != plan table_epoch"
+            if control.attempt_id != plan.attempt_id:
+                return "control attempt_id != plan attempt_id"
+            if control.base_version != plan.base_version:
+                return "control base_version != plan base_version"
+            if control.tensor_count != len(entries):
+                return "control tensor_count differs from table"
+            if control.manifest_digest != manifest_digest(entries):
+                return "control manifest_digest differs from table manifest digest"
+            validate_manifest_entries(control.manifest)
+            if tuple(control.manifest) != entries:
+                return "control manifest differs from table manifest"
+            return ""
+        if control.sync_mode is not SyncMode.DELTA:
+            return "streaming pack requires a FULL or DELTA control frame"
+        if not control.delta_enabled:
+            return "streaming pack requires delta_enabled=True"
+        if control.table_epoch != plan.table_epoch:
+            return "control table_epoch != plan table_epoch"
+        if control.attempt_id != plan.attempt_id:
+            return "control attempt_id != plan attempt_id"
+        if control.base_version != plan.base_version:
+            return "control base_version != plan base_version"
+        if tuple(int(e.value) for e in control.plan_encodings()) != expected_encodings:
+            return "control plan bytes differ from local plan"
+        if control.tensor_count != len(entries):
+            return "control tensor_count differs from table"
+        if control.manifest_digest != manifest_digest(entries):
+            return "control manifest_digest differs from table manifest digest"
+        if control.manifest:
+            validate_manifest_entries(control.manifest)
+            if tuple(control.manifest) != entries:
+                return "control manifest differs from table manifest"
+        return ""
+    except Exception as exc:  # local validation must not abort before vote
+        return f"{type(exc).__name__}: {exc}"
+
+
 def validate_local_round_decision(
     decision: RoundDecision,
     *,
@@ -516,65 +681,15 @@ def validate_local_round_decision(
     source: StreamingBitmapSource,
     control: Optional[RoundControl],
 ) -> None:
-    entries = _table_manifest_entries(table)
-    if decision.table_tensor_count != len(entries):
-        raise ProtocolError("round decision tensor count mismatch")
-    if decision.table_digest != manifest_digest(entries):
-        raise ProtocolError("round decision table digest mismatch")
-    expected_encodings = tuple(
-        int(plan.encoding_for(spec.tensor_id).value) for spec in table.tensors
+    error = local_round_decision_error(
+        decision,
+        table=table,
+        plan=plan,
+        source=source,
+        control=control,
     )
-    if decision.plan_encodings != expected_encodings:
-        raise ProtocolError("round decision plan encodings mismatch")
-    if decision.changed_counts != tuple(int(c) for c in plan.changed_counts):
-        raise ProtocolError("round decision changed counts mismatch")
-    if decision.plan_table_epoch != plan.table_epoch:
-        raise ProtocolError("round decision plan table_epoch mismatch")
-    if decision.plan_attempt_id != plan.attempt_id:
-        raise ProtocolError("round decision plan attempt_id mismatch")
-    if decision.plan_base_version != plan.base_version:
-        raise ProtocolError("round decision plan base_version mismatch")
-    if (
-        decision.rank != source.rank
-        or decision.reorder_rank != source.reorder_rank
-        or decision.window_bytes != source.window_bytes
-        or decision.tile_bits != source.tile_bits
-    ):
-        raise ProtocolError("round decision source parameters mismatch")
-    if decision.broadcast_source != source.is_reorder_rank:
-        raise ProtocolError(
-            "broadcast source must be the reorder rank"
-        )
-    if control is None:
-        if decision.control_present:
-            raise ProtocolError("control frame present on only some ranks")
-        return
-    if not decision.control_present:
-        raise ProtocolError("control frame missing on this rank")
-    if decision.control_digest != _control_fingerprint(control):
-        raise ProtocolError("round decision control fingerprint mismatch")
-    if control.sync_mode is not SyncMode.DELTA:
-        raise ProtocolError("streaming pack requires a DELTA control frame")
-    if not control.delta_enabled:
-        raise ProtocolError("streaming pack requires delta_enabled=True")
-    if control.table_epoch != plan.table_epoch:
-        raise ProtocolError("control table_epoch != plan table_epoch")
-    if control.attempt_id != plan.attempt_id:
-        raise ProtocolError("control attempt_id != plan attempt_id")
-    if control.base_version != plan.base_version:
-        raise ProtocolError("control base_version != plan base_version")
-    if tuple(int(e.value) for e in control.plan_encodings()) != expected_encodings:
-        raise ProtocolError("control plan bytes differ from local plan")
-    if control.tensor_count != len(entries):
-        raise ProtocolError("control tensor_count differs from table")
-    if control.manifest_digest != manifest_digest(entries):
-        raise ProtocolError(
-            "control manifest_digest differs from table manifest digest"
-        )
-    if control.manifest:
-        validate_manifest_entries(control.manifest)
-        if tuple(control.manifest) != entries:
-            raise ProtocolError("control manifest differs from table manifest")
+    if error:
+        raise ProtocolError(error)
 
 
 @dataclass
@@ -636,18 +751,24 @@ class StreamingWeightPacker:
             tile_bits=self.source.tile_bits,
             control=self.control,
         )
-        agreed = agree_round_decision(
+        local_error = local_round_decision_error(
             local_decision,
-            group=self.source.group,
-            world_size=self.source.world_size,
-        )
-        validate_local_round_decision(
-            agreed,
             table=self.table,
             plan=self.plan,
             source=self.source,
             control=self.control,
         )
+        vote = replace(local_decision, local_error=local_error)
+        agreed = agree_round_decision(
+            vote,
+            group=self.source.group,
+            world_size=self.source.world_size,
+        )
+        if agreed.local_error:
+            raise ProtocolError(
+                f"round local validation failed on rank {self.source.rank}: "
+                f"{agreed.local_error}"
+            )
         self.source.bind_decision(agreed)
         self.decision = agreed
         return agreed
@@ -718,28 +839,20 @@ class StreamingWeightPacker:
                         f"tensor {tensor_id} bitmap has {packed_bitmap.numel()} bytes "
                         f"of dtype {packed_bitmap.dtype}, expected {expected_bytes} uint8 bytes"
                     )
-                if not bitmap.tail_is_zero(packed_bitmap, spec.numel):
+                observed, tail_ok = bitmap.popcount_and_tail_ok(
+                    packed_bitmap, spec.numel
+                )
+                if not tail_ok:
                     raise PlanMismatchError(
                         f"tensor {tensor_id} bitmap has non-zero tail padding bits"
                     )
-                starts = torch.tensor(
-                    [0], dtype=torch.int64, device=packed_bitmap.device
-                )
-                lengths = torch.tensor(
-                    [spec.numel], dtype=torch.int64, device=packed_bitmap.device
-                )
-                observed = int(
-                    bitmap.popcount_ranges(
-                        packed_bitmap, starts, lengths
-                    )[0].item()
-                )
                 expected = self.plan.changed_counts[tensor_id]
                 if observed != expected:
                     raise PlanMismatchError(
                         f"tensor {tensor_id} Pass 2 popcount {observed} != plan {expected}"
                     )
                 values = _select_changed_values(
-                    tensor, packed_bitmap, spec.numel
+                    tensor, packed_bitmap, spec.numel, observed
                 )
                 if values.numel() != observed:
                     raise PlanMismatchError(
@@ -764,17 +877,33 @@ class StreamingWeightPacker:
                     f"missing {missing}"
                 )
             self.source.finish()
-            if self.broadcast_source:
-                self.sender.send_end()
+            # Every sender rank ends its local round; only the broadcast
+            # source's channel send_end emits a wire end frame.
+            self.sender.send_end()
             return stats
         except Exception as exc:
-            if (
-                round_started
-                and self.broadcast_source
-                and hasattr(self.sender, "send_abort")
-            ):
-                try:
-                    self.sender.send_abort(f"{type(exc).__name__}: {exc}")
-                except Exception:
-                    pass
+            if round_started or self.control is not None:
+                if hasattr(self.sender, "send_abort"):
+                    try:
+                        self.sender.send_abort(f"{type(exc).__name__}: {exc}")
+                    except Exception as cleanup_exc:
+                        logger.exception(
+                            "failed to send abort frame; marking channel dirty "
+                            "(cleanup error: %s)",
+                            cleanup_exc,
+                        )
+                        if hasattr(self.sender, "mark_dirty"):
+                            try:
+                                self.sender.mark_dirty(str(cleanup_exc))
+                            except Exception:
+                                logger.exception(
+                                    "failed to mark channel dirty after cleanup error"
+                                )
+                        else:
+                            try:
+                                self.sender._dirty = True
+                            except Exception:
+                                logger.exception(
+                                    "failed to mark channel dirty after cleanup error"
+                                )
             raise

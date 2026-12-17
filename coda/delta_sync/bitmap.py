@@ -196,6 +196,48 @@ def popcount_device(packed: torch.Tensor, bit_length: int) -> torch.Tensor:
     return table[buf.long()].sum(dtype=torch.int64)
 
 
+def popcount_and_tail_ok(
+    packed: torch.Tensor,
+    bit_length: int,
+    *,
+    chunk_bytes: Optional[int] = None,
+) -> tuple[int, bool]:
+    """Return ``(popcount, tail_is_zero)`` with exactly one host read."""
+    if bit_length < 0:
+        raise ValueError(f"popcount: negative bit_length {bit_length}")
+    if bit_length == 0:
+        return 0, True
+    bytes_needed = packed_bytes(bit_length)
+    if packed.numel() < bytes_needed:
+        raise ValueError(
+            f"popcount: packed bitmap has {packed.numel()} bytes, "
+            f"need {bytes_needed} for {bit_length} bits"
+        )
+    if chunk_bytes is None:
+        chunk_bytes = _POPCOUNT_CHUNK_BYTES
+    if chunk_bytes <= 0:
+        raise ValueError("chunk_bytes must be positive")
+    total = torch.zeros((), dtype=torch.int64, device=packed.device)
+    byte_start = 0
+    while byte_start < bytes_needed:
+        byte_end = min(bytes_needed, byte_start + chunk_bytes)
+        chunk_bits = min(
+            (byte_end - byte_start) * 8, bit_length - byte_start * 8
+        )
+        total = total + popcount_device(
+            packed[byte_start:byte_end], chunk_bits
+        )
+        byte_start = byte_end
+    remainder = bit_length % 8
+    if remainder:
+        last = packed[bytes_needed - 1].to(torch.int64)
+        bad = ((last >> remainder) & 0xFF != 0).to(torch.int64)
+    else:
+        bad = torch.zeros((), dtype=torch.int64, device=packed.device)
+    summary = torch.stack([total, bad]).cpu().tolist()
+    return int(summary[0]), bool(int(summary[1]) == 0)
+
+
 def popcount(packed: torch.Tensor, bit_length: int) -> int:
     """Count set bits among the first ``bit_length`` bits of ``packed``."""
     return int(popcount_device(packed, bit_length).item())
@@ -272,6 +314,22 @@ def popcount_ranges(
     if bool((ends > limit).any()):
         raise ValueError("popcount_ranges: range exceeds packed bitmap capacity")
 
+    if starts.numel() == 1:
+        start_bit, length_bits = starts.tolist()[0], lengths.tolist()[0]
+        start_bit = int(start_bit)
+        length_bits = int(length_bits)
+        if length_bits == 0:
+            return torch.zeros(1, dtype=torch.int64, device=device)
+        chunk_bits = _POPCOUNT_CHUNK_BYTES * 8
+        total = torch.zeros((), dtype=torch.int64, device=device)
+        done = 0
+        while done < length_bits:
+            chunk = min(chunk_bits, length_bits - done)
+            tile = extract_bits(packed, start_bit + done, chunk)
+            total = total + popcount_device(tile, chunk)
+            done += chunk
+        return total.reshape(1)
+
     counts = torch.zeros(starts.shape[0], dtype=torch.int64, device=device)
     nonempty = lengths > 0
     if not bool(nonempty.any()):
@@ -305,38 +363,28 @@ def popcount_ranges(
     middle = nonempty & (~same_byte) & (last_byte_index > first_byte_index + 1)
     middle_idx = torch.nonzero(middle, as_tuple=False).squeeze(1)
     if middle_idx.numel() > 0:
-        middle_start = first_byte_index[middle_idx] + 1
-        middle_end = last_byte_index[middle_idx]
-        order = torch.argsort(middle_start)
-        sorted_idx = middle_idx[order]
-        m0 = middle_start[order]
-        m1 = middle_end[order]
+        m0 = first_byte_index[middle_idx] + 1
+        m1 = last_byte_index[middle_idx]
         total_bytes = packed.numel()
         chunk_bytes = _POPCOUNT_CHUNK_BYTES
         num_chunks = (total_bytes + chunk_bytes - 1) // chunk_bytes
-        chunk_ends = (
-            torch.arange(1, num_chunks + 1, dtype=torch.int64, device=device)
-            * chunk_bytes
-        ).clamp_(max=total_bytes)
-        hi_per_chunk = torch.searchsorted(m0, chunk_ends, right=False).tolist()
+        zeros = torch.zeros(m0.numel(), dtype=torch.int64, device=device)
         for chunk_index in range(num_chunks):
-            hi = hi_per_chunk[chunk_index]
-            if hi == 0:
-                continue
             c0 = chunk_index * chunk_bytes
             c1 = min(total_bytes, c0 + chunk_bytes)
-            active_end = m1[:hi] > c0
-            if not bool(active_end.any()):
-                continue
-            active_pos = torch.nonzero(active_end, as_tuple=False).squeeze(1)
             chunk = packed[c0:c1]
             byte_counts = table[chunk.long()].to(torch.int32)
             prefix = torch.zeros(c1 - c0 + 1, dtype=torch.int32, device=device)
             prefix[1:] = torch.cumsum(byte_counts, dim=0, dtype=torch.int32)
-            overlap_start = (m0[active_pos].clamp(min=c0) - c0).to(torch.int64)
-            overlap_end = (m1[active_pos].clamp(max=c1) - c0).to(torch.int64)
+            active = (m0 < c1) & (m1 > c0)
+            overlap_start = (m0.clamp(min=c0, max=c1) - c0).to(torch.int64)
+            overlap_end = (m1.clamp(min=c0, max=c1) - c0).to(torch.int64)
             fragment_counts = (
                 prefix[overlap_end] - prefix[overlap_start]
             ).to(torch.int64)
-            counts.index_add_(0, sorted_idx[active_pos], fragment_counts)
+            counts.index_add_(
+                0,
+                middle_idx,
+                torch.where(active, fragment_counts, zeros),
+            )
     return counts

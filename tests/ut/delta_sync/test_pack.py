@@ -269,10 +269,13 @@ def test_non_broadcast_source_consumes_without_packing(monkeypatch):
         group = None
         is_reorder_rank = False
 
-        def __init__(self):
+        def __init__(self, table, plan):
             self.seen = []
             self.finished = False
             self.decision = None
+            self.table = table
+            self.plan = plan
+            self.delta_tensor_ids = (t0,)
 
         def bitmap_for(self, tensor_id):
             self.seen.append(tensor_id)
@@ -289,7 +292,7 @@ def test_non_broadcast_source_consumes_without_packing(monkeypatch):
     monkeypatch.setattr(
         pack_mod, "agree_round_decision", lambda decision, **kwargs: decision
     )
-    source = _StubSource()
+    source = _StubSource(table, plan)
     sender = _FakeSender()
     packer = StreamingWeightPacker(
         table, plan, source, sender, broadcast_source=False
@@ -306,7 +309,7 @@ def test_non_broadcast_source_consumes_without_packing(monkeypatch):
     assert source.finished is True
     assert sender.full_calls == []
     assert sender.delta_calls == []
-    assert sender.end_called == 0
+    assert sender.end_called == 1
     assert stats.delta_tensors == 0
 
 def _control_for_table(table, plan, table_epoch=0, attempt_id=0):
@@ -452,3 +455,47 @@ def test_packer_consumes_lazy_export_generator_in_lockstep():
         ("send_full", "w3"),
         ("send_end", None),
     ]
+
+
+def test_packer_abort_cleanup_failure_preserves_error_and_marks_dirty(caplog):
+    table, (t0, t1, t2, t3) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 2, 1],
+        global_full_flags=[False, False, False, True],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16, 23, 52])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+
+    class _CleanupFailingSender(_FakeSender):
+        def __init__(self):
+            super().__init__()
+            self.dirty_reasons = []
+
+        def send_abort(self, reason=""):
+            raise RuntimeError("abort transport failed")
+
+        def mark_dirty(self, reason=""):
+            self.dirty_reasons.append(reason)
+
+    sender = _CleanupFailingSender()
+    control = _control_for_table(table, plan)
+    packer = StreamingWeightPacker(
+        table, plan, source, sender, broadcast_source=True, control=control
+    )
+    with caplog.at_level("ERROR"):
+        with pytest.raises(PlanMismatchError):
+            packer.run([("w0", torch.zeros(17))])
+    assert sender.end_called == 0
+    assert sender.dirty_reasons and "abort transport failed" in sender.dirty_reasons[0]
+    assert "failed to send abort frame" in caplog.text

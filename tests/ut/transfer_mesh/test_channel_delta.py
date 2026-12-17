@@ -22,6 +22,7 @@ from coda.transfer_mesh import (
     StaleAttemptError,
     SyncMode,
     TensorSpec,
+    TransferMode,
     create_channel,
     manifest_digest,
     Role,
@@ -745,4 +746,58 @@ def test_iter_frames_without_manifest_rejects_short_bit_length_spec():
     ch._iter_received_frames = lambda: iter([(payload, frame)])
     with pytest.raises(ProtocolError, match="bit_length"):
         list(ch.iter_frames())
+
+
+def test_factory_explicit_mode_independent_of_delta_enabled(monkeypatch):
+    import coda.transfer_mesh.channel as channel_mod
+
+    monkeypatch.setattr(channel_mod, "_channel", None)
+    monkeypatch.setattr(
+        channel_mod.TransferMeshChannel, "init_groups", lambda self: None
+    )
+    monkeypatch.setattr(
+        channel_mod.TransferMeshChannel, "close", lambda self: None
+    )
+    monkeypatch.setattr(channel_mod, "_get_local_ip", lambda local_ip: "127.0.0.1")
+    monkeypatch.setattr(channel_mod, "_get_physical_gpu_id", lambda: 0)
+    monkeypatch.setattr(channel_mod, "_compute_rank", lambda *a, **k: 0)
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+
+    meta_b = channel_mod.ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=2,
+        train_world_size=1,
+        mode=TransferMode.B,
+        delta_enabled=False,
+        protocol_version=1,
+    )
+    channel_b = channel_mod.create_sender_channel(meta_b)
+    assert channel_b.mode is TransferMode.B
+    assert channel_b.reuse_buffer is True
+
+    meta_a = channel_mod.ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=2,
+        train_world_size=1,
+        mode=TransferMode.A,
+        delta_enabled=False,
+        protocol_version=1,
+    )
+    channel_a = channel_mod.create_sender_channel(meta_a)
+    assert channel_a is not channel_b
+    assert channel_a.mode is TransferMode.A
+    assert channel_a.reuse_buffer is False
+
+    meta_c = channel_mod.ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=2,
+        train_world_size=1,
+        mode=TransferMode.C,
+        delta_enabled=False,
+        protocol_version=1,
+    )
+    channel_c = channel_mod.create_sender_channel(meta_c)
+    assert channel_c is not channel_a
+    assert channel_c.mode is TransferMode.C
+    assert channel_c.reuse_buffer is True
 

@@ -1051,11 +1051,11 @@ DELTA_TILE_BITS = 1 << 20
 def _decode_delta_spec(
     payload: torch.Tensor, spec: TensorSpec, expected_device: torch.device
 ):
-    """Validate a DELTA payload and return its bitmap view and values.
+    """Validate a DELTA payload and return its packed bitmap view and values.
 
-    Validation uses the chunked ``popcount_ranges`` helper and the bitmap is
-    returned packed; callers unpack it tile by tile so temporary memory is
-    bounded by the tile size, independent of tensor size.
+    Validation uses one device accumulation plus a single host read for
+    ``(popcount, tail_ok)``; callers compact changed indices with fixed
+    capacity in device memory.
     """
     _check_device(payload, expected_device, f"payload for {spec.name!r}")
     dtype = str_to_dtype(spec.dtype)
@@ -1071,11 +1071,9 @@ def _decode_delta_spec(
     if spec.value_offset < bitmap_end:
         raise StreamError(f"{spec.name!r}: value offsets overlap bitmap bytes")
     packed = payload[spec.bitmap_offset:bitmap_end]
-    if not bitmap.tail_is_zero(packed, bit_length):
+    popcount, tail_ok = bitmap.popcount_and_tail_ok(packed, bit_length)
+    if not tail_ok:
         raise StreamError(f"{spec.name!r}: non-zero bitmap tail padding")
-    starts = torch.tensor([0], dtype=torch.int64, device=packed.device)
-    lengths = torch.tensor([bit_length], dtype=torch.int64, device=packed.device)
-    popcount = int(bitmap.popcount_ranges(packed, starts, lengths)[0].item())
     if popcount != spec.value_count:
         raise StreamError(
             f"{spec.name!r}: bitmap popcount {popcount} != value_count "
@@ -1088,50 +1086,50 @@ def _decode_delta_spec(
     return packed, values
 
 
-def _iter_delta_tiles(
+def _compact_changed_indices(
     packed: torch.Tensor,
     bit_length: int,
-    values: torch.Tensor,
+    value_count: int,
     *,
-    tile_bits: int = DELTA_TILE_BITS,
-):
-    """Yield ``(indices, tile_values)`` per bounded bitmap tile.
-
-    Tile counts are computed on device for all tiles first and synchronized
-    once per tensor; each tile is then unpacked independently with bounded
-    temporary memory.
-    """
+    tile_bits: int | None = None,
+) -> torch.Tensor:
+    """Compact changed HF indices into a fixed ``value_count`` buffer on device."""
+    if tile_bits is None:
+        tile_bits = DELTA_TILE_BITS
+    if tile_bits <= 0:
+        raise ValueError("tile_bits must be positive")
+    device = packed.device
+    if value_count == 0:
+        return torch.empty(0, dtype=torch.int64, device=device)
     ranges = []
     position = 0
     while position < bit_length:
         chunk = min(tile_bits, bit_length - position)
         ranges.append((position, chunk))
         position += chunk
-    if not ranges:
-        return
-    count_tensors = [
-        bitmap.popcount_device(
-            bitmap.extract_bits(packed, pos, chunk), chunk
-        )
-        for pos, chunk in ranges
-    ]
-    counts = torch.stack(count_tensors).cpu().tolist()
-    value_position = 0
-    for (pos, chunk), count in zip(ranges, counts):
-        if count:
-            tile = bitmap.extract_bits(packed, pos, chunk)
-            mask = bitmap.unpack_bools(tile, chunk)
-            local_indices = (
-                torch.nonzero(mask, as_tuple=False).squeeze(1) + pos
+    counts = torch.stack(
+        [
+            bitmap.popcount_device(
+                bitmap.extract_bits(packed, pos, chunk), chunk
             )
-            tile_values = values[value_position : value_position + count]
-            yield local_indices, tile_values
-            value_position += count
-    if value_position != values.numel():
-        raise StreamError(
-            f"bitmap tiles consumed {value_position} values, expected "
-            f"{values.numel()}"
+            for pos, chunk in ranges
+        ]
+    )
+    offsets = torch.cumsum(counts, dim=0) - counts
+    output = torch.empty(value_count + 1, dtype=torch.int64, device=device)
+    dummy = value_count
+    for (pos, chunk), offset in zip(ranges, offsets):
+        tile = bitmap.extract_bits(packed, pos, chunk)
+        mask = bitmap.unpack_bools(tile, chunk)
+        prefix = torch.cumsum(mask.to(torch.int64), dim=0) - 1
+        dest = torch.where(
+            mask, prefix + offset, torch.full_like(prefix, dummy)
         )
+        indices = torch.arange(
+            pos, pos + chunk, dtype=torch.int64, device=device
+        )
+        output.scatter_(0, dest, indices)
+    return output[:value_count]
 
 
 def _decode_full_spec(
@@ -1154,11 +1152,12 @@ def _decode_full_spec(
 
 
 def _map_changed_indices(target: SliceTarget, indices: torch.Tensor):
+    """Map full changed HF indices to destination offsets + validity mask."""
     device = indices.device
     if indices.numel() == 0:
         return (
             torch.empty(0, dtype=torch.int64, device=device),
-            torch.empty(0, dtype=torch.int64, device=device),
+            torch.empty(0, dtype=torch.bool, device=device),
         )
     rem = indices.to(device=device, dtype=torch.int64)
     coords_rev = []
@@ -1178,8 +1177,49 @@ def _map_changed_indices(target: SliceTarget, indices: torch.Tensor):
     for axis in range(len(target.src_root_shape)):
         if axis not in mapped_axes:
             valid &= coords[axis] == target.src_starts[axis]
-    positions = torch.nonzero(valid, as_tuple=False).squeeze(1)
-    return dst_offsets[valid], positions
+    return dst_offsets, valid
+
+
+def _write_fixed_capacity(
+    flat: torch.Tensor,
+    dst_offsets: torch.Tensor,
+    valid: torch.Tensor,
+    values: torch.Tensor,
+) -> torch.Tensor:
+    """Write valid (dst, value) pairs via fixed-capacity device compaction.
+
+    All work stays on device: valid pairs are compacted into the first ``v``
+    slots of a ``k + 1`` buffer with device prefix offsets; trailing slots are
+    filled with a duplicate of the first valid pair (or a harmless old-value
+    write to index 0 when ``v == 0``) so a fixed-length ``index_copy_`` is safe.
+    """
+    device = flat.device
+    k = dst_offsets.numel()
+    if k == 0:
+        return torch.zeros((), dtype=torch.int64, device=device)
+    dst_offsets = dst_offsets.to(device=device, dtype=torch.int64)
+    valid = valid.to(device=device, dtype=torch.bool)
+    vals = values.to(device=device, dtype=flat.dtype)
+    buf_idx = torch.zeros(k + 1, dtype=torch.int64, device=device)
+    buf_val = torch.zeros(k + 1, dtype=flat.dtype, device=device)
+    buf_val[0] = flat[0]
+    valid_long = valid.to(torch.int64)
+    prefix = torch.cumsum(valid_long, dim=0) - 1
+    dummy = torch.full_like(prefix, k)
+    dest = torch.where(valid, prefix, dummy)
+    buf_idx.scatter_(0, dest, dst_offsets)
+    buf_val.scatter_(0, dest, vals)
+    count = valid_long.sum()
+    positions = torch.arange(k, dtype=torch.int64, device=device)
+    filled = positions < count
+    final_idx = torch.where(
+        filled, buf_idx[:k], buf_idx[0].expand(k)
+    )
+    final_val = torch.where(
+        filled, buf_val[:k], buf_val[0].expand(k)
+    )
+    flat.index_copy_(0, final_idx, final_val)
+    return count
 
 
 def _apply_direct_tensor(
@@ -1189,6 +1229,7 @@ def _apply_direct_tensor(
     payload: torch.Tensor,
     expected_device: torch.device,
     result: ApplyResult,
+    element_acc: torch.Tensor,
 ) -> None:
     source_name = recording.manifest[spec.tensor_id].hf_name
     if source_name in recording.non_direct_names:
@@ -1197,7 +1238,7 @@ def _apply_direct_tensor(
             "receiving DELTA is invalid"
         )
     # A rank with no local SliceTarget for this tensor still validates the
-    # payload (bitmap tail/popcount/value count) while consuming the stream.
+    # payload while consuming the stream.
     packed, values = _decode_delta_spec(payload, spec, expected_device)
     targets = recording.targets_by_tensor_id.get(spec.tensor_id, ())
     for target in targets:
@@ -1210,25 +1251,23 @@ def _apply_direct_tensor(
             raise LayoutError(
                 f"parameter {target.param_name!r} disappeared"
             )
-    for indices, tile_values in _iter_delta_tiles(
-        packed, spec.bit_length, values
-    ):
-        for target in targets:
-            param = params[target.param_name]
-            dst_offsets, positions = _map_changed_indices(target, indices)
-            if positions.numel() == 0:
-                continue
-            with torch.no_grad():
-                flat = param.data.view(-1)
-                flat.index_copy_(
-                    0,
-                    dst_offsets.to(device=flat.device),
-                    tile_values[positions].to(
-                        device=flat.device, dtype=param.dtype
-                    ),
-                )
-            result.direct_ops += 1
-            result.direct_elements += int(positions.numel())
+    if not targets:
+        return
+    hf_indices = _compact_changed_indices(
+        packed, spec.bit_length, values.numel()
+    )
+    for target in targets:
+        param = params[target.param_name]
+        dst_offsets, valid = _map_changed_indices(target, hf_indices)
+        with torch.no_grad():
+            flat = param.data.view(-1)
+            valid_count = _write_fixed_capacity(
+                flat, dst_offsets, valid, values
+            )
+        result.direct_ops += 1
+        element_acc.add_(
+            valid_count.to(device=element_acc.device, dtype=torch.int64)
+        )
 
 
 def _normalize_plan(
@@ -1336,6 +1375,7 @@ def apply_stream(
     validate_manifest_entries(manifest_entries)
     manifest_by_id = {entry.tensor_id: entry for entry in manifest_entries}
     result = ApplyResult()
+    element_acc = torch.zeros((), dtype=torch.int64, device=expected)
     seen_ids: set[int] = set()
     last_tensor_id = -1
     frame_iter = iter(frames)
@@ -1394,7 +1434,8 @@ def apply_stream(
                 continue
             if spec.encoding is TensorEncoding.DELTA:
                 _apply_direct_tensor(
-                    params, recording, spec, payload, expected, result
+                    params, recording, spec, payload, expected, result,
+                    element_acc,
                 )
             elif spec.encoding is TensorEncoding.FULL:
                 tensor = _decode_full_spec(payload, spec, expected)
@@ -1453,6 +1494,7 @@ def apply_stream(
                 f"plan/stream tensor mismatch: missing={sorted(missing)} "
                 f"extra={sorted(extra)}"
             )
+    result.direct_elements = int(element_acc.item())
     result.post_load_weights_calls = post_counter.count
     result.post_load_weights_called = post_counter.count > 0
 
