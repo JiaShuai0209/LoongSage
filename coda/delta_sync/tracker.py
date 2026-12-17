@@ -1,4 +1,11 @@
-"""Optimizer step hooks that accumulate per-shard change bitmaps."""
+"""Optimizer step hooks that accumulate per-shard change bitmaps.
+
+Bucket keys are ``(gbuf_idx, bucket_id)`` so buckets from different gradient
+buffers/sub-optimizers stay distinct inside one rank's bitmap.  Megatron's
+distributed optimizer locates a bucket by ``(gbuf_index, dtype, bucket_index)``;
+this tracker is attached to one inner optimizer whose dtype is uniform, so the
+dtype component is implicit in the tracked shards.
+"""
 
 from __future__ import annotations
 
@@ -24,6 +31,9 @@ def view_dtype_for_param_dtype(param_dtype: torch.dtype) -> torch.dtype:
             f"unsupported parameter dtype for bitmap comparison: {param_dtype}; "
             "expected torch.bfloat16 or torch.float32"
         ) from exc
+
+
+BucketKey = tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +62,10 @@ class ShardEntry:
     def bit_length(self) -> int:
         return self.gbuf_local_range[1] - self.gbuf_local_range[0]
 
+    @property
+    def bucket_key(self) -> BucketKey:
+        return (self.gbuf_idx, self.bucket_id)
+
 
 class DeltaBitmapTracker:
     """Accumulates changed-element bitmaps from inner optimizer step hooks.
@@ -61,10 +75,11 @@ class DeltaBitmapTracker:
     ``optimizer.param_groups`` around ``optimizer.step()``; the hooks therefore
     only consider the parameters present in the current ``param_groups``.
 
-    All buckets share one packed rank-local bitmap (``rank_bitmap``).  Bucket
-    starts are aligned to 8-bit byte boundaries and recorded in
+    All buckets share one packed rank-local bitmap (``rank_bitmap``).  Buckets
+    are keyed by ``BucketKey = (gbuf_idx, bucket_id)`` (rank-local unique).
+    Bucket starts are aligned to 8-bit byte boundaries and recorded in
     ``bucket_bit_offsets``; a bit at ``local_bit`` inside a bucket lives at
-    bit ``rank_bit_offset(bucket_id, local_bit)`` of ``rank_bitmap``.  The
+    bit ``rank_bit_offset(bucket_key, local_bit)`` of ``rank_bitmap``.  The
     per-bucket accessors return views into that single bitmap.
     """
 
@@ -72,7 +87,7 @@ class DeltaBitmapTracker:
         self,
         optimizer: torch.optim.Optimizer,
         entries: Sequence[ShardEntry],
-        bucket_bit_lengths: Optional[Mapping[int, int]] = None,
+        bucket_bit_lengths: Optional[Mapping[BucketKey, int]] = None,
         *,
         snapshot_budget_bytes: Optional[int] = None,
         on_budget_exceeded: Optional[Callable[[tuple[ShardEntry, ...]], None]] = None,
@@ -96,18 +111,29 @@ class DeltaBitmapTracker:
             id(entry.optimizer_shard): entry for entry in self.entries
         }
         if bucket_bit_lengths is None:
-            derived: dict[int, int] = {}
+            derived: dict[BucketKey, int] = {}
             for entry in self.entries:
                 end = entry.gbuf_local_range[1]
-                derived[entry.bucket_id] = max(derived.get(entry.bucket_id, 0), end)
+                key = entry.bucket_key
+                derived[key] = max(derived.get(key, 0), end)
             bucket_bit_lengths = derived
-        self.bucket_bit_lengths: dict[int, int] = dict(bucket_bit_lengths)
+        else:
+            bucket_bit_lengths = {
+                _normalize_bucket_key(key): length
+                for key, length in bucket_bit_lengths.items()
+            }
+        self.bucket_bit_lengths: dict[BucketKey, int] = dict(bucket_bit_lengths)
         for entry in self.entries:
-            if entry.gbuf_local_range[1] > self.bucket_bit_lengths[entry.bucket_id]:
+            key = entry.bucket_key
+            if key not in self.bucket_bit_lengths:
+                raise ValueError(
+                    f"bucket {key} for shard {entry.shard_id} has no bit length"
+                )
+            if entry.gbuf_local_range[1] > self.bucket_bit_lengths[key]:
                 raise ValueError(
                     f"shard {entry.shard_id} range {entry.gbuf_local_range} exceeds "
-                    f"bucket {entry.bucket_id} bit length "
-                    f"{self.bucket_bit_lengths[entry.bucket_id]}"
+                    f"bucket {key} bit length "
+                    f"{self.bucket_bit_lengths[key]}"
                 )
 
         for bucket_id, bit_length in self.bucket_bit_lengths.items():
@@ -120,7 +146,7 @@ class DeltaBitmapTracker:
             if self.entries
             else torch.device("cpu")
         )
-        self.bucket_bit_offsets: dict[int, int] = {}
+        self.bucket_bit_offsets: dict[BucketKey, int] = {}
         cursor = 0
         for bucket_id in sorted(self.bucket_bit_lengths):
             cursor = _align8(cursor)
@@ -143,7 +169,7 @@ class DeltaBitmapTracker:
     def _validate_entries(self) -> None:
         seen_ids: set[int] = set()
         seen_shards: set[int] = set()
-        seen_ranges: dict[int, list[tuple[int, int]]] = {}
+        seen_ranges: dict[BucketKey, list[tuple[int, int]]] = {}
         for entry in self.entries:
             if entry.shard_id in seen_ids:
                 raise ValueError(f"duplicate shard_id {entry.shard_id}")
@@ -179,13 +205,14 @@ class DeltaBitmapTracker:
                     f"shard {entry.shard_id} bit_length {entry.bit_length} must equal "
                     f"optimizer shard numel {shard.numel()}"
                 )
-            for start, end in seen_ranges.setdefault(entry.bucket_id, []):
+            bucket_key = entry.bucket_key
+            for start, end in seen_ranges.setdefault(bucket_key, []):
                 if entry.gbuf_local_range[0] < end and start < entry.gbuf_local_range[1]:
                     raise ValueError(
-                        f"overlapping bucket ranges in bucket {entry.bucket_id}: "
+                        f"overlapping bucket ranges in bucket {bucket_key}: "
                         f"({start},{end}) and {entry.gbuf_local_range}"
                     )
-            seen_ranges[entry.bucket_id].append(entry.gbuf_local_range)
+            seen_ranges[bucket_key].append(entry.gbuf_local_range)
         devices = {entry.optimizer_shard.device for entry in self.entries}
         if len(devices) > 1:
             raise ValueError(f"all optimizer shards must be on one device, got {devices}")
@@ -292,7 +319,7 @@ class DeltaBitmapTracker:
             new_view = _raw_bytes(shard).view(view_dtype)
             numel = shard.numel()
             base_offset = self.rank_bit_offset(
-                entry.bucket_id, entry.gbuf_local_range[0]
+                entry.bucket_key, entry.gbuf_local_range[0]
             )
             for tile_start in range(0, numel, self.comparison_tile_bits):
                 tile_length = min(self.comparison_tile_bits, numel - tile_start)
@@ -347,14 +374,15 @@ class DeltaBitmapTracker:
     # ------------------------------------------------------------------
     # Read-side accessors
     # ------------------------------------------------------------------
-    def _bucket_view(self, bucket_id: int) -> torch.Tensor:
-        if bucket_id not in self.bucket_bit_offsets:
-            raise KeyError(f"unknown bucket_id {bucket_id}")
-        offset = self.bucket_bit_offsets[bucket_id]
+    def _bucket_view(self, bucket_key: BucketKey) -> torch.Tensor:
+        key = _normalize_bucket_key(bucket_key)
+        if key not in self.bucket_bit_offsets:
+            raise KeyError(f"unknown bucket key {key}")
+        offset = self.bucket_bit_offsets[key]
         if offset % 8 != 0:
             raise AssertionError("bucket offsets must be byte aligned")
         start_byte = offset // 8
-        num_bytes = bitmap.packed_bytes(self.bucket_bit_lengths[bucket_id])
+        num_bytes = bitmap.packed_bytes(self.bucket_bit_lengths[key])
         return self._rank_bitmap[start_byte : start_byte + num_bytes]
 
     @property
@@ -362,36 +390,69 @@ class DeltaBitmapTracker:
         """Single packed bitmap covering all buckets for this rank."""
         return self._rank_bitmap
 
-    def rank_bit_offset(self, bucket_id: int, local_bit: int) -> int:
+    def rank_bit_offset(self, bucket_key: BucketKey, local_bit: int) -> int:
         """Convert a bucket-local bit index to the rank-local bitmap bit index."""
-        if bucket_id not in self.bucket_bit_offsets:
-            raise KeyError(f"unknown bucket_id {bucket_id}")
-        if local_bit < 0 or local_bit > self.bucket_bit_lengths[bucket_id]:
+        key = _normalize_bucket_key(bucket_key)
+        if key not in self.bucket_bit_offsets:
+            raise KeyError(f"unknown bucket key {key}")
+        if local_bit < 0 or local_bit > self.bucket_bit_lengths[key]:
             raise ValueError(
-                f"local bit {local_bit} outside bucket {bucket_id} range "
-                f"[0, {self.bucket_bit_lengths[bucket_id]}]"
+                f"local bit {local_bit} outside bucket {key} range "
+                f"[0, {self.bucket_bit_lengths[key]}]"
             )
-        return self.bucket_bit_offsets[bucket_id] + local_bit
+        return self.bucket_bit_offsets[key] + local_bit
 
-    def local_bitmap(self, bucket_id: int) -> torch.Tensor:
+    def local_bitmap(self, bucket_key: BucketKey) -> torch.Tensor:
         """View of one bucket's packed bits inside ``rank_bitmap``."""
-        return self._bucket_view(bucket_id)
+        return self._bucket_view(bucket_key)
 
     @property
-    def bucket_bitmaps(self) -> Mapping[int, torch.Tensor]:
-        """Mapping of bucket_id to views into ``rank_bitmap``."""
+    def bucket_bitmaps(self) -> Mapping[BucketKey, torch.Tensor]:
+        """Mapping of bucket key to views into ``rank_bitmap``."""
         return {
-            bucket_id: self._bucket_view(bucket_id)
-            for bucket_id in self.bucket_bit_offsets
+            bucket_key: self._bucket_view(bucket_key)
+            for bucket_key in self.bucket_bit_offsets
         }
+
+    @property
+    def bucket_local_ranges(self) -> Mapping[BucketKey, tuple[int, int]]:
+        """Half-open rank-local valid bit range of every bucket."""
+        return {
+            key: (
+                self.bucket_bit_offsets[key],
+                self.bucket_bit_offsets[key] + self.bucket_bit_lengths[key],
+            )
+            for key in self.bucket_bit_offsets
+        }
+
+    @property
+    def valid_local_ranges(self) -> tuple[tuple[int, int], ...]:
+        """All bucket valid ranges in rank-local coordinates, sorted by offset."""
+        return tuple(
+            self.bucket_local_ranges[key]
+            for key in sorted(self.bucket_bit_offsets, key=self.bucket_bit_offsets.get)
+        )
+
+    @property
+    def shard_local_ranges(self) -> Mapping[int, tuple[int, int]]:
+        """Half-open rank-local bit range of every shard (``gbuf_local_range``)."""
+        result: dict[int, tuple[int, int]] = {}
+        for entry in self.entries:
+            offset = self.bucket_bit_offsets[entry.bucket_key]
+            result[entry.shard_id] = (
+                offset + entry.gbuf_local_range[0],
+                offset + entry.gbuf_local_range[1],
+            )
+        return result
 
     @property
     def step_covered_mask(self) -> tuple[bool, ...]:
         return tuple(self._step_covered_mask)
 
-    def bucket_popcount(self, bucket_id: int) -> int:
+    def bucket_popcount(self, bucket_key: BucketKey) -> int:
+        key = _normalize_bucket_key(bucket_key)
         return bitmap.popcount(
-            self._bucket_view(bucket_id), self.bucket_bit_lengths[bucket_id]
+            self._bucket_view(key), self.bucket_bit_lengths[key]
         )
 
 
@@ -408,3 +469,11 @@ def _align4(value: int) -> int:
 
 def _align8(value: int) -> int:
     return (value + 7) & ~7
+
+
+def _normalize_bucket_key(bucket_key) -> BucketKey:
+    if isinstance(bucket_key, tuple) and len(bucket_key) == 2:
+        return (int(bucket_key[0]), int(bucket_key[1]))
+    raise TypeError(
+        f"bucket key must be (gbuf_idx, bucket_id) tuple, got {bucket_key!r}"
+    )

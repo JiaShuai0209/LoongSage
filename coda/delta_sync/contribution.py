@@ -193,8 +193,22 @@ class ContributionTable:
             yield from iter_region_blocks(region)
 
     def validate(
-        self, local_bit_lengths: Optional[Mapping[int, int]] = None
+        self,
+        local_bit_lengths: Optional[Mapping[int, int]] = None,
+        local_valid_ranges: Optional[
+            Mapping[int, Sequence[tuple[int, int]]]
+        ] = None,
     ) -> None:
+        """Validate tensor metadata, exact HF coverage and local coordinates.
+
+        ``local_bit_lengths`` bounds each rank's total local bitmap bits.
+        ``local_valid_ranges`` maps each rank to allowed half-open rank-local
+        intervals (for example ``tracker.valid_local_ranges`` for bucket
+        ranges or ``tracker.shard_local_ranges.values()`` for shard
+        ``gbuf_local_range`` bounds); every region must lie completely inside
+        one allowed interval, so bucket padding / adjacent bucket or shard
+        boundaries cannot be crossed.
+        """
         if len(self.tensors) != len(self.regions):
             raise ContributionError(
                 "regions tuple must be aligned with tensors tuple"
@@ -221,6 +235,33 @@ class ContributionTable:
                         raise ContributionError(
                             f"{spec.hf_name!r}: local end {region.local_max_end} "
                             f"exceeds rank {region.rank} bucket bit length {limit}"
+                        )
+            if local_valid_ranges is not None:
+                for region in region_tuple:
+                    raw_ranges = local_valid_ranges.get(region.rank)
+                    if not raw_ranges:
+                        raise ContributionError(
+                            f"{spec.hf_name!r}: rank {region.rank} has no valid "
+                            f"local bucket/shard ranges"
+                        )
+                    ranges = tuple(
+                        (int(start), int(end)) for start, end in raw_ranges
+                    )
+                    for start, end in ranges:
+                        if start < 0 or end < start:
+                            raise ContributionError(
+                                f"invalid local valid range [{start}, {end})"
+                            )
+                    if not any(
+                        start <= region.local_bit_offset
+                        and region.local_max_end <= end
+                        for start, end in ranges
+                    ):
+                        raise ContributionError(
+                            f"{spec.hf_name!r}: local range "
+                            f"[{region.local_bit_offset}, {region.local_max_end}) "
+                            f"is not contained in any valid range {ranges} for "
+                            f"rank {region.rank}"
                         )
             if not spec.countable:
                 if region_tuple:
@@ -479,13 +520,21 @@ class ContributionTableBuilder:
         self._regions[tensor_id].extend(regions)
 
     def build(
-        self, local_bit_lengths: Optional[Mapping[int, int]] = None
+        self,
+        local_bit_lengths: Optional[Mapping[int, int]] = None,
+        local_valid_ranges: Optional[
+            Mapping[int, Sequence[tuple[int, int]]]
+        ] = None,
     ) -> ContributionTable:
+        """Build and validate the table; see ``ContributionTable.validate``."""
         table = ContributionTable(
             tensors=tuple(self._specs),
             regions=tuple(tuple(region_list) for region_list in self._regions),
         )
-        table.validate(local_bit_lengths=local_bit_lengths)
+        table.validate(
+            local_bit_lengths=local_bit_lengths,
+            local_valid_ranges=local_valid_ranges,
+        )
         intervals = compile_local_intervals(table)
         return ContributionTable(
             tensors=table.tensors,

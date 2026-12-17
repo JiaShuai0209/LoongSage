@@ -72,6 +72,29 @@ def _qkv_provider(num_heads, num_query_groups, head_size, hidden_size, output_ga
     )
 
 
+def _expected_qkv_shapes(
+    num_heads, num_query_groups, head_size, hidden_size, output_gate, is_bias=False
+):
+    """Independent shape derivation (does not call qkv_hf_shapes)."""
+    q_rows = num_heads * (2 if output_gate else 1) * head_size
+    kv_rows = num_query_groups * head_size
+    if is_bias:
+        return (q_rows,), (kv_rows,), (kv_rows,)
+    return (q_rows, hidden_size), (kv_rows, hidden_size), (kv_rows, hidden_size)
+
+
+def test_qkv_hf_shapes_matches_independent_formula():
+    for output_gate in (False, True):
+        for is_bias in (False, True):
+            shapes = qkv_hf_shapes(
+                num_heads=4, num_query_groups=2, head_size=2,
+                hidden_size=3, output_gate=output_gate, is_bias=is_bias,
+            )
+            assert shapes == _expected_qkv_shapes(
+                4, 2, 2, 3, output_gate, is_bias=is_bias
+            )
+
+
 def test_direct_mapping_roundtrips_shape():
     gen = torch.Generator().manual_seed(1)
     shape = (2, 3)
@@ -191,12 +214,8 @@ def test_column_row_parallel_with_tp_and_dp_split(shard_dim: int, tp: int, dp: i
 def test_qkv_regions_match_bridge_split_merge(output_gate: bool, tp: int):
     gen = torch.Generator().manual_seed(20 + int(output_gate) * 10 + tp)
     num_heads, num_query_groups, head_size, hidden_size = 4, 2, 2, 3
-    q_shape, k_shape, v_shape = qkv_hf_shapes(
-        num_heads=num_heads,
-        num_query_groups=num_query_groups,
-        head_size=head_size,
-        hidden_size=hidden_size,
-        output_gate=output_gate,
+    q_shape, k_shape, v_shape = _expected_qkv_shapes(
+        num_heads, num_query_groups, head_size, hidden_size, output_gate
     )
     q = _rand_bools(*q_shape, generator=gen)
     k = _rand_bools(*k_shape, generator=gen)
@@ -243,13 +262,8 @@ def test_qkv_regions_match_bridge_split_merge(output_gate: bool, tp: int):
 def test_qkv_bias_shapes_roundtrip():
     gen = torch.Generator().manual_seed(29)
     num_heads, num_query_groups, head_size = 4, 2, 2
-    q_shape, k_shape, v_shape = qkv_hf_shapes(
-        num_heads=num_heads,
-        num_query_groups=num_query_groups,
-        head_size=head_size,
-        hidden_size=1,
-        output_gate=False,
-        is_bias=True,
+    q_shape, k_shape, v_shape = _expected_qkv_shapes(
+        num_heads, num_query_groups, head_size, 1, False, is_bias=True
     )
     q = _rand_bools(*q_shape, generator=gen)
     k = _rand_bools(*k_shape, generator=gen)
@@ -640,7 +654,7 @@ def _dp_chunks(total: int, dp: int, cuts_factor: float = 0.37):
     return ends
 
 
-def _assert_region_mapping_matches_ids(table, tensor_id, rank_ids):
+def _assert_region_mapping_matches_ids(table, tensor_id, rank_ids, id_offset=0):
     spec = table.tensor(tensor_id)
     seen = [False] * spec.numel
     for region in table.regions_for(tensor_id):
@@ -656,14 +670,17 @@ def _assert_region_mapping_matches_ids(table, tensor_id, rank_ids):
             hf = region.hf_bit_offset + sum(
                 i * s for i, s in zip(coords, region.hf_strides)
             )
-            assert int(rank_ids[region.rank][local].item()) == hf
+            assert int(rank_ids[region.rank][local].item()) == id_offset + hf
             assert not seen[hf]
             seen[hf] = True
     assert all(seen)
 
 
-def _unique_ids(shape):
-    return torch.arange(0, torch.tensor(shape).prod().item(), dtype=torch.int64).reshape(shape)
+def _unique_ids(shape, start=0):
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    return torch.arange(start, start + numel, dtype=torch.int64).reshape(shape)
 
 
 @pytest.mark.parametrize("dp", [2, 4])
@@ -673,9 +690,8 @@ def test_qkv_tp_and_dp_chunks_mid_group_match_bridge(output_gate: bool, dp: int)
     tp = 2
     num_heads, num_query_groups, head_size, hidden = 4, 2, 2, 3
     provider = _qkv_provider(num_heads, num_query_groups, head_size, hidden, output_gate)
-    q_shape, k_shape, v_shape = qkv_hf_shapes(
-        num_heads=num_heads, num_query_groups=num_query_groups,
-        head_size=head_size, hidden_size=hidden, output_gate=output_gate,
+    q_shape, k_shape, v_shape = _expected_qkv_shapes(
+        num_heads, num_query_groups, head_size, hidden, output_gate
     )
     q = _rand_bools(*q_shape, generator=gen)
     k = _rand_bools(*k_shape, generator=gen)
@@ -967,60 +983,105 @@ def test_full_tp_pp_ep_etp_dp_combination_builds_and_covers():
     assert torch.equal(_assemble_bools(table, exp_tid, rank_bools), exp_ref.reshape(-1))
 
 
-def test_unique_id_oracle_qkv_gated_mlp_and_experts_match_bridge_reference():
-    # QKV: unique HF ids -> Bridge merge -> local shards -> region coordinates.
-    num_heads, groups, head_size, hidden = 4, 2, 2, 3
-    provider = _qkv_provider(num_heads, groups, head_size, hidden, True)
-    q_shape, k_shape, v_shape = qkv_hf_shapes(
-        num_heads=num_heads, num_query_groups=groups, head_size=head_size,
-        hidden_size=hidden, output_gate=True,
+def _check_qkv_unique_id_oracle(geometry=qkv_regions):
+    num_heads, num_query_groups, head_size, hidden = 4, 2, 2, 3
+    output_gate = True
+    tp = 2
+    provider = _qkv_provider(
+        num_heads, num_query_groups, head_size, hidden, output_gate
     )
-    q_ids = _unique_ids(q_shape)
-    k_ids = _unique_ids(k_shape)
-    v_ids = _unique_ids(v_shape)
+    q_shape, k_shape, v_shape = _expected_qkv_shapes(
+        num_heads, num_query_groups, head_size, hidden, output_gate
+    )
+    q_numel = q_shape[0] * q_shape[1]
+    k_numel = k_shape[0] * k_shape[1]
+    v_numel = v_shape[0] * v_shape[1]
+    q_base, k_base, v_base = 0, q_numel, q_numel + k_numel
+    q_ids = _unique_ids(q_shape, q_base)
+    k_ids = _unique_ids(k_shape, k_base)
+    v_ids = _unique_ids(v_shape, v_base)
     merged_ids = bridge_ref.merge_qkv_weights(provider, q_ids, k_ids, v_ids)
-    rows_per_rank = merged_ids.shape[0] // 2
+    rows_per_rank = merged_ids.shape[0] // tp
     builder = ContributionTableBuilder()
     q_tid = builder.add_tensor("q", q_shape, torch.bfloat16)
     k_tid = builder.add_tensor("k", k_shape, torch.bfloat16)
     v_tid = builder.add_tensor("v", v_shape, torch.bfloat16)
     rank_ids = {}
-    for tp_rank in range(2):
-        local = merged_ids[tp_rank * rows_per_rank : (tp_rank + 1) * rows_per_rank].reshape(-1)
+    for tp_rank in range(tp):
+        local = merged_ids[
+            tp_rank * rows_per_rank : (tp_rank + 1) * rows_per_rank
+        ].reshape(-1)
         rank_ids[tp_rank] = local
-        q_r, k_r, v_r = qkv_regions(
-            rank=tp_rank, local_bit_offset=0, tp_rank=tp_rank, tp_size=2,
-            num_heads=num_heads, num_query_groups=groups, head_size=head_size,
-            hidden_size=hidden, output_gate=True,
+        q_r, k_r, v_r = geometry(
+            rank=tp_rank,
+            local_bit_offset=0,
+            tp_rank=tp_rank,
+            tp_size=tp,
+            num_heads=num_heads,
+            num_query_groups=num_query_groups,
+            head_size=head_size,
+            hidden_size=hidden,
+            output_gate=output_gate,
         )
         builder.add_regions(q_tid, q_r)
         builder.add_regions(k_tid, k_r)
         builder.add_regions(v_tid, v_r)
     table = builder.build()
-    _assert_region_mapping_matches_ids(table, q_tid, rank_ids)
-    _assert_region_mapping_matches_ids(table, k_tid, rank_ids)
-    _assert_region_mapping_matches_ids(table, v_tid, rank_ids)
+    _assert_region_mapping_matches_ids(table, q_tid, rank_ids, q_base)
+    _assert_region_mapping_matches_ids(table, k_tid, rank_ids, k_base)
+    _assert_region_mapping_matches_ids(table, v_tid, rank_ids, v_base)
 
-    # GatedMLP: unique ids -> Bridge shard split.
+
+def _check_gated_mlp_unique_id_oracle(geometry=gated_mlp_regions):
     gate_shape = (4, 3)
-    gate_ids = _unique_ids(gate_shape)
-    up_ids = _unique_ids(gate_shape)
-    shards = bridge_ref.gated_mlp_import_shards(gate_ids, up_ids, 2)
+    gate_numel = gate_shape[0] * gate_shape[1]
+    gate_base, up_base = 0, gate_numel
+    gate_ids = _unique_ids(gate_shape, gate_base)
+    up_ids = _unique_ids(gate_shape, up_base)
+    tp = 2
+    shards = bridge_ref.gated_mlp_import_shards(gate_ids, up_ids, tp)
+    exported_gate, exported_up = bridge_ref.gated_mlp_export_shards(shards)
+    assert torch.equal(exported_gate, gate_ids)
+    assert torch.equal(exported_up, up_ids)
     builder = ContributionTableBuilder()
     gate_tid = builder.add_tensor("gate", gate_shape, torch.bfloat16)
     up_tid = builder.add_tensor("up", gate_shape, torch.bfloat16)
     rank_ids = {}
     for tp_rank, shard in enumerate(shards):
         rank_ids[tp_rank] = shard.reshape(-1)
-        gate_r, up_r = gated_mlp_regions(
-            rank=tp_rank, local_bit_offset=0, gate_shape=gate_shape,
-            up_shape=gate_shape, tp_rank=tp_rank, tp_size=2,
+        gate_r, up_r = geometry(
+            rank=tp_rank,
+            local_bit_offset=0,
+            gate_shape=gate_shape,
+            up_shape=gate_shape,
+            tp_rank=tp_rank,
+            tp_size=tp,
         )
         builder.add_regions(gate_tid, gate_r)
         builder.add_regions(up_tid, up_r)
     table = builder.build()
-    _assert_region_mapping_matches_ids(table, gate_tid, rank_ids)
-    _assert_region_mapping_matches_ids(table, up_tid, rank_ids)
+    _assert_region_mapping_matches_ids(table, gate_tid, rank_ids, gate_base)
+    _assert_region_mapping_matches_ids(table, up_tid, rank_ids, up_base)
+
+
+def test_unique_id_oracle_qkv_gated_mlp_and_experts_match_bridge_reference():
+    _check_qkv_unique_id_oracle()
+    _check_gated_mlp_unique_id_oracle()
+
+
+def test_unique_id_oracle_rejects_swapped_kv_and_gate_up_outputs():
+    def swapped_kv(*args, **kwargs):
+        q_r, k_r, v_r = qkv_regions(*args, **kwargs)
+        return q_r, v_r, k_r
+
+    def swapped_gate_up(*args, **kwargs):
+        gate_r, up_r = gated_mlp_regions(*args, **kwargs)
+        return up_r, gate_r
+
+    with pytest.raises(AssertionError):
+        _check_qkv_unique_id_oracle(geometry=swapped_kv)
+    with pytest.raises(AssertionError):
+        _check_gated_mlp_unique_id_oracle(geometry=swapped_gate_up)
 
 
 def test_unique_id_fused_gated_expert_uses_bridge_ep_names():
@@ -1038,14 +1099,21 @@ def test_unique_id_fused_gated_expert_uses_bridge_ep_names():
             pieces = []
             base = 0
             for local_id in range(local_experts):
-                names = bridge_ref.ep_global_expert_names(
-                    num_experts, ep, local_id, "experts.0.gate_up"
+                megatron_param = f"experts.{ep_rank * local_experts + local_id}.gate_up"
+                hf_param_name = f"experts.{local_id}.gate_up"
+                ref = bridge_ref.GatherFromEpRanksReference(
+                    megatron_param=megatron_param,
+                    ep_size=ep,
+                    num_experts_per_rank=local_experts,
                 )
+                names = ref.gathered_expert_param_names(hf_param_name)
                 gid = int(names[ep_rank].split("experts.")[1].split(".")[0])
                 assert gid == ep_rank * local_experts + local_id
                 gate_ids = hf_ids[gid, :intermediate]
                 up_ids = hf_ids[gid, intermediate:]
-                local_shard = bridge_ref.gated_mlp_import_shards(gate_ids, up_ids, etp)[etp_rank]
+                local_shard = bridge_ref.gated_mlp_import_shards(
+                    gate_ids, up_ids, etp
+                )[etp_rank]
                 pieces.append(local_shard.reshape(-1))
                 builder.add_regions(
                     tid,
@@ -1061,3 +1129,46 @@ def test_unique_id_fused_gated_expert_uses_bridge_ep_names():
             rank_ids[rank] = torch.cat(pieces)
     table = builder.build()
     _assert_region_mapping_matches_ids(table, tid, rank_ids)
+
+def test_local_valid_ranges_reject_region_crossing_bucket_padding():
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (4,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 8, (4,)))  # [8, 12)
+    with pytest.raises(ContributionError, match="valid range"):
+        builder.build(
+            local_bit_lengths={0: 22},
+            local_valid_ranges={0: ((0, 9), (16, 22))},
+        )
+
+
+def test_local_valid_ranges_reject_region_crossing_adjacent_bucket_boundary():
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (8,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 4, (8,)))  # [4, 12) crosses 8
+    with pytest.raises(ContributionError, match="valid range"):
+        builder.build(
+            local_bit_lengths={0: 16},
+            local_valid_ranges={0: ((0, 8), (8, 16))},
+        )
+
+
+def test_local_valid_ranges_accept_region_ending_at_last_valid_bit():
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (6,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 16, (6,)))  # [16, 22)
+    table = builder.build(
+        local_bit_lengths={0: 22},
+        local_valid_ranges={0: ((0, 9), (16, 22))},
+    )
+    assert table.regions[0][0].local_max_end == 22
+
+
+def test_local_valid_ranges_reject_region_crossing_shard_range_boundary():
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (2,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 4, (2,)))  # [4, 6) crosses 5
+    with pytest.raises(ContributionError, match="valid range"):
+        builder.build(
+            local_bit_lengths={0: 9},
+            local_valid_ranges={0: ((0, 5), (5, 9))},
+        )

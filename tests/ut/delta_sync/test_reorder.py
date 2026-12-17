@@ -367,6 +367,9 @@ def _dist_worker(rank, world_size, port, window_bytes, members, queue):
             dist.barrier()
         local_rank = dist.get_rank(group) if group is not None else rank
         local_world = len(members) if members is not None else world_size
+        # Precondition for a fresh group: one full-group collective on the
+        # same group before any partial batch_isend_irecv window transfer.
+        dist.barrier(group=group)
         table = _dist_table()
         plan = _delta_plan(table)
         rank_bitmaps = _dist_rank_bitmaps(table)
@@ -390,6 +393,7 @@ def _dist_worker(rank, world_size, port, window_bytes, members, queue):
             payload["counts"] = counts
             payload["modeled_peak"] = stats.modeled_peak_temp_bytes
             payload["max_window"] = stats.max_window_bytes
+            payload["windows"] = stats.windows
             payload["bitmaps"] = {
                 tid: sink.packed_bitmap(tid).tolist() for tid in sink.masks
             }
@@ -457,9 +461,10 @@ def _check_dist_result(table, results, window_bytes):
             bitmap.unpack_bools(got, table.tensor(tid).numel), reference[tid]
         )
     assert rank0["max_window"] <= window_bytes
+    assert rank0["windows"] >= 2
 
 
-@pytest.mark.parametrize("world_size,window_bytes", [(2, 8), (3, 16)])
+@pytest.mark.parametrize("world_size,window_bytes", [(2, 1), (3, 1)])
 def test_distributed_gloo_default_group_reorder(world_size: int, window_bytes: int):
     results = _run_dist(world_size, window_bytes)
     _check_dist_result(_dist_table(), results, window_bytes)
@@ -467,12 +472,58 @@ def test_distributed_gloo_default_group_reorder(world_size: int, window_bytes: i
 
 @pytest.mark.parametrize("members", [[1, 3], [3, 1, 2]])
 def test_distributed_gloo_subgroup_non_identity_ranks(members):
-    results = _run_dist(4, 16, members=members)
+    # 1-byte windows force >= 3 windows: the first has only the local reorder
+    # rank's contribution, the next ones only a remote rank's contribution,
+    # and the 3-member subgroup includes a permanently empty contributor rank.
+    results = _run_dist(4, 1, members=members)
     member_results = [r for r in results if not r.get("skipped")]
     assert len(member_results) == len(members)
-    _check_dist_result(_dist_table(), member_results, 16)
+    _check_dist_result(_dist_table(), member_results, 1)
     # Gloo assigns group-local rank 0 to the lowest global rank in the
     # subgroup; all of these members are non-zero global ranks.
     rank0 = next(r for r in member_results if r["local_rank"] == 0)
     assert rank0["rank"] == sorted(members)[0]
     assert rank0["rank"] != 0
+    if len(members) > 2:
+        assert 2 not in {entry.rank for entry in _dist_table().local_intervals}
+
+
+def test_dist_window_layout_first_local_next_remote_and_empty_rank():
+    table = _dist_table()
+    plan = _delta_plan(table)
+    windows = list(plan_windows(table, plan, window_bytes=1))
+    assert len(windows) >= 3
+    assert {block.rank for block in windows[0].blocks} == {0}
+    for window in windows[1:]:
+        assert {block.rank for block in window.blocks} == {1}
+    assert {entry.rank for entry in table.local_intervals} == {0, 1}
+
+
+def test_reorder_entries_reject_nonpositive_tile_bits_and_missing_sink():
+    table = _table_fixture()
+    plan = _delta_plan(table)
+    windows = list(plan_windows(table, plan, window_bytes=4))
+    rank_bitmap = bitmap.empty_bitmap(1)
+    with pytest.raises(ValueError, match="tile_bits"):
+        reorder_windows(table, windows, {0: rank_bitmap}, tile_bits=0)
+    for bad_tile_bits in (0, -1):
+        with pytest.raises(ValueError, match="tile_bits"):
+            reorder_windows_distributed(
+                table,
+                windows,
+                rank_bitmap,
+                rank=0,
+                world_size=1,
+                sink=PackedBitmapSink(table),
+                tile_bits=bad_tile_bits,
+            )
+    with pytest.raises(ValueError, match="sink"):
+        reorder_windows_distributed(
+            table,
+            windows,
+            rank_bitmap,
+            rank=0,
+            world_size=1,
+            sink=None,
+            tile_bits=8,
+        )

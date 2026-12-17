@@ -213,7 +213,12 @@ class ReorderStats:
 
 
 class PackedBitmapSink:
-    """Test/prototype sink writing unpacked HF masks through ``as_strided``."""
+    """Test/prototype sink writing unpacked HF masks through ``as_strided``.
+
+    TEST USE ONLY: this sink materializes one dense bool mask per DELTA tensor
+    in ``self.masks`` (about one byte per model element).  Production callers
+    must supply a streaming bucket-filling sink explicitly.
+    """
 
     def __init__(
         self, table: ContributionTable, device: Optional[torch.device] = None
@@ -374,6 +379,11 @@ def _process_window_boxes(
         cursor += box_bits
 
 
+def _validate_tile_bits(tile_bits: int) -> None:
+    if tile_bits <= 0:
+        raise ValueError("tile_bits must be positive")
+
+
 def reorder_windows(
     table: ContributionTable,
     windows: Iterable[Window],
@@ -383,8 +393,7 @@ def reorder_windows(
     tile_bits: int = DEFAULT_TILE_BITS,
 ) -> tuple[dict[int, int], ReorderStats]:
     """Single-process windowed reorder into ``sink`` (for tests/simulation)."""
-    if tile_bits <= 0:
-        raise ValueError("tile_bits must be positive")
+    _validate_tile_bits(tile_bits)
     if sink is None:
         device = next(iter(rank_bitmaps.values())).device if rank_bitmaps else None
         sink = PackedBitmapSink(table, device=device)
@@ -466,7 +475,19 @@ def reorder_windows_distributed(
     ``ceil(rank_bits / 8)`` bytes; empty contributors skip the transfer.  All
     transfers in a window are posted together with ``batch_isend_irecv`` and
     there is one final barrier after all windows.
+
+    Precondition for a newly created process group: every member of ``group``
+    must participate in at least one full-group collective on that same group
+    after creation and before this call (for example the plan all-reduce /
+    broadcast used in production, or a group barrier).  PyTorch requires the
+    first collective on a fresh group to include all ranks, while an individual
+    window below may involve only a subset of peers.  No per-window barrier is
+    used.
+
+    An explicit streaming ``sink`` is required on ``reorder_rank``; the
+    in-memory ``PackedBitmapSink`` is for tests only.
     """
+    _validate_tile_bits(tile_bits)
     if not (0 <= reorder_rank < world_size):
         raise ValueError(f"invalid reorder_rank {reorder_rank}")
     if not (0 <= rank < world_size):
@@ -474,7 +495,10 @@ def reorder_windows_distributed(
     if device is None:
         device = local_bitmap.device
     if rank == reorder_rank and sink is None:
-        sink = PackedBitmapSink(table, device=device)
+        raise ValueError(
+            "reorder_windows_distributed requires an explicit sink on the "
+            "reorder rank; PackedBitmapSink is for tests only"
+        )
     tracker = _TempTracker()
     counts: dict[int, int] = {}
     total_payload = 0

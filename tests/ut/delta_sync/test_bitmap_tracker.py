@@ -83,10 +83,10 @@ def test_plus_zero_and_minus_zero_compare_as_changed_bits():
     opt.updates[id(param)] = neg_zero
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 1) == [True]
+    assert _bits(tracker.local_bitmap((0, 0)), 1) == [True]
 
     tracker.commit_round()
-    assert _bits(tracker.local_bitmap(0), 1) == [False]
+    assert _bits(tracker.local_bitmap((0, 0)), 1) == [False]
 
 
 def test_nan_bit_patterns_compare_by_raw_bits():
@@ -106,13 +106,13 @@ def test_nan_bit_patterns_compare_by_raw_bits():
     opt.updates[id(param)] = same_payload.clone()
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 1) == [False]
+    assert _bits(tracker.local_bitmap((0, 0)), 1) == [False]
 
     tracker.begin_step()
     opt.updates[id(param)] = other_payload.clone()
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 1) == [True]
+    assert _bits(tracker.local_bitmap((0, 0)), 1) == [True]
 
 
 def test_partial_update_sets_only_changed_elements():
@@ -126,8 +126,8 @@ def test_partial_update_sets_only_changed_elements():
     opt.updates[id(param)] = new
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 5) == [False, False, True, False, False]
-    assert bitmap.tail_is_zero(tracker.local_bitmap(0), 5)
+    assert _bits(tracker.local_bitmap((0, 0)), 5) == [False, False, True, False, False]
+    assert bitmap.tail_is_zero(tracker.local_bitmap((0, 0)), 5)
 
 
 def test_fp32_param_uses_int32_view_dtype():
@@ -140,7 +140,7 @@ def test_fp32_param_uses_int32_view_dtype():
     opt.updates[id(param)] = new
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 3) == [False, True, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 3) == [False, True, False]
 
 
 def test_dtype_and_view_dtype_mismatch_raise():
@@ -217,10 +217,10 @@ def test_multiple_steps_or_accumulate_until_commit():
     opt.updates[id(param)] = step2
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 4) == [True, False, False, True]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [True, False, False, True]
 
     tracker.commit_round()
-    assert _bits(tracker.local_bitmap(0), 4) == [False, False, False, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [False, False, False, False]
 
 
 def test_failed_step_keeps_bitmap_and_marks_round_invalidated():
@@ -234,14 +234,14 @@ def test_failed_step_keeps_bitmap_and_marks_round_invalidated():
     opt.step()
     tracker.end_step(False)
     assert tracker.round_invalidated
-    assert _bits(tracker.local_bitmap(0), 2) == [True, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 2) == [True, False]
 
     # Bitmap persists until an explicit commit; mark_invalidated keeps it too.
     tracker.mark_invalidated()
-    assert _bits(tracker.local_bitmap(0), 2) == [True, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 2) == [True, False]
     tracker.commit_round()
     assert not tracker.round_invalidated
-    assert _bits(tracker.local_bitmap(0), 2) == [False, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 2) == [False, False]
 
 
 def test_qat_step_marks_round_invalidated():
@@ -265,7 +265,7 @@ def test_non_multiple_of_8_shard_lengths_and_offsets():
         _entry(1, p6, 0, 5),
         _entry(2, p3, 0, 12),
     ]
-    tracker = DeltaBitmapTracker(opt, entries, {0: 16}).attach()
+    tracker = DeltaBitmapTracker(opt, entries, {(0, 0): 16}).attach()
 
     tracker.begin_step()
     opt.updates[id(p4)] = _bf16([1.0, 9.0, 3.0, 4.0])  # bit 1
@@ -280,35 +280,35 @@ def test_non_multiple_of_8_shard_lengths_and_offsets():
     expected[10] = True
     expected[12] = True
     expected[14] = True
-    assert _bits(tracker.local_bitmap(0), 16) == expected
-    assert bitmap.tail_is_zero(tracker.local_bitmap(0), 16)
-    assert tracker.bucket_popcount(0) == 5
+    assert _bits(tracker.local_bitmap((0, 0)), 16) == expected
+    assert bitmap.tail_is_zero(tracker.local_bitmap((0, 0)), 16)
+    assert tracker.bucket_popcount((0, 0)) == 5
 
 
 def test_shard_with_4_bit_length_roundtrips():
     p = torch.nn.Parameter(_bf16([0.0, 0.0, 0.0, 0.0]))
     opt = _MutatingOptimizer([p])
-    tracker = DeltaBitmapTracker(opt, [_entry(0, p, 0, 0)], {0: 4}).attach()
+    tracker = DeltaBitmapTracker(opt, [_entry(0, p, 0, 0)], {(0, 0): 4}).attach()
     tracker.begin_step()
     opt.updates[id(p)] = _bf16([1.0, 0.0, 0.0, 1.0])
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 4) == [True, False, False, True]
-    assert tracker.local_bitmap(0).numel() == 1
-    assert int(tracker.local_bitmap(0)[0]) == 0b1001
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [True, False, False, True]
+    assert tracker.local_bitmap((0, 0)).numel() == 1
+    assert int(tracker.local_bitmap((0, 0))[0]) == 0b1001
 
 
 def test_shard_with_2_bit_length_roundtrips():
     p = torch.nn.Parameter(_bf16([0.0, 0.0]))
     opt = _MutatingOptimizer([p])
-    tracker = DeltaBitmapTracker(opt, [_entry(0, p, 0, 0)], {0: 2}).attach()
+    tracker = DeltaBitmapTracker(opt, [_entry(0, p, 0, 0)], {(0, 0): 2}).attach()
     tracker.begin_step()
     opt.updates[id(p)] = _bf16([0.0, 1.0])
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 2) == [False, True]
-    assert int(tracker.local_bitmap(0)[0]) == 0b10
-    assert bitmap.tail_is_zero(tracker.local_bitmap(0), 2)
+    assert _bits(tracker.local_bitmap((0, 0)), 2) == [False, True]
+    assert int(tracker.local_bitmap((0, 0))[0]) == 0b10
+    assert bitmap.tail_is_zero(tracker.local_bitmap((0, 0)), 2)
 
 
 def test_chunk_swap_and_bypass_paths_hit_hooks():
@@ -318,7 +318,7 @@ def test_chunk_swap_and_bypass_paths_hit_hooks():
     tracker = DeltaBitmapTracker(
         opt,
         [_entry(0, p0, 0, 0), _entry(1, p1, 0, 2)],
-        {0: 4},
+        {(0, 0): 4},
     ).attach()
 
     tracker.begin_step()
@@ -328,7 +328,7 @@ def test_chunk_swap_and_bypass_paths_hit_hooks():
     opt.updates[id(p1)] = _bf16([9.0, 4.0])
     _swapped_step(opt, [p1])
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 4) == [False, True, True, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [False, True, True, False]
 
     tracker.commit_round()
     tracker.begin_step()
@@ -337,7 +337,7 @@ def test_chunk_swap_and_bypass_paths_hit_hooks():
     opt.updates[id(p0)] = _bf16([8.0, 9.0])
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 4) == [True, False, False, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [True, False, False, False]
 
 
 def test_missing_shard_coverage_marks_round_invalidated():
@@ -345,7 +345,7 @@ def test_missing_shard_coverage_marks_round_invalidated():
     p1 = torch.nn.Parameter(_bf16([1.0]))
     opt = _MutatingOptimizer([p0, p1])
     tracker = DeltaBitmapTracker(
-        opt, [_entry(0, p0, 0, 0), _entry(1, p1, 0, 1)], {0: 2}
+        opt, [_entry(0, p0, 0, 0), _entry(1, p1, 0, 1)], {(0, 0): 2}
     ).attach()
     tracker.begin_step()
     _swapped_step(opt, [p0])
@@ -377,7 +377,7 @@ def test_budget_exceeded_marks_fallback_and_skips_bitmap():
     tracker.end_step(True)
     assert tracker.fallback_shard_ids == {0}
     assert len(calls) == 1 and calls[0][0].shard_id == 0
-    assert _bits(tracker.local_bitmap(0), 4) == [False, False, False, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [False, False, False, False]
     assert not tracker.round_invalidated
     tracker.commit_round()
     assert not tracker.fallback_shard_ids
@@ -389,7 +389,7 @@ def test_overlapping_bucket_ranges_and_bad_lengths_rejected():
     opt = _MutatingOptimizer([p0, p1])
     with pytest.raises(ValueError, match="overlapping"):
         DeltaBitmapTracker(
-            opt, [_entry(0, p0, 0, 0), _entry(1, p1, 0, 1)], {0: 4}
+            opt, [_entry(0, p0, 0, 0), _entry(1, p1, 0, 1)], {(0, 0): 4}
         )
     bad_len = ShardEntry(
         shard_id=0,
@@ -410,13 +410,13 @@ def test_non_contiguous_shard_ids_use_entry_positions():
     tracker = DeltaBitmapTracker(
         opt,
         [_entry(7, p_a, 0, 0), _entry(3, p_b, 0, 2)],
-        {0: 4},
+        {(0, 0): 4},
     ).attach()
     tracker.begin_step()
     opt.updates[id(p_b)] = _bf16([9.0, 4.0])
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 4) == [False, False, True, False]
+    assert _bits(tracker.local_bitmap((0, 0)), 4) == [False, False, True, False]
     assert not tracker.round_invalidated
 
 
@@ -456,12 +456,12 @@ def test_internal_buffers_follow_input_device(monkeypatch):
 
     monkeypatch.setattr(tracker_module.torch, "empty", capture_empty)
     monkeypatch.setattr(bitmap_module.torch, "zeros", capture_zeros)
-    tracker = DeltaBitmapTracker(opt, [_entry(0, param, 0, 0)], {0: 4}).attach()
+    tracker = DeltaBitmapTracker(opt, [_entry(0, param, 0, 0)], {(0, 0): 4}).attach()
     tracker.begin_step()
     opt.updates[id(param)] = _bf16([1.0, 9.0, 3.0, 4.0])
     opt.step()
     tracker.end_step(True)
-    assert tracker.local_bitmap(0).device == param.device
+    assert tracker.local_bitmap((0, 0)).device == param.device
     assert tracker._scratch is not None and tracker._scratch.device == param.device
     empty_calls = [d for kind, d in created_devices if kind == "empty"]
     assert empty_calls and all(d == param.device for d in empty_calls)
@@ -474,14 +474,14 @@ def test_comparison_tiles_across_tile_boundaries():
     param = torch.nn.Parameter(old.clone())
     opt = _MutatingOptimizer([param])
     tracker = DeltaBitmapTracker(
-        opt, [_entry(0, param, 0, 1)], {0: 9}, comparison_tile_bits=2
+        opt, [_entry(0, param, 0, 1)], {(0, 0): 9}, comparison_tile_bits=2
     ).attach()
     tracker.begin_step()
     new = _bf16([1.0, 2.0, 9.0, 4.0, 9.0, 6.0, 9.0])
     opt.updates[id(param)] = new
     opt.step()
     tracker.end_step(True)
-    assert _bits(tracker.local_bitmap(0), 9) == [
+    assert _bits(tracker.local_bitmap((0, 0)), 9) == [
         False,
         False,
         False,
@@ -500,34 +500,37 @@ def test_single_rank_bitmap_offsets_views_and_bucket_conversion():
     opt = _MutatingOptimizer([p0, p1, p2])
     entries = [
         ShardEntry(0, p0, 0, 0, (0, 5), (10, 15), torch.int16),
-        ShardEntry(1, p1, 1, 0, (5, 9), (15, 19), torch.int16),
-        ShardEntry(2, p2, 2, 1, (0, 6), (0, 6), torch.int16),
+        ShardEntry(1, p1, 0, 0, (5, 9), (15, 19), torch.int16),
+        ShardEntry(2, p2, 0, 1, (0, 6), (0, 6), torch.int16),
     ]
     tracker = DeltaBitmapTracker(
-        opt, entries, bucket_bit_lengths={0: 9, 1: 6}
+        opt, entries, bucket_bit_lengths={(0, 0): 9, (0, 1): 6}
     ).attach()
     # Bucket 1 starts at the next byte boundary after bucket 0's 9 bits.
-    assert tracker.bucket_bit_offsets == {0: 0, 1: 16}
+    assert tracker.bucket_bit_offsets == {(0, 0): 0, (0, 1): 16}
+    assert tracker.bucket_local_ranges == {(0, 0): (0, 9), (0, 1): (16, 22)}
+    assert tracker.valid_local_ranges == ((0, 9), (16, 22))
+    assert tracker.shard_local_ranges == {0: (0, 5), 1: (5, 9), 2: (16, 22)}
     assert tracker.rank_bit_length == 22
     assert tracker.rank_bitmap.numel() == bitmap.packed_bytes(22) == 3
-    assert tracker.rank_bit_offset(0, 0) == 0
-    assert tracker.rank_bit_offset(0, 5) == 5
-    assert tracker.rank_bit_offset(1, 0) == 16
-    assert tracker.rank_bit_offset(1, 6) == 22
+    assert tracker.rank_bit_offset((0, 0), 0) == 0
+    assert tracker.rank_bit_offset((0, 0), 5) == 5
+    assert tracker.rank_bit_offset((0, 1), 0) == 16
+    assert tracker.rank_bit_offset((0, 1), 6) == 22
     with pytest.raises(ValueError):
-        tracker.rank_bit_offset(0, 10)
+        tracker.rank_bit_offset((0, 0), 10)
     with pytest.raises(ValueError):
-        tracker.rank_bit_offset(0, -1)
+        tracker.rank_bit_offset((0, 0), -1)
     with pytest.raises(KeyError):
-        tracker.rank_bit_offset(9, 0)
+        tracker.rank_bit_offset((9, 0), 0)
 
     # Per-bucket accessors are views into the one rank bitmap.
-    view0 = tracker.local_bitmap(0)
-    view1 = tracker.local_bitmap(1)
+    view0 = tracker.local_bitmap((0, 0))
+    view1 = tracker.local_bitmap((0, 1))
     assert view0.data_ptr() == tracker.rank_bitmap.data_ptr()
     assert view1.data_ptr() == tracker.rank_bitmap.data_ptr() + 2
-    assert tracker.bucket_bitmaps[0].data_ptr() == view0.data_ptr()
-    assert tracker.bucket_bitmaps[1].data_ptr() == view1.data_ptr()
+    assert tracker.bucket_bitmaps[(0, 0)].data_ptr() == view0.data_ptr()
+    assert tracker.bucket_bitmaps[(0, 1)].data_ptr() == view1.data_ptr()
     assert view0.numel() == bitmap.packed_bytes(9) == 2
     assert view1.numel() == bitmap.packed_bytes(6) == 1
 
@@ -560,13 +563,13 @@ def test_single_rank_bitmap_offsets_views_and_bucket_conversion():
         True,
     ]
     assert _bits(view1, 6) == [True, False, False, False, False, True]
-    assert tracker.bucket_popcount(0) == 3
-    assert tracker.bucket_popcount(1) == 2
+    assert tracker.bucket_popcount((0, 0)) == 3
+    assert tracker.bucket_popcount((0, 1)) == 2
 
     tracker.commit_round()
     assert not bool(tracker.rank_bitmap.any())
-    assert not bool(tracker.local_bitmap(0).any())
-    assert not bool(tracker.local_bitmap(1).any())
+    assert not bool(tracker.local_bitmap((0, 0)).any())
+    assert not bool(tracker.local_bitmap((0, 1)).any())
 
 
 def test_param_range_tracks_full_megatron_param_interval():
@@ -605,3 +608,31 @@ def test_param_range_tracks_full_megatron_param_interval():
     )
     with pytest.raises(ValueError, match="param_range"):
         DeltaBitmapTracker(opt, [bad_negative])
+
+def test_different_gbuf_idx_same_bucket_id_do_not_conflict():
+    p0 = torch.nn.Parameter(_bf16([1.0, 2.0, 3.0, 4.0, 5.0]))
+    p1 = torch.nn.Parameter(_bf16([6.0, 7.0, 8.0, 9.0, 10.0]))
+    opt = _MutatingOptimizer([p0, p1])
+    entries = [
+        ShardEntry(0, p0, 0, 0, (0, 5), (0, 5), torch.int16),
+        ShardEntry(1, p1, 1, 0, (0, 5), (5, 10), torch.int16),
+    ]
+    tracker = DeltaBitmapTracker(
+        opt, entries, bucket_bit_lengths={(0, 0): 5, (1, 0): 5}
+    ).attach()
+    assert tracker.bucket_bit_offsets == {(0, 0): 0, (1, 0): 8}
+    assert tracker.rank_bit_length == 13
+    assert tracker.bucket_bitmaps[(0, 0)].numel() == 1
+    assert tracker.bucket_bitmaps[(1, 0)].numel() == 1
+    assert tracker.bucket_bitmaps[(1, 0)].data_ptr() == tracker.rank_bitmap.data_ptr() + 1
+    tracker.begin_step()
+    opt.updates[id(p0)] = _bf16([9.0, 2.0, 3.0, 4.0, 5.0])
+    opt.updates[id(p1)] = _bf16([6.0, 7.0, 8.0, 9.0, 99.0])
+    opt.step()
+    tracker.end_step(True)
+    bits = bitmap.unpack_bools(tracker.rank_bitmap, tracker.rank_bit_length)
+    expected = torch.zeros(tracker.rank_bit_length, dtype=torch.bool)
+    expected[[0, 12]] = True
+    assert torch.equal(bits, expected)
+    assert tracker.bucket_popcount((0, 0)) == 1
+    assert tracker.bucket_popcount((1, 0)) == 1

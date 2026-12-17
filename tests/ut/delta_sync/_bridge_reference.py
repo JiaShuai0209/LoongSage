@@ -2,13 +2,24 @@
 
 Source: NVIDIA-NeMo/Megatron-Bridge commit 17530a274,
 ``src/megatron/bridge/models/conversion/param_mapping.py``.
-Functions below (merge_qkv_weights, split_qkv_weights, merge_qkv_biases,
-split_qkv_biases) are copied verbatim; gated_mlp_export_shards and
-ep_global_expert_names copy the corresponding bodies from GatedMLPMapping
-(megatron_to_hf) and gather_from_ep_ranks.
+Original-code vs wrapper map:
+- merge_qkv_biases, split_qkv_biases, merge_qkv_weights, merge_qkvg_weights,
+  split_qkv_weights: ORIGINAL function definitions copied verbatim.
+- GatedMLPMappingReference.hf_to_megatron / .megatron_to_hf: ORIGINAL method
+  bodies copied verbatim from GatedMLPMapping; the class's other methods and
+  the module-level helpers below them are WRAPPER stand-ins for Bridge
+  infrastructure (broadcast/dequant/TP-gather/scatter/module lookup).
+- GatherFromEpRanksReference.gathered_expert_param_names: ORIGINAL code block
+  copied verbatim from MegatronParamMapping.gather_from_ep_ranks;
+  extract_expert_number_from_param and the class __init__ are WRAPPERs.
+- gated_mlp_export_shards / gated_mlp_import_shards: WRAPPER helpers that
+  invoke the reference methods above.
 """
 
+
 from __future__ import annotations
+
+import re
 
 from typing import Dict, List, Optional, Tuple
 
@@ -309,40 +320,272 @@ def split_qkv_weights(
     return q, k, v
 
 
-def gated_mlp_export_shards(gathered_shards: List[torch.Tensor]):
-    """Copied from GatedMLPMapping.megatron_to_hf (tp_size > 1 branch)."""
-    gate_parts = []
-    up_parts = []
-    for shard in gathered_shards:
-        gate_shard, up_shard = torch.chunk(shard, 2, dim=0)
-        gate_parts.append(gate_shard)
-        up_parts.append(up_shard)
-    gate = torch.cat(gate_parts, dim=0)
-    up = torch.cat(up_parts, dim=0)
-    return gate, up
+# ---------------------------------------------------------------------------
+# WRAPPER stand-ins and VERBATIM original methods for GatedMLPMapping
+# ---------------------------------------------------------------------------
 
 
-def ep_global_expert_names(
-    num_experts: int, ep_size: int, local_expert_number: int, hf_param_name: str
-) -> List[str]:
-    """Copied naming logic from MegatronParamMapping.gather_from_ep_ranks."""
-    num_experts_per_rank = num_experts // ep_size
-    local_expert_number = int(local_expert_number) % num_experts_per_rank
-    import re
+class _DTensor:
+    """WRAPPER stand-in type for megatron DTensor (never instantiated here)."""
 
-    return [
-        re.sub(
-            r"experts\.(\d+)",
-            f"experts.{int(local_expert_number) + num_experts_per_rank * i}",
-            str(hf_param_name),
+
+class _ParamInfo:
+    """WRAPPER carrying the shape/dtype/device attributes Bridge reads."""
+
+    def __init__(self, shape, dtype, device):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.device = device
+
+
+def _module_uses_fsdp(megatron_module) -> bool:
+    """WRAPPER for pinned Bridge helper; tests exercise the non-FSDP branch."""
+    del megatron_module
+    return False
+
+
+def get_module_and_param_from_name(megatron_module, normalized_param):
+    """WRAPPER for Bridge module/parameter lookup; returns ParamInfo dummy."""
+    del normalized_param
+    return None, megatron_module
+
+
+def _get_mapping_shape(target_param):
+    """WRAPPER for Bridge helper reading the target parameter shape."""
+    return target_param.shape
+
+
+class GatedMLPMappingReference:
+    """Minimal stand-in carrying the ORIGINAL GatedMLPMapping methods.
+
+    ORIGINAL (verbatim): ``hf_to_megatron`` and ``megatron_to_hf`` method
+    bodies copied from Megatron-Bridge ``param_mapping.py`` (commit 17530a274).
+    WRAPPER: ``__init__`` and the stand-in methods named in the comments below.
+    """
+
+    def __init__(
+        self,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        megatron_param: str = "mlp.weight",
+        hf_param: Optional[Dict[str, str]] = None,
+        tp_shards: Optional[List[torch.Tensor]] = None,
+    ):
+        # WRAPPER state normally provided by MegatronParamMapping.__init__.
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        self.megatron_param = megatron_param
+        self.hf_param = hf_param or {"gate": "mlp.gate", "up": "mlp.up"}
+        self.is_expert = False
+        self._tp_shards = tp_shards
+
+    # WRAPPER stand-ins for parent-class infrastructure used by the methods.
+    def _normalize_expert_param_name(self, name):
+        return name
+
+    def broadcast_from_pp_rank(self, megatron_weights, cache_key=None):
+        del cache_key
+        return megatron_weights
+
+    def maybe_dequantize(self, megatron_weights):
+        return megatron_weights
+
+    def gather_from_tp_ranks(self, megatron_weights):
+        del megatron_weights
+        return self._tp_shards
+
+    def gather_from_ep_ranks(self, megatron_weights, megatron_module, hf_param_name):
+        raise NotImplementedError("tests use non-expert GatedMLP reference")
+
+    def scatter_to_tp_ranks(self, splits, output_shape, dtype, device):
+        del output_shape, dtype, device
+        return splits
+
+    def hf_to_megatron(
+        self,
+        hf_weights: Dict[str, torch.Tensor],
+        megatron_module: nn.Module,
+    ) -> torch.Tensor:
+        """Split gate and up separately, then concatenate corresponding shards."""
+        # >>> BEGIN ORIGINAL (verbatim GatedMLPMapping.hf_to_megatron) >>>
+        # For single TP, just concatenate and return
+        if self.tp_size == 1:
+            return torch.cat([hf_weights["gate"], hf_weights["up"]], dim=0)
+
+        # Get target parameter info from megatron module
+        # Some parameters are named with global expert number, e.g. experts.weight15,
+        # normalize it to experts.weight0, note we are only use the shape, dtype, device info,
+        # not the actual value, so it is safe to do this.
+        normalized_param = self._normalize_expert_param_name(self.megatron_param)
+        _, target_param = get_module_and_param_from_name(megatron_module, normalized_param)
+
+        # On rank 0, split gate and up separately, then concatenate corresponding pieces
+        if self.tp_rank == 0:
+            gate = hf_weights["gate"]
+            up = hf_weights["up"]
+
+            # Verify shapes match
+            assert gate.shape == up.shape, "Gate and up weights must have the same shape"
+
+            # Check divisibility for TP splitting
+            gate_output_size = gate.shape[0]
+            if gate_output_size % self.tp_size != 0:
+                raise ValueError(
+                    f"Cannot evenly split gate dimension 0 size {gate_output_size} across {self.tp_size} TP ranks"
+                )
+
+            # Split gate and up separately along output dimension (dim 0)
+            # This works for both bias (1D) and weight (2D) tensors
+            gate_splits = torch.chunk(gate, self.tp_size, dim=0)
+            up_splits = torch.chunk(up, self.tp_size, dim=0)
+
+            # Concatenate corresponding pieces: [gate_shard_i; up_shard_i] for each rank i
+            splits = [torch.cat([gate_splits[i], up_splits[i]], dim=0) for i in range(self.tp_size)]
+        else:
+            splits = None
+
+        if isinstance(target_param, DTensor):
+            output_shape = target_param.orig_param.shape
+        else:
+            output_shape = _get_mapping_shape(target_param)
+        # Scatter the concatenated shards to each rank
+        return self.scatter_to_tp_ranks(
+            splits,
+            output_shape,
+            target_param.dtype,
+            target_param.device,
         )
-        for i in range(ep_size)
-    ]
+        # <<< END ORIGINAL <<<
 
+    def megatron_to_hf(
+        self,
+        megatron_weights: Optional[torch.Tensor],
+        megatron_module: Optional[nn.Module],
+    ) -> Dict[str, torch.Tensor]:
+        """Gather concatenated shards and split into gate and up."""
+        # >>> BEGIN ORIGINAL (verbatim GatedMLPMapping.megatron_to_hf) >>>
+        # Handle cross-PP broadcast first
+        megatron_weights = self.broadcast_from_pp_rank(megatron_weights, cache_key=str(self.hf_param))
+
+        if megatron_weights is None:
+            return {}
+
+        # Dequantize if needed
+        megatron_weights = self.maybe_dequantize(megatron_weights)
+
+        # Handle TP gathering
+        if self.tp_size == 1:
+            # No TP, just split the concatenated tensor
+            fused_mlp = megatron_weights
+            gate, up = torch.chunk(fused_mlp, 2, dim=0)
+
+        else:
+            if _module_uses_fsdp(megatron_module):
+                gathered_shards = torch.chunk(megatron_weights, self.tp_size, dim=0)
+            else:
+                # Gather shards from all TP ranks
+                gathered_shards = self.gather_from_tp_ranks(megatron_weights)
+
+            # Split each shard back into gate and up parts
+            gate_parts = []
+            up_parts = []
+            for shard in gathered_shards:
+                # Each shard is [gate_shard; up_shard] concatenated along dim 0
+                # This works for both bias (1D) and weight (2D) tensors
+                gate_shard, up_shard = torch.chunk(shard, 2, dim=0)
+                gate_parts.append(gate_shard)
+                up_parts.append(up_shard)
+
+            # Concatenate all gate parts and all up parts separately
+            gate = torch.cat(gate_parts, dim=0)
+            up = torch.cat(up_parts, dim=0)
+
+        if self.is_expert:
+            gathered_gate_weights_dict = self.gather_from_ep_ranks(gate, megatron_module, self.hf_param["gate"])
+            gathered_up_weights_dict = self.gather_from_ep_ranks(up, megatron_module, self.hf_param["up"])
+            return {**gathered_gate_weights_dict, **gathered_up_weights_dict}
+
+        return {self.hf_param["gate"]: gate, self.hf_param["up"]: up}
+        # <<< END ORIGINAL <<<
+
+
+# WRAPPER: module-level names referenced verbatim by the methods above.
+DTensor = _DTensor
+nn = torch.nn
+
+
+def gated_mlp_export_shards(gathered_shards: List[torch.Tensor]):
+    """WRAPPER calling GatedMLPMappingReference.megatron_to_hf (ORIGINAL body)."""
+    if len(gathered_shards) == 1:
+        ref = GatedMLPMappingReference(tp_size=1, tp_rank=0)
+        result = ref.megatron_to_hf(gathered_shards[0], None)
+    else:
+        ref = GatedMLPMappingReference(
+            tp_size=len(gathered_shards),
+            tp_rank=0,
+            tp_shards=list(gathered_shards),
+        )
+        result = ref.megatron_to_hf(gathered_shards[0], None)
+    return result[ref.hf_param["gate"]], result[ref.hf_param["up"]]
 
 
 def gated_mlp_import_shards(gate: torch.Tensor, up: torch.Tensor, tp_size: int):
-    """Copied from GatedMLPMapping.hf_to_megatron shard layout (TP split)."""
-    gate_splits = torch.chunk(gate, tp_size, dim=0)
-    up_splits = torch.chunk(up, tp_size, dim=0)
-    return [torch.cat([gate_splits[i], up_splits[i]], dim=0) for i in range(tp_size)]
+    """WRAPPER calling GatedMLPMappingReference.hf_to_megatron (ORIGINAL body)."""
+    ref = GatedMLPMappingReference(tp_size=tp_size, tp_rank=0)
+    if tp_size == 1:
+        return [ref.hf_to_megatron({"gate": gate, "up": up}, None)]
+    info = _ParamInfo(
+        shape=(gate.shape[0] * 2, *gate.shape[1:]),
+        dtype=gate.dtype,
+        device=gate.device,
+    )
+    return ref.hf_to_megatron({"gate": gate, "up": up}, info)
+
+
+# ---------------------------------------------------------------------------
+# WRAPPER stand-ins and VERBATIM original block for gather_from_ep_ranks
+# ---------------------------------------------------------------------------
+
+
+def extract_expert_number_from_param(param_name) -> int:
+    """WRAPPER for megatron.bridge.utils.common_utils helper (regex parse)."""
+    match = re.search(r"experts\.(\d+)", str(param_name))
+    if match is None:
+        raise ValueError(f"no expert index in parameter name {param_name!r}")
+    return int(match.group(1))
+
+
+class GatherFromEpRanksReference:
+    """Reference carrying the ORIGINAL expert-name block from Bridge.
+
+    ORIGINAL (verbatim): body of ``gathered_expert_param_names`` from
+    ``MegatronParamMapping.gather_from_ep_ranks`` (commit 17530a274).
+    WRAPPER: ``__init__`` supplies the local expert-rank state that Bridge
+    reads from config/broadcast, and ``extract_expert_number_from_param`` is a
+    stand-in for the imported utility.
+    """
+
+    def __init__(self, megatron_param: str, ep_size: int, num_experts_per_rank: int):
+        self.megatron_param = megatron_param
+        self.ep_size = ep_size
+        self.num_experts_per_rank = num_experts_per_rank
+
+    def gathered_expert_param_names(self, hf_param_name):
+        num_experts_per_rank = self.num_experts_per_rank  # WRAPPER config binding
+        # >>> BEGIN ORIGINAL (verbatim from gather_from_ep_ranks) >>>
+        global_expert_number = extract_expert_number_from_param(self.megatron_param)
+        local_expert_number = global_expert_number % num_experts_per_rank
+
+        # Compute global expert numbers for all EP ranks
+        # use regex to replace the local expert number with the global expert number
+        gathered_expert_param_names = [
+            re.sub(
+                r"experts\.(\d+)", f"experts.{int(local_expert_number) + num_experts_per_rank * i}", str(hf_param_name)
+            )
+            for i in range(self.ep_size)
+        ]
+        assert str(hf_param_name) in gathered_expert_param_names, (
+            f"hf_param_name {hf_param_name} not in gathered_expert_param_names {gathered_expert_param_names}"
+        )
+        # <<< END ORIGINAL <<<
+        return gathered_expert_param_names

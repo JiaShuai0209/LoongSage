@@ -66,7 +66,7 @@ def test_tracker_to_reorder_two_buckets_non_byte_shard_lengths():
         ShardEntry(
             shard_id=1,
             optimizer_shard=p1,
-            gbuf_idx=1,
+            gbuf_idx=0,
             bucket_id=0,
             gbuf_local_range=(5, 9),
             param_range=(105, 109),
@@ -83,24 +83,29 @@ def test_tracker_to_reorder_two_buckets_non_byte_shard_lengths():
         ),
     ]
     tracker = DeltaBitmapTracker(
-        optimizer, entries, bucket_bit_lengths={0: 9, 1: 6}
+        optimizer, entries, bucket_bit_lengths={(0, 0): 9, (0, 1): 6}
     ).attach()
-    assert tracker.bucket_bit_offsets == {0: 0, 1: 16}
+    assert tracker.bucket_bit_offsets == {(0, 0): 0, (0, 1): 16}
 
     builder = ContributionTableBuilder()
     tid0 = builder.add_tensor("t0", (5,), torch.float32)
     tid1 = builder.add_tensor("t1", (4,), torch.float32)
     tid2 = builder.add_tensor("t2", (6,), torch.float32)
     builder.add_regions(
-        tid0, direct_regions(0, tracker.rank_bit_offset(0, 0), (5,))
+        tid0, direct_regions(0, tracker.rank_bit_offset((0, 0), 0), (5,))
     )
     builder.add_regions(
-        tid1, direct_regions(0, tracker.rank_bit_offset(0, 5), (4,))
+        tid1, direct_regions(0, tracker.rank_bit_offset((0, 0), 5), (4,))
     )
     builder.add_regions(
-        tid2, direct_regions(0, tracker.rank_bit_offset(1, 0), (6,))
+        tid2, direct_regions(0, tracker.rank_bit_offset((0, 1), 0), (6,))
     )
-    table = builder.build(local_bit_lengths={0: tracker.rank_bit_length})
+    # Restrict every region to its ShardEntry.gbuf_local_range mapped into
+    # rank-local coordinates; this also rejects bucket padding/boundary spill.
+    table = builder.build(
+        local_bit_lengths={0: tracker.rank_bit_length},
+        local_valid_ranges={0: tuple(tracker.shard_local_ranges.values())},
+    )
 
     tracker.begin_step()
     optimizer.updates[id(p0)] = new_values["p0"]
@@ -115,9 +120,9 @@ def test_tracker_to_reorder_two_buckets_non_byte_shard_lengths():
     expected_rank_bits = torch.zeros(tracker.rank_bit_length, dtype=torch.bool)
     expected_by_tensor = {}
     for tid, name, param, local_base in [
-        (tid0, "p0", p0, tracker.rank_bit_offset(0, 0)),
-        (tid1, "p1", p1, tracker.rank_bit_offset(0, 5)),
-        (tid2, "p2", p2, tracker.rank_bit_offset(1, 0)),
+        (tid0, "p0", p0, tracker.rank_bit_offset((0, 0), 0)),
+        (tid1, "p1", p1, tracker.rank_bit_offset((0, 0), 5)),
+        (tid2, "p2", p2, tracker.rank_bit_offset((0, 1), 0)),
     ]:
         old_bits = old_values[name].reshape(-1).view(torch.int32)
         new_bits = param.detach().reshape(-1).view(torch.int32)
