@@ -9,6 +9,7 @@ using topology-aware communication strategies.
 """
 
 from .channel import (
+    ByteStats,
     TransferMeshChannel,
     Role,
     ChannelMeta,
@@ -17,9 +18,20 @@ from .channel import (
     create_receiver_channel,
 )
 from .protocol import (
-    TensorSpec,
+    LEGACY_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    ManifestEntry,
     MetaFrame,
+    ProtocolError,
+    ProtocolVersionError,
+    RoundControl,
+    StaleAttemptError,
+    SyncMode,
+    TensorSpec,
+    manifest_digest,
     str_to_dtype,
+    supports_delta,
+    validate_frame_meta,
 )
 from .topology import (
     RankInfo,
@@ -32,6 +44,7 @@ __all__ = [
     "TransferMeshChannel",
     "Role",
     "ChannelMeta",
+    "ByteStats",
     "create_channel",
     "create_sender_channel",
     "create_receiver_channel",
@@ -39,6 +52,17 @@ __all__ = [
     "TensorSpec",
     "MetaFrame",
     "str_to_dtype",
+    "PROTOCOL_VERSION",
+    "LEGACY_PROTOCOL_VERSION",
+    "SyncMode",
+    "RoundControl",
+    "ManifestEntry",
+    "manifest_digest",
+    "ProtocolError",
+    "ProtocolVersionError",
+    "StaleAttemptError",
+    "supports_delta",
+    "validate_frame_meta",
     # Topology
     "RankInfo",
     "partition_receivers",

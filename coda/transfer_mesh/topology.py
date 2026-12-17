@@ -6,6 +6,8 @@ Detects optimal communication method between rank pairs based on GPU placement.
 from dataclasses import dataclass
 from enum import Enum
 
+from .protocol import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION
+
 
 class Role(str, Enum):
     """Role of a participant in the transfer."""
@@ -22,11 +24,18 @@ class RankInfo:
         gpu_id: Physical GPU index
         ip: IP address of the node
         role: Role enum value (SENDER or RECEIVER); None if not yet assigned
+        protocol_version: TransferMesh protocol version of this peer.  Old
+            pickles without the field deserialize as legacy version 1.
     """
     rank: int
     gpu_id: int
     ip: str
     role: Role | None = None
+    protocol_version: int = PROTOCOL_VERSION
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("protocol_version", LEGACY_PROTOCOL_VERSION)
 
 
 def partition_receivers(

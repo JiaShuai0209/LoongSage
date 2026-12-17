@@ -15,7 +15,7 @@ import os
 import pickle
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import torch
@@ -25,10 +25,65 @@ from ._c10d_compat import (
     _get_distributed_c10d_symbols,
     _register_process_group_ranks,
 )
-from .protocol import MetaFrame, TensorSpec, str_to_dtype
+from coda.delta_sync.types import TensorEncoding
+
+from .protocol import (
+    LEGACY_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
+    MetaFrame,
+    ProtocolError,
+    ProtocolVersionError,
+    RoundControl,
+    StaleAttemptError,
+    SyncMode,
+    TensorSpec,
+    manifest_digest,
+    str_to_dtype,
+    supports_delta,
+    validate_frame_meta,
+)
 from .topology import RankInfo, Role, partition_receivers
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ByteStats:
+    """Cumulative logical payload / metadata byte counters for a channel."""
+
+    logical_payload_bytes: dict = field(
+        default_factory=lambda: {encoding: 0 for encoding in TensorEncoding}
+    )
+    metadata_bytes: int = 0
+    control_bytes: int = 0
+    frames: int = 0
+
+    def payload_for(self, encoding) -> int:
+        return int(self.logical_payload_bytes.get(TensorEncoding(encoding), 0))
+
+    @property
+    def skip_bytes(self) -> int:
+        return self.payload_for(TensorEncoding.SKIP)
+
+    @property
+    def delta_bytes(self) -> int:
+        return self.payload_for(TensorEncoding.DELTA)
+
+    @property
+    def full_bytes(self) -> int:
+        return self.payload_for(TensorEncoding.FULL)
+
+    @property
+    def total_payload_bytes(self) -> int:
+        return sum(self.logical_payload_bytes.values())
+
+    def copy(self) -> "ByteStats":
+        return ByteStats(
+            logical_payload_bytes=dict(self.logical_payload_bytes),
+            metadata_bytes=self.metadata_bytes,
+            control_bytes=self.control_bytes,
+            frames=self.frames,
+        )
 
 
 def _expandable_segments_enabled() -> bool:
@@ -109,6 +164,7 @@ class TransferMeshChannel:
         buffer_size_bytes: int = 1024 * 1024 * 1024,  # 1GB default
         timeout: float = 300.0,
         gloo_port: int = 29500,
+        device: str | torch.device | None = None,
     ):
         """Initialize TransferMesh channel.
 
@@ -134,10 +190,26 @@ class TransferMeshChannel:
         self.buffer_size_bytes: int = buffer_size_bytes
         self.timeout: float = timeout
         self.gloo_port: int = gloo_port
+        if device is None:
+            if torch.cuda.is_available():
+                self._torch_device = torch.device(
+                    "cuda", torch.cuda.current_device()
+                )
+            else:
+                self._torch_device = torch.device("cpu")
+        else:
+            self._torch_device = torch.device(device)
         # Local CUDA device index (always 0 in Ray actors with CUDA_VISIBLE_DEVICES
         # restricted to a single device; gpu_id may be the physical index used for
         # topology/IPC routing which can differ from the local index).
-        self._local_device: int = torch.cuda.current_device()
+        if self._torch_device.type == "cuda":
+            self._local_device = int(
+                self._torch_device.index
+                if self._torch_device.index is not None
+                else torch.cuda.current_device()
+            )
+        else:
+            self._local_device = 0
 
         # Communication groups (initialized in init_groups)
         self._gloo_group: dist.ProcessGroup | None = None  # main coordination group
@@ -152,6 +224,12 @@ class TransferMeshChannel:
         self._buffer: torch.Tensor | None = None
         self._buffer_offset: int = 0
         self._pending_specs: list[TensorSpec] = []
+
+        # Delta-sync protocol state and byte counters
+        self._byte_stats = ByteStats()
+        self._round_control: RoundControl | None = None
+        self._received_control: RoundControl | None = None
+        self._bucket_seq = 0
 
     def init_groups(self) -> None:
         """Initialize communication groups and auto-discover topology.
@@ -198,8 +276,13 @@ class TransferMeshChannel:
             if self.rank in participants:
                 local_rank = participants.index(self.rank)
 
+                data_backend = (
+                    dist.Backend("gloo")
+                    if self._torch_device.type == "cpu"
+                    else dist.Backend("nccl")
+                )
                 self._nccl_data_group = self._create_pg(
-                    participants, local_rank, dist.Backend("nccl"),
+                    participants, local_rank, data_backend,
                     port_offset=1, group_name="transfer_mesh_nccl_data", timeout=timeout_td,
                 )
                 self._nccl_meta_group = self._create_pg(
@@ -262,10 +345,35 @@ class TransferMeshChannel:
         if not self._pending_specs and not is_end:
             return
 
+        control = self._round_control
+        if control is not None:
+            frame_protocol_version = control.protocol_version
+            frame_sync_mode = control.sync_mode
+            frame_table_epoch = control.table_epoch
+            frame_attempt_id = control.attempt_id
+            frame_base_version = control.base_version
+            frame_target_version = control.target_version
+            frame_group_epoch = control.group_epoch
+        else:
+            frame_protocol_version = LEGACY_PROTOCOL_VERSION
+            frame_sync_mode = SyncMode.FULL
+            frame_table_epoch = 0
+            frame_attempt_id = 0
+            frame_base_version = 0
+            frame_target_version = 0
+            frame_group_epoch = 0
         meta = MetaFrame(
             is_end=is_end,
             tensor_specs=self._pending_specs.copy(),
             payload_numel=self._buffer_offset,
+            protocol_version=frame_protocol_version,
+            sync_mode=frame_sync_mode,
+            table_epoch=frame_table_epoch,
+            attempt_id=frame_attempt_id,
+            base_version=frame_base_version,
+            target_version=frame_target_version,
+            group_epoch=frame_group_epoch,
+            bucket_seq=self._bucket_seq,
         )
 
         # Broadcast metadata to NCCL receivers (only src_rank sends)
@@ -281,13 +389,20 @@ class TransferMeshChannel:
         if payload is not None and self._nccl_receivers and self.rank == self.src_rank:
             self._send_nccl(payload)
 
-        # Discard buffer; next send() will allocate a fresh one.
-        self._buffer = None
-        self._buffer_offset = 0
+        self._byte_stats.metadata_bytes += len(meta.serialize())
+        self._byte_stats.frames += 1
+        self._bucket_seq += 1
         self._pending_specs.clear()
+        self._buffer_offset = 0
+        if my_ipc_receivers:
+            # IPC receivers import the shared storage after metadata arrives; a
+            # new allocation is required until an explicit receiver ack exists.
+            self._buffer = None
+        # Otherwise keep the buffer and reuse it for the next bucket.
 
-        # Promptly reclaim shared memory no longer in use by receivers
-        torch.cuda.ipc_collect()
+        # Promptly reclaim shared memory only when IPC receivers exist.
+        if any(self._ipc_assignments.values()) and torch.cuda.is_available():
+            torch.cuda.ipc_collect()
 
     def _broadcast_nccl_metadata(self, meta: MetaFrame) -> None:
         """Broadcast metadata to NCCL receivers via _nccl_meta_group."""
@@ -370,11 +485,67 @@ class TransferMeshChannel:
         return tensor, meta
 
     def _recv_nccl(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
-        """Receive tensor via NCCL broadcast from data group."""
-        tensor = torch.empty(numel, dtype=dtype, device=self._local_device)
+        """Receive tensor via broadcast from the data group."""
+        tensor = torch.empty(numel, dtype=dtype, device=self._torch_device)
         if self._nccl_data_group is not None:
             _ = dist.broadcast(tensor, src=self.src_rank, group=self._nccl_data_group)
         return tensor
+
+    def _synchronize_device(self) -> None:
+        if self._torch_device.type == "cuda":
+            torch.cuda.synchronize(self._local_device)
+
+    def _ensure_buffer_space(self, nbytes: int) -> None:
+        if (
+            self._buffer is not None
+            and self._buffer_offset + nbytes <= self._buffer.numel()
+        ):
+            return
+        if self._pending_specs:
+            self._flush_bucket()
+            if (
+                self._buffer is not None
+                and self._buffer_offset + nbytes <= self._buffer.numel()
+            ):
+                return
+        alloc_bytes = max(self.buffer_size_bytes, nbytes)
+        if self._buffer is None or self._buffer.numel() < alloc_bytes:
+            # Shared with co-located receivers via _share_cuda_(); must come from
+            # a classic segment so the handle stays IPC-importable.
+            with _classic_ipc_segments():
+                self._buffer = torch.empty(
+                    alloc_bytes,
+                    dtype=torch.uint8,
+                    device=self._torch_device,
+                )
+        self._buffer_offset = 0
+
+    def _append_full(self, name: str, tensor: torch.Tensor, tensor_id: int | None) -> None:
+        raw = tensor.detach().flatten().contiguous().view(torch.uint8)
+        tensor_bytes = raw.numel()
+        self._ensure_buffer_space(tensor_bytes)
+        assert self._buffer is not None
+        start = self._buffer_offset
+        self._buffer[start : start + tensor_bytes] = raw
+        self._buffer_offset += tensor_bytes
+        numel = tensor.numel()
+        self._pending_specs.append(
+            TensorSpec(
+                name=name,
+                shape=tuple(tensor.shape),
+                offset=start,
+                dtype=str(tensor.dtype),
+                tensor_id=tensor_id,
+                encoding=TensorEncoding.FULL,
+                bit_length=numel,
+                value_count=numel,
+                bitmap_offset=start,
+                value_offset=start,
+            )
+        )
+        self._byte_stats.logical_payload_bytes[TensorEncoding.FULL] += tensor_bytes
+        if self._buffer_offset >= self.buffer_size_bytes:
+            self._flush_bucket()
 
     def send(self, named_tensor: tuple[str, torch.Tensor] | None, flush: bool = False) -> None:
         """Send tensor through channel.
@@ -391,35 +562,247 @@ class TransferMeshChannel:
             return
 
         name, tensor = named_tensor
+        self._append_full(name, tensor, tensor_id=None)
 
-        # Convert tensor to bytes for dtype-agnostic buffering
-        tensor_bytes = tensor.numel() * tensor.element_size()
+    def send_full(self, *, tensor_id: int, name: str, tensor: torch.Tensor) -> None:
+        """Append one full HF output tensor to the channel bucket."""
+        if self.role != Role.SENDER:
+            raise RuntimeError("Only senders can call send_full()")
+        self._append_full(name, tensor, tensor_id=tensor_id)
 
-        if self._buffer is None or tensor_bytes > self._buffer.numel() - self._buffer_offset:
-            self._flush_bucket()
-            alloc_bytes = max(self.buffer_size_bytes, tensor_bytes)
-            # Shared with co-located receivers via _share_cuda_(); must come from
-            # a classic segment so the handle stays IPC-importable.
-            with _classic_ipc_segments():
-                self._buffer = torch.empty(
-                    alloc_bytes, dtype=torch.uint8, device=self._local_device
-                )
-
-        # Copy tensor as raw bytes into uint8 buffer. contiguous() is a no-op if
-        # already contiguous; otherwise it makes a copy so view(uint8) doesn't
-        # raise on strided/non-contiguous input.
-        flat_tensor = tensor.flatten().contiguous().view(torch.uint8)
-        self._buffer[self._buffer_offset:self._buffer_offset + tensor_bytes] = flat_tensor
-        self._pending_specs.append(TensorSpec(
-            name=name,
-            shape=tuple(tensor.shape),
-            offset=self._buffer_offset,
-            dtype=str(tensor.dtype),
-        ))
-        self._buffer_offset += tensor_bytes
-
+    def send_delta(
+        self,
+        *,
+        tensor_id: int,
+        name: str,
+        tensor: torch.Tensor,
+        packed_bitmap: torch.Tensor,
+        values: torch.Tensor,
+    ) -> None:
+        """Append one DELTA tensor: packed HF bitmap bytes then changed values."""
+        if self.role != Role.SENDER:
+            raise RuntimeError("Only senders can call send_delta()")
+        if packed_bitmap.dtype != torch.uint8:
+            raise ValueError("packed_bitmap must be uint8")
+        if values.dtype != tensor.dtype:
+            raise ValueError(
+                f"values dtype {values.dtype} != tensor dtype {tensor.dtype}"
+            )
+        bit_length = tensor.numel()
+        expected_bitmap_bytes = (bit_length + 7) // 8
+        if packed_bitmap.numel() != expected_bitmap_bytes:
+            raise ValueError(
+                f"packed_bitmap has {packed_bitmap.numel()} bytes, expected "
+                f"{expected_bitmap_bytes} for {bit_length} bits"
+            )
+        if values.numel() == 0 and tensor.numel() != 0:
+            value_count = 0
+        else:
+            value_count = values.numel()
+        bitmap_raw = packed_bitmap.detach().flatten().contiguous().view(torch.uint8)
+        values_raw = values.detach().flatten().contiguous().view(torch.uint8)
+        total_bytes = bitmap_raw.numel() + values_raw.numel()
+        self._ensure_buffer_space(total_bytes)
+        assert self._buffer is not None
+        start = self._buffer_offset
+        bitmap_end = start + bitmap_raw.numel()
+        self._buffer[start:bitmap_end] = bitmap_raw
+        self._buffer[bitmap_end : start + total_bytes] = values_raw
+        self._buffer_offset += total_bytes
+        self._pending_specs.append(
+            TensorSpec(
+                name=name,
+                shape=tuple(tensor.shape),
+                offset=start,
+                dtype=str(tensor.dtype),
+                tensor_id=tensor_id,
+                encoding=TensorEncoding.DELTA,
+                bit_length=bit_length,
+                value_count=value_count,
+                bitmap_offset=start,
+                value_offset=bitmap_end,
+            )
+        )
+        self._byte_stats.logical_payload_bytes[TensorEncoding.DELTA] += total_bytes
         if self._buffer_offset >= self.buffer_size_bytes:
             self._flush_bucket()
+
+    def send_end(self) -> None:
+        """Flush the current bucket and emit the end frame."""
+        if self.role != Role.SENDER:
+            raise RuntimeError("Only senders can call send_end()")
+        self._flush_bucket(is_end=True)
+
+    def broadcast_round_control(self, control: RoundControl) -> None:
+        """Broadcast round control (manifest or plan) on the all-rank Gloo group.
+
+        All sender ranks call this together before the first bucket; only
+        ``src_rank``'s object is transmitted.
+        """
+        if self.role != Role.SENDER:
+            raise RuntimeError("Only senders can broadcast round control")
+        if not isinstance(control, RoundControl):
+            raise TypeError(f"expected RoundControl, got {type(control)!r}")
+        if (
+            control.sync_mode is SyncMode.DELTA
+            and not supports_delta(control.protocol_version)
+        ):
+            raise ProtocolVersionError(
+                f"protocol_version {control.protocol_version} cannot carry DELTA"
+            )
+        payload = control.serialize() if self.rank == self.src_rank else None
+        if self._gloo_group is not None:
+            objects: list[bytes | None] = [payload]
+            dist.broadcast_object_list(
+                objects, src=self.src_rank, group=self._gloo_group
+            )
+            raw = objects[0]
+            if raw is None:
+                raise ProtocolError("round control broadcast returned None")
+            control = RoundControl.deserialize(raw)
+        if self.rank == self.src_rank:
+            self._byte_stats.control_bytes += len(payload or b"")
+        self._round_control = control
+        self._bucket_seq = 0
+
+    def receive_round_control(
+        self,
+        *,
+        expected_table_epoch: int | None = None,
+        expected_manifest_digest: str | None = None,
+        expected_attempt_id: int | None = None,
+        expected_sync_mode: SyncMode | str | None = None,
+    ) -> RoundControl:
+        """Receive and validate the round control frame on the Gloo group."""
+        if self.role != Role.RECEIVER:
+            raise RuntimeError("Only receivers can receive round control")
+        if self._gloo_group is None:
+            raise RuntimeError("Gloo group is not initialized")
+        objects: list[bytes | None] = [None]
+        dist.broadcast_object_list(
+            objects, src=self.src_rank, group=self._gloo_group
+        )
+        raw = objects[0]
+        if raw is None:
+            raise ProtocolError("round control broadcast returned None")
+        control = RoundControl.deserialize(raw)
+        if expected_table_epoch is not None and control.table_epoch != expected_table_epoch:
+            raise ProtocolError(
+                f"table_epoch mismatch: control {control.table_epoch}, "
+                f"expected {expected_table_epoch}"
+            )
+        if expected_attempt_id is not None and control.attempt_id != expected_attempt_id:
+            raise StaleAttemptError(
+                f"stale attempt_id {control.attempt_id}, expected {expected_attempt_id}"
+            )
+        if expected_sync_mode is not None:
+            expected_mode = (
+                expected_sync_mode
+                if isinstance(expected_sync_mode, SyncMode)
+                else SyncMode(str(expected_sync_mode))
+            )
+            if control.sync_mode is not expected_mode:
+                raise ProtocolError(
+                    f"sync_mode mismatch: control {control.sync_mode.value}, "
+                    f"expected {expected_mode.value}"
+                )
+        if control.sync_mode is SyncMode.DELTA and not supports_delta(control.protocol_version):
+            raise ProtocolVersionError(
+                f"protocol_version {control.protocol_version} cannot carry DELTA"
+            )
+        if control.manifest:
+            actual_digest = manifest_digest(control.manifest)
+            if control.manifest_digest and control.manifest_digest != actual_digest:
+                raise ProtocolError(
+                    "manifest digest mismatch in control frame: "
+                    f"{control.manifest_digest} != {actual_digest}"
+                )
+            if not control.manifest_digest:
+                control.manifest_digest = actual_digest
+        if (
+            expected_manifest_digest is not None
+            and control.manifest_digest != expected_manifest_digest
+        ):
+            raise ProtocolError(
+                "manifest digest mismatch: control "
+                f"{control.manifest_digest}, expected {expected_manifest_digest}"
+            )
+        self._received_control = control
+        self._byte_stats.control_bytes += len(raw)
+        return control
+
+    def _iter_received_frames(self) -> Iterator[tuple[torch.Tensor, MetaFrame]]:
+        if self.role != Role.RECEIVER:
+            raise RuntimeError("Only receivers can receive frames")
+        my_sender = None
+        for sender_rank, receivers in self._ipc_assignments.items():
+            if self.rank in receivers:
+                my_sender = sender_rank
+                break
+        use_ipc = my_sender is not None
+        if not use_ipc and not (
+            self._nccl_receivers and self._nccl_meta_group is not None
+        ):
+            raise RuntimeError(
+                f"Receiver rank {self.rank} has no IPC sender and no NCCL "
+                f"metadata group; check topology configuration"
+            )
+        while True:
+            if use_ipc:
+                try:
+                    payload, meta = self._recv_ipc(my_sender)
+                except RuntimeError as e:
+                    if "Closed" in str(e) or "EOF" in str(e):
+                        break
+                    raise
+            else:
+                meta_list: list[bytes | None] = [None]
+                dist.broadcast_object_list(
+                    meta_list, src=self.src_rank, group=self._nccl_meta_group
+                )
+                raw_meta = meta_list[0]
+                if raw_meta is None:
+                    raise RuntimeError(
+                        "broadcast_object_list returned None; expected serialised MetaFrame"
+                    )
+                meta = MetaFrame.deserialize(raw_meta)
+                if meta.tensor_specs:
+                    payload = self._recv_nccl(meta.payload_numel, torch.uint8)
+                else:
+                    payload = torch.empty(
+                        0, dtype=torch.uint8, device=self._torch_device
+                    )
+            yield payload, meta
+            if use_ipc:
+                self._synchronize_device()
+            if meta.is_end:
+                break
+
+    def iter_frames(
+        self,
+        *,
+        expected_attempt_id: int | None = None,
+        expected_table_epoch: int | None = None,
+        expected_sync_mode: SyncMode | str | None = None,
+    ) -> Iterator[tuple[torch.Tensor, MetaFrame]]:
+        """Yield ``(payload, meta)`` for every frame, including empty end frames."""
+        if self.role != Role.RECEIVER:
+            raise RuntimeError("Only receivers can call iter_frames()")
+        control = self._received_control
+        if expected_attempt_id is None and control is not None:
+            expected_attempt_id = control.attempt_id
+        if expected_table_epoch is None and control is not None:
+            expected_table_epoch = control.table_epoch
+        if expected_sync_mode is None and control is not None:
+            expected_sync_mode = control.sync_mode
+        for payload, meta in self._iter_received_frames():
+            validate_frame_meta(
+                meta,
+                expected_attempt_id=expected_attempt_id,
+                expected_table_epoch=expected_table_epoch,
+                expected_sync_mode=expected_sync_mode,
+            )
+            yield payload, meta
 
     def get_iterator(
         self,
@@ -439,57 +822,21 @@ class TransferMeshChannel:
         """
         if self.role != Role.RECEIVER:
             raise RuntimeError("Only receivers can call get_iterator()")
-
-        my_sender = None
-        for sender_rank, receivers in self._ipc_assignments.items():
-            if self.rank in receivers:
-                my_sender = sender_rank
-                break
-        use_ipc = my_sender is not None
-
-        if not use_ipc and not (self._nccl_receivers and self._nccl_meta_group is not None):
-            raise RuntimeError(
-                f"Receiver rank {self.rank} has no IPC sender and no NCCL "
-                f"metadata group; check topology configuration"
-            )
-
-        payload = torch.empty(0)
-        while True:
-            if use_ipc:
-                try:
-                    payload, meta = self._recv_ipc(my_sender)
-                except RuntimeError as e:
-                    if "Closed" in str(e) or "EOF" in str(e):
-                        break
-                    raise
+        for payload, meta in self._iter_received_frames():
+            if not meta.tensor_specs:
+                continue
+            if yield_buckets:
+                yield (payload, meta)
             else:
-                meta_list: list[bytes | None] = [None]
-                dist.broadcast_object_list(meta_list, src=self.src_rank, group=self._nccl_meta_group)
-                raw_meta = meta_list[0]
-                if raw_meta is None:
-                    raise RuntimeError(
-                        "broadcast_object_list returned None; expected serialised MetaFrame"
-                    )
-                meta = MetaFrame.deserialize(raw_meta)
-                if meta.tensor_specs:
-                    payload = self._recv_nccl(meta.payload_numel, torch.uint8)
+                for spec in meta.tensor_specs:
+                    tensor_dtype = str_to_dtype(spec.dtype)
+                    num_bytes = spec.numel() * tensor_dtype.itemsize
+                    raw_bytes = payload[spec.offset : spec.offset + num_bytes]
+                    tensor = raw_bytes.view(tensor_dtype).view(spec.shape).clone()
+                    yield (spec.name, tensor)
 
-            if meta.tensor_specs:
-                if yield_buckets:
-                    yield (payload, meta)
-                else:
-                    for spec in meta.tensor_specs:
-                        tensor_dtype = str_to_dtype(spec.dtype)
-                        num_bytes = spec.numel() * tensor_dtype.itemsize
-                        raw_bytes = payload[spec.offset:spec.offset + num_bytes]
-                        tensor = raw_bytes.view(tensor_dtype).view(spec.shape).clone()
-                        yield (spec.name, tensor)
-
-            if use_ipc:
-                torch.cuda.synchronize(self._local_device)
-
-            if meta.is_end:
-                break
+    def get_byte_stats(self) -> ByteStats:
+        return self._byte_stats.copy()
 
     def close(self) -> None:
         """Clean up resources."""
@@ -503,7 +850,11 @@ class TransferMeshChannel:
         if self._gloo_group is not None:
             dist.destroy_process_group(self._gloo_group)
             self._gloo_group = None
-        if self.role == Role.SENDER:
+        if (
+            self.role == Role.SENDER
+            and any(self._ipc_assignments.values())
+            and torch.cuda.is_available()
+        ):
             # Promptly reclaim shared memory no longer in use by receivers
             torch.cuda.ipc_collect()
 
@@ -526,6 +877,7 @@ def create_channel(
     buffer_size_bytes: int = 1024 * 1024 * 1024,
     timeout: float = 300.0,
     gloo_port: int = 29500,
+    device: str | torch.device | None = None,
 ) -> TransferMeshChannel:
     """Create and initialize a TransferMeshChannel.
 
@@ -555,6 +907,7 @@ def create_channel(
         buffer_size_bytes=buffer_size_bytes,
         timeout=timeout,
         gloo_port=gloo_port,
+        device=device,
     )
 
     channel.init_groups()
@@ -608,6 +961,14 @@ class ChannelMeta:
     local_ip : str or None
         If specified, use this IP directly instead of auto-detecting.
         Otherwise, detection order: HOST_IP env var → Ray.
+    protocol_version : int
+        TransferMesh protocol version.  Defaults to 1 so metadata JSON from
+        legacy peers that lacks the field is treated as protocol version 1;
+        delta rounds require version >= 2.
+    sync_mode : SyncMode or str
+        ``full`` or ``delta``.  Defaults to ``full``.
+    table_epoch / attempt_id / base_version / target_version : int
+        Round identity carried in control frames and validated by the loader.
     engine_id : int
         Engine identifier.  Only used for logging and as the fallback rank base
         when ``rank_base`` is not supplied.
@@ -630,6 +991,21 @@ class ChannelMeta:
     timeout: float = 300.0
     gloo_port: int = 29500
     local_ip: str | None = None
+    protocol_version: int = LEGACY_PROTOCOL_VERSION
+    sync_mode: SyncMode = SyncMode.FULL
+    table_epoch: int = 0
+    attempt_id: int = 0
+    base_version: int = 0
+    target_version: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sync_mode, SyncMode):
+            self.sync_mode = SyncMode(str(self.sync_mode))
+        if self.sync_mode is SyncMode.DELTA and not supports_delta(self.protocol_version):
+            raise ProtocolVersionError(
+                f"ChannelMeta protocol_version {self.protocol_version} cannot "
+                "request delta sync"
+            )
 
 
 _channel: TransferMeshChannel | None = None
