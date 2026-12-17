@@ -1,0 +1,286 @@
+"""Tests for streaming bitmap source/window planning and weight packing."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from coda.delta_sync import bitmap
+from coda.delta_sync.contribution import (
+    ContributionTableBuilder,
+    direct_regions,
+)
+from coda.delta_sync.pack import (
+    StreamingBitmapSink,
+    StreamingBitmapSource,
+    StreamingWeightPacker,
+)
+from coda.delta_sync.plan import PlanMismatchError, build_plan
+from coda.delta_sync.reorder import plan_tensor_windows
+from coda.delta_sync.types import TensorEncoding
+
+
+class _FakeSender:
+    def __init__(self):
+        self.control = None
+        self.full_calls = []
+        self.delta_calls = []
+        self.end_called = 0
+
+    def broadcast_round_control(self, control):
+        self.control = control
+
+    def send_full(self, *, tensor_id, name, tensor):
+        self.full_calls.append((tensor_id, name, tensor.clone()))
+
+    def send_delta(self, *, tensor_id, name, tensor, packed_bitmap, values):
+        self.delta_calls.append(
+            (
+                tensor_id,
+                name,
+                tensor.clone(),
+                packed_bitmap.clone(),
+                values.clone(),
+            )
+        )
+
+    def send_end(self):
+        self.end_called += 1
+
+
+def _fixture_table():
+    builder = ContributionTableBuilder()
+    shapes = [(17,), (5,), (33,), (4,)]
+    offsets = [0, 17, 22, 55]
+    tids = []
+    for index, (shape, offset) in enumerate(zip(shapes, offsets)):
+        tid = builder.add_tensor(f"w{index}", shape, torch.float32)
+        builder.add_regions(tid, direct_regions(0, offset, shape))
+        tids.append(tid)
+    table = builder.build(local_bit_lengths={0: 59})
+    return table, tids
+
+
+def _bitmap_with_bits(total_bits, set_bits):
+    mask = torch.zeros(total_bits, dtype=torch.bool)
+    if set_bits:
+        mask[torch.tensor(set_bits, dtype=torch.long)] = True
+    return mask, bitmap.pack_bools(mask)
+
+
+def test_streaming_source_matches_local_bitmaps_and_enforces_order():
+    table, (t0, t1, t2, t3) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 2, 1],
+        global_full_flags=[False, False, False, True],
+        dense_fallback_byte_ratio=10.0,
+    )
+    assert plan.encoding_for(t0) is TensorEncoding.DELTA
+    assert plan.encoding_for(t1) is TensorEncoding.SKIP
+    assert plan.encoding_for(t2) is TensorEncoding.DELTA
+    assert plan.encoding_for(t3) is TensorEncoding.FULL
+    mask, packed_local = _bitmap_with_bits(59, [1, 5, 16, 23, 52])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+    assert source.delta_tensor_ids == (t0, t2)
+    with pytest.raises(ValueError, match="deterministic order"):
+        source.bitmap_for(t2)
+    got0 = source.bitmap_for(t0)
+    assert torch.equal(bitmap.unpack_bools(got0, 17), mask[0:17])
+    with pytest.raises(ValueError, match="deterministic order"):
+        source.bitmap_for(t0)
+    got2 = source.bitmap_for(t2)
+    assert torch.equal(bitmap.unpack_bools(got2, 33), mask[22:55])
+    result = source.finish()
+    counts, stats = result
+    assert counts[t0] == 3
+    assert counts[t2] == 2
+    assert stats.windows >= 2
+    # One tensor + one window bound.
+    assert source.peak_resident_bitmap_bits <= (
+        source.max_tensor_bitmap_bits + 3 * 8
+    )
+
+
+def test_streaming_source_finish_rejects_unconsumed_delta_tensors():
+    table, (t0, _, t2, _) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[1, 0, 1, 0],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [0, 22])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=4,
+    )
+    source.bitmap_for(t0)
+    with pytest.raises(RuntimeError, match="remaining tensor ids"):
+        source.finish()
+
+
+def test_plan_tensor_windows_never_mix_tensors_and_respect_budget():
+    table, (t0, _, t2, _) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[1, 0, 1, 0],
+        dense_fallback_byte_ratio=10.0,
+    )
+    for tid in (t0, t2):
+        windows = list(
+            plan_tensor_windows(table, plan, tid, window_bytes=3)
+        )
+        assert windows
+        covered = 0
+        for window in windows:
+            assert 0 < window.payload_bytes() <= 3
+            assert {block.tensor_id for block in window.blocks} == {tid}
+            covered += sum(block.bit_length for block in window.blocks)
+        assert covered == table.tensor(tid).numel
+
+
+def test_streaming_packer_packs_full_skip_and_delta_tensors():
+    table, (t0, t1, t2, t3) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 2, 1],
+        global_full_flags=[False, False, False, True],
+        dense_fallback_byte_ratio=10.0,
+    )
+    mask, packed_local = _bitmap_with_bits(59, [1, 5, 16, 23, 52])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+    sender = _FakeSender()
+    control = object()
+    packer = StreamingWeightPacker(
+        table,
+        plan,
+        source,
+        sender,
+        broadcast_source=True,
+        control=control,
+    )
+    gen = torch.Generator().manual_seed(11)
+    tensors = {
+        table.tensor(tid).hf_name: torch.randn(
+            table.tensor(tid).shape, generator=gen, dtype=torch.float32
+        )
+        for tid in (t0, t1, t2, t3)
+    }
+    exported = [(name, tensors[name]) for name in (
+        "w0", "w1", "w2", "w3"
+    )]
+    stats = packer.run(exported)
+    assert sender.control is control
+    assert sender.end_called == 1
+    assert stats.skip_tensors == 1
+    assert stats.full_tensors == 1
+    assert stats.delta_tensors == 2
+    assert stats.full_bytes == 4 * 4
+    assert stats.delta_bitmap_bytes == 3 + 5
+    assert stats.delta_value_bytes == (3 + 2) * 4
+    assert [call[0] for call in sender.full_calls] == [t3]
+    assert torch.equal(sender.full_calls[0][2], tensors["w3"])
+    assert [call[0] for call in sender.delta_calls] == [t0, t2]
+    for (tid, name, tensor, packed_bitmap, values), (start, end) in zip(
+        sender.delta_calls, [(0, 17), (22, 55)]
+    ):
+        assert name == table.tensor(tid).hf_name
+        expected_mask = mask[start:end]
+        assert torch.equal(
+            bitmap.unpack_bools(packed_bitmap, end - start), expected_mask
+        )
+        expected_values = tensor.reshape(-1)[expected_mask]
+        assert torch.equal(values, expected_values)
+
+
+def test_streaming_packer_popcount_mismatch_raises_plan_mismatch():
+    table, (t0, _, _, _) = _fixture_table()
+    # Actual changes in t0 are 3 but plan pretends 4.
+    plan = build_plan(
+        table,
+        global_counts=[4, 0, 0, 0],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=4,
+        tile_bits=8,
+    )
+    sender = _FakeSender()
+    packer = StreamingWeightPacker(
+        table, plan, source, sender, broadcast_source=True
+    )
+    tensors = [
+        ("w0", torch.zeros(17)),
+        ("w1", torch.zeros(5)),
+        ("w2", torch.zeros(33)),
+        ("w3", torch.zeros(4)),
+    ]
+    with pytest.raises(PlanMismatchError, match="popcount"):
+        packer.run(tensors)
+
+
+def test_non_broadcast_source_consumes_without_packing():
+    table, (t0, *_rest) = _fixture_table()
+    plan = build_plan(
+        table,
+        global_counts=[3, 0, 0, 0],
+        dense_fallback_byte_ratio=10.0,
+    )
+    _mask, packed_local = _bitmap_with_bits(59, [1, 5, 16])
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        packed_local,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=4,
+        tile_bits=8,
+    )
+    sender = _FakeSender()
+    packer = StreamingWeightPacker(
+        table, plan, source, sender, broadcast_source=False
+    )
+    stats = packer.run(
+        [
+            ("w0", torch.zeros(17)),
+            ("w1", torch.zeros(5)),
+            ("w2", torch.zeros(33)),
+            ("w3", torch.zeros(4)),
+        ]
+    )
+    assert sender.full_calls == []
+    assert sender.delta_calls == []
+    assert sender.end_called == 0
+    assert stats.delta_tensors == 0
+    assert source._finished

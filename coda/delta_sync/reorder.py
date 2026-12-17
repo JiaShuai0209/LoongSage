@@ -108,68 +108,81 @@ class WindowPlan:
         ]
 
     def _generate(self) -> Iterator[Window]:
-        window_bytes = self.window_bytes
-        current_blocks: list[WindowBox] = []
-        current_bits: dict[int, int] = {}
+        return _iter_plan_windows(
+            self.table,
+            self.plan,
+            self.window_bytes,
+            self._delta_tensor_ids(),
+        )
 
-        def flush_blocks() -> Optional[Window]:
-            nonlocal current_blocks, current_bits
-            if not current_blocks:
-                return None
-            window = Window(blocks=tuple(current_blocks))
-            current_blocks = []
-            current_bits = {}
-            return window
 
-        for tensor_id in self._delta_tensor_ids():
-            spec = self.table.tensor(tensor_id)
-            if spec.numel == 0:
-                continue
-            for region in self.table.regions_for(tensor_id):
-                for chunk in iter_local_contiguous_chunks(region):
-                    total_bits = chunk.bit_length
-                    if total_bits <= 0:
+def _iter_plan_windows(
+    table: ContributionTable,
+    plan: Plan,
+    window_bytes: int,
+    tensor_ids: Iterable[int],
+) -> Iterator[Window]:
+    current_blocks: list[WindowBox] = []
+    current_bits: dict[int, int] = {}
+
+    def flush_blocks() -> Optional[Window]:
+        nonlocal current_blocks, current_bits
+        if not current_blocks:
+            return None
+        window = Window(blocks=tuple(current_blocks))
+        current_blocks = []
+        current_bits = {}
+        return window
+
+    for tensor_id in tensor_ids:
+        spec = table.tensor(tensor_id)
+        if spec.numel == 0:
+            continue
+        for region in table.regions_for(tensor_id):
+            for chunk in iter_local_contiguous_chunks(region):
+                total_bits = chunk.bit_length
+                if total_bits <= 0:
+                    continue
+                consumed = 0
+                while consumed < total_bits:
+                    fit = _max_fit_bits(current_bits, chunk.rank, window_bytes)
+                    if fit <= 0:
+                        flushed = flush_blocks()
+                        if flushed is not None:
+                            yield flushed
                         continue
-                    consumed = 0
-                    while consumed < total_bits:
-                        fit = _max_fit_bits(current_bits, chunk.rank, window_bytes)
-                        if fit <= 0:
-                            flushed = flush_blocks()
-                            if flushed is not None:
-                                yield flushed
-                            continue
-                        take = min(total_bits - consumed, fit)
-                        pieces = split_local_contiguous_box(
-                            rank=chunk.rank,
-                            local_bit_offset=chunk.local_bit_offset,
-                            hf_bit_offset=chunk.hf_bit_offset,
-                            dims=chunk.dims,
-                            hf_strides=chunk.hf_strides,
-                            start=consumed,
-                            length=take,
-                        )
-                        for piece in pieces:
-                            current_blocks.append(
-                                WindowBox(
-                                    rank=chunk.rank,
-                                    tensor_id=tensor_id,
-                                    local_bit_offset=piece.local_bit_offset,
-                                    hf_bit_offset=piece.hf_bit_offset,
-                                    dims=piece.dims,
-                                    hf_strides=piece.hf_strides,
-                                )
+                    take = min(total_bits - consumed, fit)
+                    pieces = split_local_contiguous_box(
+                        rank=chunk.rank,
+                        local_bit_offset=chunk.local_bit_offset,
+                        hf_bit_offset=chunk.hf_bit_offset,
+                        dims=chunk.dims,
+                        hf_strides=chunk.hf_strides,
+                        start=consumed,
+                        length=take,
+                    )
+                    for piece in pieces:
+                        current_blocks.append(
+                            WindowBox(
+                                rank=chunk.rank,
+                                tensor_id=tensor_id,
+                                local_bit_offset=piece.local_bit_offset,
+                                hf_bit_offset=piece.hf_bit_offset,
+                                dims=piece.dims,
+                                hf_strides=piece.hf_strides,
                             )
-                        current_bits[chunk.rank] = (
-                            current_bits.get(chunk.rank, 0) + take
                         )
-                        consumed += take
-                        if _payload_bytes(current_bits) >= window_bytes:
-                            flushed = flush_blocks()
-                            if flushed is not None:
-                                yield flushed
-        flushed = flush_blocks()
-        if flushed is not None:
-            yield flushed
+                    current_bits[chunk.rank] = (
+                        current_bits.get(chunk.rank, 0) + take
+                    )
+                    consumed += take
+                    if _payload_bytes(current_bits) >= window_bytes:
+                        flushed = flush_blocks()
+                        if flushed is not None:
+                            yield flushed
+    flushed = flush_blocks()
+    if flushed is not None:
+        yield flushed
 
 
 def plan_windows(
@@ -180,6 +193,30 @@ def plan_windows(
 ) -> WindowPlan:
     """Create a lazy window plan containing only DELTA output tensors."""
     return WindowPlan(table, plan, window_bytes=window_bytes)
+
+
+def plan_tensor_windows(
+    table: ContributionTable,
+    plan: Plan,
+    tensor_id: int,
+    *,
+    window_bytes: int = DEFAULT_WINDOW_BYTES,
+) -> Iterator[Window]:
+    """Lazy byte-bounded windows for one DELTA tensor, in deterministic order.
+
+    Streaming pack consumes one output tensor at a time; no window spans two
+    output tensors, so only one output bitmap plus one window is resident.
+    """
+    if window_bytes <= 0:
+        raise ValueError("window_bytes must be positive")
+    if len(plan.encodings) != table.tensor_count:
+        raise ValueError("plan tensor count does not match table")
+    spec = table.tensor(tensor_id)
+    if not spec.countable or plan.encoding_for(tensor_id) is not TensorEncoding.DELTA:
+        raise ValueError(
+            f"tensor {tensor_id} is not a countable DELTA output in this plan"
+        )
+    return _iter_plan_windows(table, plan, window_bytes, (tensor_id,))
 
 
 class _TempTracker:
@@ -455,6 +492,149 @@ def _global_peer(group: Optional[dist.ProcessGroup], group_rank: int) -> int:
     return dist.get_global_rank(group, group_rank)
 
 
+class WindowReorderSession:
+    """Incremental per-window distributed reorder session.
+
+    ``process_window`` performs the same exact-length P2P gather for one window
+    that ``reorder_windows_distributed`` does; callers can interleave window
+    processing with export/application. ``finish`` performs the single final
+    group barrier and returns the stats on ``reorder_rank``.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_bitmap: torch.Tensor,
+        rank: int,
+        world_size: int,
+        reorder_rank: int = 0,
+        group: Optional[dist.ProcessGroup] = None,
+        sink=None,
+        tile_bits: int = DEFAULT_TILE_BITS,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        _validate_tile_bits(tile_bits)
+        if not (0 <= reorder_rank < world_size):
+            raise ValueError(f"invalid reorder_rank {reorder_rank}")
+        if not (0 <= rank < world_size):
+            raise ValueError(f"invalid rank {rank}")
+        if device is None:
+            device = local_bitmap.device
+        if rank == reorder_rank and sink is None:
+            raise ValueError(
+                "reorder_windows_distributed requires an explicit sink on the "
+                "reorder rank; PackedBitmapSink is for tests only"
+            )
+        self.local_bitmap = local_bitmap
+        self.rank = rank
+        self.world_size = world_size
+        self.reorder_rank = reorder_rank
+        self.group = group
+        self.sink = sink
+        self.tile_bits = tile_bits
+        self.device = device
+        self._tracker = _TempTracker()
+        self.counts: dict[int, int] = {}
+        self.total_payload_bytes = 0
+        self.max_window_bytes = 0
+        self.windows = 0
+        self._finished = False
+
+    def process_window(self, window: Window) -> None:
+        if self._finished:
+            raise RuntimeError("WindowReorderSession already finished")
+        self.windows += 1
+        tracker = self._tracker
+        payload_by_rank = window.rank_payload_bytes()
+        self.total_payload_bytes += window.payload_bytes()
+        self.max_window_bytes = max(self.max_window_bytes, window.payload_bytes())
+        if self.rank != self.reorder_rank:
+            if payload_by_rank.get(self.rank, 0) > 0:
+                send_buffer = _extract_window_buffer(
+                    window.blocks,
+                    self.rank,
+                    self.local_bitmap,
+                    self.tile_bits,
+                    tracker,
+                )
+                try:
+                    ops = [
+                        dist.P2POp(
+                            dist.isend,
+                            send_buffer,
+                            peer=_global_peer(self.group, self.reorder_rank),
+                            group=self.group,
+                        )
+                    ]
+                    for request in dist.batch_isend_irecv(ops):
+                        request.wait()
+                finally:
+                    tracker.release(send_buffer.numel())
+            return
+
+        recv_buffers: dict[int, torch.Tensor] = {}
+        ops = []
+        for sender_rank in sorted(payload_by_rank):
+            nbytes = payload_by_rank[sender_rank]
+            if nbytes == 0 or sender_rank == self.rank:
+                continue
+            buffer = torch.zeros(nbytes, dtype=torch.uint8, device=self.device)
+            tracker.acquire(nbytes)
+            recv_buffers[sender_rank] = buffer
+            ops.append(
+                dist.P2POp(
+                    dist.irecv,
+                    buffer,
+                    peer=_global_peer(self.group, sender_rank),
+                    group=self.group,
+                )
+            )
+        if ops:
+            for request in dist.batch_isend_irecv(ops):
+                request.wait()
+        for sender_rank in sorted(payload_by_rank):
+            nbytes = payload_by_rank[sender_rank]
+            if nbytes == 0:
+                continue
+            if sender_rank == self.rank:
+                buffer = _extract_window_buffer(
+                    window.blocks,
+                    self.rank,
+                    self.local_bitmap,
+                    self.tile_bits,
+                    tracker,
+                )
+            else:
+                buffer = recv_buffers[sender_rank]
+            try:
+                _process_window_boxes(
+                    window,
+                    sender_rank,
+                    buffer,
+                    self.sink,
+                    self.tile_bits,
+                    tracker,
+                    self.counts,
+                )
+            finally:
+                tracker.release(buffer.numel())
+
+    def finish(self) -> Optional[tuple[dict[int, int], ReorderStats]]:
+        if not self._finished:
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier(group=self.group)
+            self._finished = True
+        if self.rank != self.reorder_rank:
+            return None
+        stats = ReorderStats(
+            windows=self.windows,
+            total_payload_bytes=self.total_payload_bytes,
+            max_window_bytes=self.max_window_bytes,
+            modeled_peak_temp_bytes=self._tracker.peak,
+        )
+        return self.counts, stats
+
+
 def reorder_windows_distributed(
     table: ContributionTable,
     windows: Iterable[Window],
@@ -487,92 +667,16 @@ def reorder_windows_distributed(
     An explicit streaming ``sink`` is required on ``reorder_rank``; the
     in-memory ``PackedBitmapSink`` is for tests only.
     """
-    _validate_tile_bits(tile_bits)
-    if not (0 <= reorder_rank < world_size):
-        raise ValueError(f"invalid reorder_rank {reorder_rank}")
-    if not (0 <= rank < world_size):
-        raise ValueError(f"invalid rank {rank}")
-    if device is None:
-        device = local_bitmap.device
-    if rank == reorder_rank and sink is None:
-        raise ValueError(
-            "reorder_windows_distributed requires an explicit sink on the "
-            "reorder rank; PackedBitmapSink is for tests only"
-        )
-    tracker = _TempTracker()
-    counts: dict[int, int] = {}
-    total_payload = 0
-    max_window_bytes = 0
-    window_count = 0
-    for window in windows:
-        window_count += 1
-        payload_by_rank = window.rank_payload_bytes()
-        total_payload += window.payload_bytes()
-        max_window_bytes = max(max_window_bytes, window.payload_bytes())
-        if rank != reorder_rank:
-            if payload_by_rank.get(rank, 0) > 0:
-                send_buffer = _extract_window_buffer(
-                    window.blocks, rank, local_bitmap, tile_bits, tracker
-                )
-                try:
-                    ops = [
-                        dist.P2POp(
-                            dist.isend,
-                            send_buffer,
-                            peer=_global_peer(group, reorder_rank),
-                            group=group,
-                        )
-                    ]
-                    for request in dist.batch_isend_irecv(ops):
-                        request.wait()
-                finally:
-                    tracker.release(send_buffer.numel())
-            continue
-
-        recv_buffers: dict[int, torch.Tensor] = {}
-        ops = []
-        for sender_rank in sorted(payload_by_rank):
-            nbytes = payload_by_rank[sender_rank]
-            if nbytes == 0 or sender_rank == rank:
-                continue
-            buffer = torch.zeros(nbytes, dtype=torch.uint8, device=device)
-            tracker.acquire(nbytes)
-            recv_buffers[sender_rank] = buffer
-            ops.append(
-                dist.P2POp(
-                    dist.irecv,
-                    buffer,
-                    peer=_global_peer(group, sender_rank),
-                    group=group,
-                )
-            )
-        if ops:
-            for request in dist.batch_isend_irecv(ops):
-                request.wait()
-        for sender_rank in sorted(payload_by_rank):
-            nbytes = payload_by_rank[sender_rank]
-            if nbytes == 0:
-                continue
-            if sender_rank == rank:
-                buffer = _extract_window_buffer(
-                    window.blocks, rank, local_bitmap, tile_bits, tracker
-                )
-            else:
-                buffer = recv_buffers[sender_rank]
-            try:
-                _process_window_boxes(
-                    window, sender_rank, buffer, sink, tile_bits, tracker, counts
-                )
-            finally:
-                tracker.release(buffer.numel())
-    if dist.is_available() and dist.is_initialized():
-        dist.barrier(group=group)
-    if rank != reorder_rank:
-        return None
-    stats = ReorderStats(
-        windows=window_count,
-        total_payload_bytes=total_payload,
-        max_window_bytes=max_window_bytes,
-        modeled_peak_temp_bytes=tracker.peak,
+    session = WindowReorderSession(
+        local_bitmap=local_bitmap,
+        rank=rank,
+        world_size=world_size,
+        reorder_rank=reorder_rank,
+        group=group,
+        sink=sink,
+        tile_bits=tile_bits,
+        device=device,
     )
-    return counts, stats
+    for window in windows:
+        session.process_window(window)
+    return session.finish()
