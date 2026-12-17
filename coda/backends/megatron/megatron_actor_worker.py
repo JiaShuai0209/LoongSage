@@ -13,21 +13,21 @@ import torch
 
 from megatron.core import parallel_state
 from coda.delta_sync.config import parse_delta_sync_config
-from coda.delta_sync.integration import (
-    ModelGeometry,
+from coda.delta_sync.receiver_rules import ReceiverRules, receiver_rules_digest
+from coda.delta_sync.round_runner import (
     build_delta_plan,
     build_full_plan,
     build_round_control,
-    build_table_or_fallback,
-    delta_coords,
-    initialize_delta_tracker,
-    receiver_rules_digest,
     rules_force_full_reason,
     run_legacy_full_round,
     run_packed_round,
+)
+from coda.delta_sync.table_adapter import (
+    ModelGeometry,
+    build_table_or_fallback,
     select_weight_sync_capability,
 )
-from coda.delta_sync.receiver_rules import ReceiverRules
+from coda.delta_sync.tracker_attach import delta_coords, initialize_delta_tracker
 from coda.delta_sync.reports import (
     CommitConfirmation,
     WeightSyncCapability,

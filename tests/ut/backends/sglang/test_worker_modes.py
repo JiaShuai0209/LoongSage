@@ -1,7 +1,7 @@
 """Worker mode tests: A/B/C rounds over CPU Gloo channels with a fake exporter.
 
 Reference layout matches the fake SGLang model manifest in ``_fake_sglang_model``
-and the Bridge mapping kinds in ``coda.delta_sync.integration``.
+and the Bridge mapping kinds in ``coda.delta_sync.table_adapter``.
 """
 
 from __future__ import annotations
@@ -25,16 +25,19 @@ from coda.backends.sglang.channel_loader import (
     receive_round_with_report,
 )
 from coda.delta_sync.contribution import ParallelCoords
-from coda.delta_sync.integration import (
-    LocalBitBinding,
-    ModelGeometry,
+from coda.delta_sync.receiver_rules import receiver_rules_digest
+from coda.delta_sync.round_runner import (
     build_delta_plan,
     build_full_plan,
     build_round_control,
-    build_table_collectively,
     run_legacy_full_round,
     run_packed_round,
 )
+from coda.delta_sync.table_adapter import (
+    ModelGeometry,
+    build_table_collectively,
+)
+from coda.delta_sync.tracker_attach import LocalBitBinding
 from coda.delta_sync.tracker import DeltaBitmapTracker, ShardEntry
 from coda.delta_sync.types import TensorEncoding
 from coda.transfer_mesh import (
@@ -742,10 +745,10 @@ def test_modes_a_c_rounds_match_full_reload():
 
 def test_receiver_rules_recording_roundtrip_blocks_delta_and_forces_full():
     from coda.backends.sglang.direct_write import record_full_load
-    from coda.delta_sync.integration import (
+    from coda.delta_sync.round_runner import rules_force_full_reason
+    from coda.delta_sync.table_adapter import (
         build_local_task_contributions,
         combine_rank_contributions,
-        rules_force_full_reason,
     )
     from coda.delta_sync.plan import build_plan
     from coda.delta_sync.receiver_rules import (
@@ -821,18 +824,14 @@ def test_receiver_rules_recording_roundtrip_blocks_delta_and_forces_full():
     )
 
     # Changing receiver rules forces FULL for that round.
-    old_digest = __import__(
-        "coda.delta_sync.integration", fromlist=["receiver_rules_digest"]
-    ).receiver_rules_digest(rules)
+    old_digest = receiver_rules_digest(rules)
     changed_rules = ReceiverRules(
         manifest_digest=rules.manifest_digest,
         non_direct_tensor_ids=tuple(rules.non_direct_tensor_ids) + (0,),
         dependency_groups=rules.dependency_groups,
         unconsumed_tensor_ids=rules.unconsumed_tensor_ids,
     )
-    new_digest = __import__(
-        "coda.delta_sync.integration", fromlist=["receiver_rules_digest"]
-    ).receiver_rules_digest(changed_rules)
+    new_digest = receiver_rules_digest(changed_rules)
     assert rules_force_full_reason(old_digest, old_digest) is None
     assert (
         rules_force_full_reason(old_digest, new_digest)

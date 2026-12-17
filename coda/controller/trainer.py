@@ -34,7 +34,7 @@ from coda.controller.weight_sync_commit import (
 )
 from coda.delta_sync.config import parse_delta_sync_config
 from coda.delta_sync.metrics import merge_weight_sync_metrics
-from coda.delta_sync.integration import resolve_global_weight_sync_mode
+from coda.delta_sync.table_adapter import resolve_global_weight_sync_mode
 from coda.delta_sync.receiver_rules import merge_receiver_rules
 from coda.delta_sync.reports import WeightSyncReport
 from coda.delta_sync.types import FullSendReason

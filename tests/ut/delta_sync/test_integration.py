@@ -16,19 +16,16 @@ from coda.delta_sync.contribution import (
     ContributionError,
     ParallelCoords,
 )
-from coda.delta_sync.integration import (
-    LocalBitBinding,
+from coda.delta_sync.receiver_rules import ReceiverRules, receiver_rules_digest
+from coda.delta_sync.round_runner import build_delta_plan, build_full_plan
+from coda.delta_sync.table_adapter import (
     ModelGeometry,
     TaskOutputContribution,
-    build_delta_plan,
-    build_full_plan,
     build_local_task_contributions,
-    check_tracker_eligibility,
     combine_rank_contributions,
     describe_task_outputs,
-    receiver_rules_digest,
 )
-from coda.delta_sync.receiver_rules import ReceiverRules
+from coda.delta_sync.tracker_attach import LocalBitBinding, check_tracker_eligibility
 from coda.delta_sync.types import FullSendReason, TensorEncoding
 from coda.transfer_mesh.protocol import TransferMode
 from tests.ut.delta_sync import _bridge_reference as bridge_ref
@@ -206,7 +203,7 @@ def test_tracker_eligibility_reflects_all_preconditions_and_mode():
 
 
 def test_initialize_delta_tracker_only_for_mode_c():
-    from coda.delta_sync.integration import initialize_delta_tracker
+    from coda.delta_sync.tracker_attach import initialize_delta_tracker
 
     calls = []
 
@@ -250,7 +247,7 @@ def test_initialize_delta_tracker_only_for_mode_c():
 
 
 def test_delta_coords_propagates_parallel_state_errors(monkeypatch):
-    from coda.delta_sync.integration import delta_coords
+    from coda.delta_sync.tracker_attach import delta_coords
 
     class _BrokenParallelState:
         def get_data_parallel_group(self, with_context_parallel=False):
@@ -826,7 +823,7 @@ def test_adapter_unknown_mapping_uses_checkpoint_header_shape_and_dtype():
 
 
 def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_a():
-    from coda.delta_sync.integration import select_weight_sync_capability
+    from coda.delta_sync.table_adapter import select_weight_sync_capability
     from coda.delta_sync.safetensors_header import MappingShapeUnavailable
 
     geometry = ModelGeometry()
@@ -861,7 +858,7 @@ def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_a(
     assert cap_a.mode.value == "A"
     assert cap_a.full_send_reason is FullSendReason.DELTA_DISABLED
 
-    from coda.delta_sync.integration import resolve_global_weight_sync_mode
+    from coda.delta_sync.table_adapter import resolve_global_weight_sync_mode
     from coda.delta_sync.reports import WeightSyncCapability
 
     ok_caps = [
@@ -949,7 +946,7 @@ def test_safetensors_header_index_reads_only_header():
 
 
 def test_unknown_mapping_header_shape_full_send_captures_bitwise():
-    from coda.delta_sync.integration import run_packed_round
+    from coda.delta_sync.round_runner import run_packed_round
     from coda.delta_sync.types import FullSendReason
     from coda.transfer_mesh.protocol import SyncMode
 
@@ -981,7 +978,7 @@ def test_unknown_mapping_header_shape_full_send_captures_bitwise():
         mode="C",
     )
     plan = build_full_plan(built.table, meta, reason=FullSendReason.MANDATORY_RELOAD)
-    from coda.delta_sync.integration import build_round_control
+    from coda.delta_sync.round_runner import build_round_control
 
     control = build_round_control(built.table, plan, meta)
 
@@ -1151,7 +1148,7 @@ def test_adapter_receiver_rules_mark_non_direct_static_and_force_full():
 
 
 def test_tracker_unavailable_table_marks_all_outputs_static_full():
-    from coda.delta_sync.integration import build_table_or_fallback
+    from coda.delta_sync.table_adapter import build_table_or_fallback
 
     geometry = ModelGeometry()
     mapping = _mapping(
@@ -1194,7 +1191,9 @@ def test_broad_exception_handlers_restricted_to_report_and_wait_boundaries():
 
     root = Path(__file__).resolve().parents[3]
     allowed = {
-        "coda/delta_sync/integration.py": set(),
+        "coda/delta_sync/tracker_attach.py": set(),
+        "coda/delta_sync/table_adapter.py": set(),
+        "coda/delta_sync/round_runner.py": set(),
         "coda/delta_sync/metrics.py": set(),
         "coda/delta_sync/reports.py": set(),
         "coda/delta_sync/config.py": set(),
@@ -1231,7 +1230,7 @@ def test_broad_exception_handlers_restricted_to_report_and_wait_boundaries():
 
 
 def test_mode_c_attaches_optimizer_hooks_and_bitmap_ab_does_not():
-    from coda.delta_sync.integration import initialize_delta_tracker
+    from coda.delta_sync.tracker_attach import initialize_delta_tracker
 
     class _Range:
         def __init__(self, start, end):
