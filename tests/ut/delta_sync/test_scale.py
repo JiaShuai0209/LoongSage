@@ -10,6 +10,7 @@ test memory bounded.
 from __future__ import annotations
 
 import time
+import weakref
 from dataclasses import replace
 
 import torch
@@ -215,3 +216,83 @@ def test_scale_vectorized_local_change_counts():
         for rank in range(RANKS)
     )
     assert total == expected
+
+class _PeakTensorBytes:
+    """TorchDispatchMode tracking live output-tensor bytes of aten ops."""
+
+    def __init__(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        self._base = TorchDispatchMode
+        # Dynamically mixed below; keep class simple by delegating in a factory.
+
+    @staticmethod
+    def run(fn):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        state = {"current": 0, "peak": 0, "max_single": 0}
+
+        class Mode(TorchDispatchMode):
+            def _release(self, nbytes):
+                state["current"] -= nbytes
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                seen = set()
+
+                def visit(value):
+                    if isinstance(value, torch.Tensor):
+                        if id(value) in seen:
+                            return
+                        seen.add(id(value))
+                        nbytes = value.numel() * value.element_size()
+                        if nbytes:
+                            state["current"] += nbytes
+                            state["max_single"] = max(
+                                state["max_single"], nbytes
+                            )
+                            state["peak"] = max(state["peak"], state["current"])
+                            weakref.finalize(value, self._release, nbytes)
+                    elif isinstance(value, (tuple, list)):
+                        for item in value:
+                            visit(item)
+
+                visit(out)
+                return out
+
+        with Mode():
+            result = fn()
+        return result, state
+
+
+def test_scale_popcount_ranges_temp_bounded_for_256mib_bitmap():
+    from coda.delta_sync import bitmap
+
+    chunk_bytes = bitmap._POPCOUNT_CHUNK_BYTES
+    assert chunk_bytes <= 64 * 1024 * 1024
+
+    def run(num_bytes: int):
+        # Stride-0 expanded bitmap: reports num_bytes elements with 1-byte
+        # storage, so the test does not allocate the full bitmap.
+        packed = torch.full((1,), 0xFF, dtype=torch.uint8).expand(num_bytes)
+        generator = torch.Generator().manual_seed(23)
+        count = 64
+        starts = torch.randint(
+            0, num_bytes * 8, (count,), generator=generator, dtype=torch.int64
+        )
+        lengths = (
+            torch.rand(count, generator=generator)
+            * (num_bytes * 8 - starts + 1)
+        ).long()
+        starts[0], lengths[0] = 0, num_bytes * 8
+        result, state = _PeakTensorBytes.run(
+            lambda: bitmap.popcount_ranges(packed, starts, lengths)
+        )
+        assert torch.equal(result, lengths)
+        return state
+
+    small = run(64 * 1024 * 1024)
+    large = run(256 * 1024 * 1024)
+    assert large["peak"] <= 32 * chunk_bytes
+    assert large["max_single"] <= 10 * chunk_bytes
+    assert large["peak"] <= small["peak"] + 8 * chunk_bytes

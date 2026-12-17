@@ -492,3 +492,116 @@ def test_comparison_tiles_across_tile_boundaries():
         True,
         False,
     ]
+
+def test_single_rank_bitmap_offsets_views_and_bucket_conversion():
+    p0 = torch.nn.Parameter(_bf16([1.0] * 5))  # bucket 0: bits [0, 5)
+    p1 = torch.nn.Parameter(_bf16([2.0] * 4))  # bucket 0: bits [5, 9)
+    p2 = torch.nn.Parameter(_bf16([3.0] * 6))  # bucket 1: bits [0, 6)
+    opt = _MutatingOptimizer([p0, p1, p2])
+    entries = [
+        ShardEntry(0, p0, 0, 0, (0, 5), (10, 15), torch.int16),
+        ShardEntry(1, p1, 1, 0, (5, 9), (15, 19), torch.int16),
+        ShardEntry(2, p2, 2, 1, (0, 6), (0, 6), torch.int16),
+    ]
+    tracker = DeltaBitmapTracker(
+        opt, entries, bucket_bit_lengths={0: 9, 1: 6}
+    ).attach()
+    # Bucket 1 starts at the next byte boundary after bucket 0's 9 bits.
+    assert tracker.bucket_bit_offsets == {0: 0, 1: 16}
+    assert tracker.rank_bit_length == 22
+    assert tracker.rank_bitmap.numel() == bitmap.packed_bytes(22) == 3
+    assert tracker.rank_bit_offset(0, 0) == 0
+    assert tracker.rank_bit_offset(0, 5) == 5
+    assert tracker.rank_bit_offset(1, 0) == 16
+    assert tracker.rank_bit_offset(1, 6) == 22
+    with pytest.raises(ValueError):
+        tracker.rank_bit_offset(0, 10)
+    with pytest.raises(ValueError):
+        tracker.rank_bit_offset(0, -1)
+    with pytest.raises(KeyError):
+        tracker.rank_bit_offset(9, 0)
+
+    # Per-bucket accessors are views into the one rank bitmap.
+    view0 = tracker.local_bitmap(0)
+    view1 = tracker.local_bitmap(1)
+    assert view0.data_ptr() == tracker.rank_bitmap.data_ptr()
+    assert view1.data_ptr() == tracker.rank_bitmap.data_ptr() + 2
+    assert tracker.bucket_bitmaps[0].data_ptr() == view0.data_ptr()
+    assert tracker.bucket_bitmaps[1].data_ptr() == view1.data_ptr()
+    assert view0.numel() == bitmap.packed_bytes(9) == 2
+    assert view1.numel() == bitmap.packed_bytes(6) == 1
+
+    tracker.begin_step()
+    # Change p0[1], p1[2], p1[3] (bits 7 and 8 cross the byte boundary),
+    # and p2[0], p2[5] (bits 16 and 21 in the rank bitmap).
+    opt.updates[id(p0)] = _bf16([1.0, 9.0, 1.0, 1.0, 1.0])
+    opt.updates[id(p1)] = _bf16([2.0, 2.0, 9.0, 9.0])
+    opt.updates[id(p2)] = _bf16([9.0, 3.0, 3.0, 3.0, 3.0, 9.0])
+    opt.step()
+    tracker.end_step(True)
+    assert not tracker.round_invalidated
+    rank_bits = bitmap.unpack_bools(tracker.rank_bitmap, 22)
+    expected_rank_bits = torch.zeros(22, dtype=torch.bool)
+    expected_rank_bits[[1, 7, 8, 16, 21]] = True
+    assert torch.equal(rank_bits, expected_rank_bits)
+    # Padding bits between buckets (9..15) and tail (22..23) stay zero.
+    all_bits = bitmap.unpack_bools(tracker.rank_bitmap, 24)
+    assert not bool(all_bits[9:16].any())
+    assert not bool(all_bits[22:].any())
+    assert _bits(view0, 9) == [
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+    assert _bits(view1, 6) == [True, False, False, False, False, True]
+    assert tracker.bucket_popcount(0) == 3
+    assert tracker.bucket_popcount(1) == 2
+
+    tracker.commit_round()
+    assert not bool(tracker.rank_bitmap.any())
+    assert not bool(tracker.local_bitmap(0).any())
+    assert not bool(tracker.local_bitmap(1).any())
+
+
+def test_param_range_tracks_full_megatron_param_interval():
+    shard = torch.nn.Parameter(_bf16([1.0] * 4))
+    opt = _MutatingOptimizer([shard])
+    entry = ShardEntry(
+        shard_id=0,
+        optimizer_shard=shard,
+        gbuf_idx=0,
+        bucket_id=0,
+        gbuf_local_range=(0, 4),
+        param_range=(100, 104),
+        view_dtype=torch.int16,
+    )
+    tracker = DeltaBitmapTracker(opt, [entry]).attach()
+    assert tracker.entries[0].param_range == (100, 104)
+    bad = ShardEntry(
+        shard_id=0,
+        optimizer_shard=shard,
+        gbuf_idx=0,
+        bucket_id=0,
+        gbuf_local_range=(0, 4),
+        param_range=(100, 103),
+        view_dtype=torch.int16,
+    )
+    with pytest.raises(ValueError, match="param_range"):
+        DeltaBitmapTracker(opt, [bad])
+    bad_negative = ShardEntry(
+        shard_id=0,
+        optimizer_shard=shard,
+        gbuf_idx=0,
+        bucket_id=0,
+        gbuf_local_range=(0, 4),
+        param_range=(-1, 3),
+        view_dtype=torch.int16,
+    )
+    with pytest.raises(ValueError, match="param_range"):
+        DeltaBitmapTracker(opt, [bad_negative])

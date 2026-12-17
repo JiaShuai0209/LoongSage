@@ -2,12 +2,16 @@
 
 Coordinates:
 
-* **local bitmap bit** -- a 1-bit slot in one training rank's local bitmap.
-  Every rank owns its own dense bitmap; bit offsets are element indices into it.
-  ``BitRegion.rank`` is always the rank **within the training communication
-  group** (group-local rank), not the global rank; distributed collectives and
-  point-to-point peers must convert it to global ranks when the group is a
-  subgroup.
+* **local bitmap bit** -- a 1-bit slot in one training rank's single local
+  bitmap.  Every rank owns one dense packed bitmap; bit offsets are element
+  indices into it.  ``BitRegion.local_bit_offset`` is exactly this rank-local
+  bit coordinate.  Buckets from ``DeltaBitmapTracker`` are concatenated in
+  that bitmap with 8-bit-aligned starts; use
+  ``tracker.rank_bit_offset(bucket_id, local_bit)`` to convert a bucket-local
+  offset into it.  ``BitRegion.rank`` is always the rank **within the training
+  communication group** (group-local rank), not the global rank; distributed
+  collectives and point-to-point peers must convert it to global ranks when
+  the group is a subgroup.
 * **model shard** -- a contiguous row-major view of a Megatron parameter or an
   optimizer shard.  TP/ETP shards are disjoint slices of the full parameter and
   EP ranks own disjoint global experts.

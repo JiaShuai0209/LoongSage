@@ -34,7 +34,10 @@ class ShardEntry:
     optimizer under the precision-aware Chunked offload path (it is the model
     parameter shard itself, not a separate copy).  Its ``numel()`` must equal
     ``bit_length``.  ``gbuf_local_range`` is the half-open element range inside
-    the rank-local bucket bitmap.
+    the rank-local bucket bitmap.  ``param_range`` is the half-open element
+    range of this shard inside its full Megatron parameter (from the
+    distributed optimizer param range map); only its length is validated to
+    equal ``optimizer_shard.numel()``.
     """
 
     shard_id: int
@@ -57,6 +60,12 @@ class DeltaBitmapTracker:
     inside ``ChunkedOptimizerStateOffloader``).  Chunk offload swaps
     ``optimizer.param_groups`` around ``optimizer.step()``; the hooks therefore
     only consider the parameters present in the current ``param_groups``.
+
+    All buckets share one packed rank-local bitmap (``rank_bitmap``).  Bucket
+    starts are aligned to 8-bit byte boundaries and recorded in
+    ``bucket_bit_offsets``; a bit at ``local_bit`` inside a bucket lives at
+    bit ``rank_bit_offset(bucket_id, local_bit)`` of ``rank_bitmap``.  The
+    per-bucket accessors return views into that single bitmap.
     """
 
     def __init__(
@@ -101,15 +110,24 @@ class DeltaBitmapTracker:
                     f"{self.bucket_bit_lengths[entry.bucket_id]}"
                 )
 
+        for bucket_id, bit_length in self.bucket_bit_lengths.items():
+            if bit_length < 0:
+                raise ValueError(
+                    f"bucket {bucket_id} bit length must be non-negative, got {bit_length}"
+                )
         self._device = (
             self.entries[0].optimizer_shard.device
             if self.entries
             else torch.device("cpu")
         )
-        self._bucket_bitmaps: dict[int, torch.Tensor] = {
-            bucket_id: bitmap.empty_bitmap(bit_length, device=self._device)
-            for bucket_id, bit_length in self.bucket_bit_lengths.items()
-        }
+        self.bucket_bit_offsets: dict[int, int] = {}
+        cursor = 0
+        for bucket_id in sorted(self.bucket_bit_lengths):
+            cursor = _align8(cursor)
+            self.bucket_bit_offsets[bucket_id] = cursor
+            cursor += self.bucket_bit_lengths[bucket_id]
+        self.rank_bit_length = cursor
+        self._rank_bitmap = bitmap.empty_bitmap(cursor, device=self._device)
         self._step_covered_mask: list[bool] = [False] * len(self.entries)
         self._pending: list[tuple[ShardEntry, int, int]] = []
         self._scratch: Optional[torch.Tensor] = None
@@ -144,10 +162,17 @@ class DeltaBitmapTracker:
                 )
             if entry.gbuf_local_range[0] < 0 or entry.bit_length < 0:
                 raise ValueError(f"invalid gbuf_local_range {entry.gbuf_local_range}")
-            if entry.param_range != (0, shard.numel()):
+            param_start, param_end = entry.param_range
+            if param_start < 0 or param_end < param_start:
                 raise ValueError(
-                    f"shard {entry.shard_id} param_range {entry.param_range} must equal "
-                    f"(0, optimizer shard numel {shard.numel()})"
+                    f"shard {entry.shard_id} has invalid param_range "
+                    f"{entry.param_range}"
+                )
+            if param_end - param_start != shard.numel():
+                raise ValueError(
+                    f"shard {entry.shard_id} param_range {entry.param_range} length "
+                    f"{param_end - param_start} must equal optimizer shard numel "
+                    f"{shard.numel()}"
                 )
             if entry.bit_length != shard.numel():
                 raise ValueError(
@@ -236,7 +261,14 @@ class DeltaBitmapTracker:
                 self._on_budget_exceeded(tuple(selected))
             return
 
-        self._ensure_scratch(total_bytes)
+        scratch_total = 0
+        for entry in selected:
+            scratch_total = _align4(
+                scratch_total
+                + entry.optimizer_shard.numel()
+                * entry.optimizer_shard.element_size()
+            )
+        self._ensure_scratch(scratch_total)
         assert self._scratch is not None
         cursor = 0
         for entry in selected:
@@ -259,7 +291,9 @@ class DeltaBitmapTracker:
             old_view = self._scratch[start : start + nbytes].view(view_dtype)
             new_view = _raw_bytes(shard).view(view_dtype)
             numel = shard.numel()
-            dst = self._bucket_bitmaps[entry.bucket_id]
+            base_offset = self.rank_bit_offset(
+                entry.bucket_id, entry.gbuf_local_range[0]
+            )
             for tile_start in range(0, numel, self.comparison_tile_bits):
                 tile_length = min(self.comparison_tile_bits, numel - tile_start)
                 changed = (
@@ -267,8 +301,8 @@ class DeltaBitmapTracker:
                     != new_view[tile_start : tile_start + tile_length]
                 )
                 bitmap.or_bool_mask(
-                    dst,
-                    entry.gbuf_local_range[0] + tile_start,
+                    self._rank_bitmap,
+                    base_offset + tile_start,
                     changed,
                 )
             self._step_covered_mask[self._shard_positions[entry.shard_id]] = True
@@ -304,8 +338,7 @@ class DeltaBitmapTracker:
 
     def commit_round(self) -> None:
         """Clear accumulated bitmaps and sticky per-round state after commit."""
-        for bitmap_tensor in self._bucket_bitmaps.values():
-            bitmap_tensor.zero_()
+        self._rank_bitmap.zero_()
         self._step_covered_mask = [False] * len(self.entries)
         self._pending = []
         self.round_invalidated = False
@@ -314,12 +347,43 @@ class DeltaBitmapTracker:
     # ------------------------------------------------------------------
     # Read-side accessors
     # ------------------------------------------------------------------
+    def _bucket_view(self, bucket_id: int) -> torch.Tensor:
+        if bucket_id not in self.bucket_bit_offsets:
+            raise KeyError(f"unknown bucket_id {bucket_id}")
+        offset = self.bucket_bit_offsets[bucket_id]
+        if offset % 8 != 0:
+            raise AssertionError("bucket offsets must be byte aligned")
+        start_byte = offset // 8
+        num_bytes = bitmap.packed_bytes(self.bucket_bit_lengths[bucket_id])
+        return self._rank_bitmap[start_byte : start_byte + num_bytes]
+
+    @property
+    def rank_bitmap(self) -> torch.Tensor:
+        """Single packed bitmap covering all buckets for this rank."""
+        return self._rank_bitmap
+
+    def rank_bit_offset(self, bucket_id: int, local_bit: int) -> int:
+        """Convert a bucket-local bit index to the rank-local bitmap bit index."""
+        if bucket_id not in self.bucket_bit_offsets:
+            raise KeyError(f"unknown bucket_id {bucket_id}")
+        if local_bit < 0 or local_bit > self.bucket_bit_lengths[bucket_id]:
+            raise ValueError(
+                f"local bit {local_bit} outside bucket {bucket_id} range "
+                f"[0, {self.bucket_bit_lengths[bucket_id]}]"
+            )
+        return self.bucket_bit_offsets[bucket_id] + local_bit
+
     def local_bitmap(self, bucket_id: int) -> torch.Tensor:
-        return self._bucket_bitmaps[bucket_id]
+        """View of one bucket's packed bits inside ``rank_bitmap``."""
+        return self._bucket_view(bucket_id)
 
     @property
     def bucket_bitmaps(self) -> Mapping[int, torch.Tensor]:
-        return self._bucket_bitmaps
+        """Mapping of bucket_id to views into ``rank_bitmap``."""
+        return {
+            bucket_id: self._bucket_view(bucket_id)
+            for bucket_id in self.bucket_bit_offsets
+        }
 
     @property
     def step_covered_mask(self) -> tuple[bool, ...]:
@@ -327,7 +391,7 @@ class DeltaBitmapTracker:
 
     def bucket_popcount(self, bucket_id: int) -> int:
         return bitmap.popcount(
-            self._bucket_bitmaps[bucket_id], self.bucket_bit_lengths[bucket_id]
+            self._bucket_view(bucket_id), self.bucket_bit_lengths[bucket_id]
         )
 
 
@@ -340,3 +404,7 @@ def _raw_bytes(param: torch.Tensor) -> torch.Tensor:
 
 def _align4(value: int) -> int:
     return (value + 3) & ~3
+
+
+def _align8(value: int) -> int:
+    return (value + 7) & ~7

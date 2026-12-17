@@ -210,3 +210,35 @@ def test_all_reduce_decision_inputs_respects_requested_device(monkeypatch):
         device=torch.device("cpu"),
     )
     assert captured["device"] == torch.device("cpu")
+
+
+@pytest.mark.parametrize("chunk_bytes", [1, 7, 16, 64])
+def test_popcount_ranges_chunked_matches_scalar_across_chunk_boundaries(
+    monkeypatch, chunk_bytes
+):
+    monkeypatch.setattr(bitmap, "_POPCOUNT_CHUNK_BYTES", chunk_bytes)
+    gen = torch.Generator().manual_seed(19 + chunk_bytes)
+    num_bytes = 257
+    packed = torch.randint(0, 256, (num_bytes,), generator=gen, dtype=torch.uint8)
+    limit = num_bytes * 8
+    count = 120
+    starts = torch.randint(0, limit, (count,), generator=gen, dtype=torch.int64)
+    lengths = (
+        torch.rand(count, generator=gen) * (limit - starts + 1)
+    ).long()
+    # Force intervals that cross single or multiple chunk boundaries and cover
+    # the whole bitmap.
+    starts[0], lengths[0] = 0, limit
+    starts[1], lengths[1] = chunk_bytes * 8 - 3, chunk_bytes * 8 + 11
+    starts[2], lengths[2] = chunk_bytes * 8, chunk_bytes * 8 * 2
+    starts = starts.clamp(max=limit - 1)
+    lengths = lengths.clamp(max=limit - starts)
+    got = bitmap.popcount_ranges(packed, starts, lengths)
+    expected = torch.tensor(
+        [
+            bitmap.popcount_range(packed, int(s), int(l))
+            for s, l in zip(starts.tolist(), lengths.tolist())
+        ],
+        dtype=torch.int64,
+    )
+    assert torch.equal(got, expected)
