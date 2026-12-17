@@ -431,14 +431,24 @@ def _process_window_boxes(
                         box.tensor_id,
                         bitmap.popcount_device(packed, piece_bits),
                     )
-                    values = bitmap.unpack_bools(packed, piece_bits)
-                    sink.write_box(
-                        box.tensor_id,
-                        piece.hf_bit_offset,
-                        piece.dims,
-                        piece.hf_strides,
-                        values,
-                    )
+                    if hasattr(sink, "write_packed_box"):
+                        sink.write_packed_box(
+                            box.tensor_id,
+                            piece.hf_bit_offset,
+                            piece.dims,
+                            piece.hf_strides,
+                            packed,
+                            piece_bits,
+                        )
+                    else:
+                        values = bitmap.unpack_bools(packed, piece_bits)
+                        sink.write_box(
+                            box.tensor_id,
+                            piece.hf_bit_offset,
+                            piece.dims,
+                            piece.hf_strides,
+                            values,
+                        )
                 piece_offset += piece_bits
             done += chunk
         cursor += box_bits

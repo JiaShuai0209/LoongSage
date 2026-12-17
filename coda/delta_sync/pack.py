@@ -19,7 +19,7 @@ from typing import Iterable, Optional
 import torch
 import torch.distributed as dist
 
-from coda.delta_sync import bitmap
+from coda.delta_sync import bitmap, kernels
 from coda.delta_sync.contribution import ContributionTable
 from coda.delta_sync.plan import Plan, PlanMismatchError
 from coda.delta_sync.reorder import (
@@ -44,9 +44,9 @@ logger = logging.getLogger(__name__)
 class StreamingBitmapSink:
     """Production single-tensor streaming sink for reordered HF bitmaps.
 
-    Only one tensor's HF mask is resident at a time.  The sink writes strided
-    boxes through ``as_strided`` and packs/releases the bitmap when the tensor
-    is complete; it never keeps a whole-model bitmap.
+    Only one tensor's packed HF bitmap (ceil(numel / 8) bytes) is resident at a
+    time; boxes are scattered directly into packed bits and released when the
+    tensor is complete.  It never materializes a dense bool mask.
     """
 
     def __init__(
@@ -55,7 +55,8 @@ class StreamingBitmapSink:
         self.table = table
         self.device = device or torch.device("cpu")
         self._active_tensor_id: Optional[int] = None
-        self._mask: Optional[torch.Tensor] = None
+        self._bitmap: Optional[torch.Tensor] = None
+        self._bitmap_storage: Optional[torch.Tensor] = None
         self._written_bits = 0
         self.peak_resident_bitmap_bits = 0
         self.peak_resident_bitmap_bytes = 0
@@ -72,38 +73,35 @@ class StreamingBitmapSink:
             )
         spec = self.table.tensor(tensor_id)
         self._active_tensor_id = tensor_id
-        self._mask = torch.zeros(
-            spec.numel, dtype=torch.bool, device=self.device
+        nbytes = bitmap.packed_bytes(spec.numel)
+        aligned = kernels.aligned_bitmap_bytes(spec.numel)
+        self._bitmap_storage = torch.zeros(
+            aligned, dtype=torch.uint8, device=self.device
         )
+        self._bitmap = self._bitmap_storage[:nbytes]
         self._written_bits = 0
         self.peak_resident_bitmap_bits = max(
-            self.peak_resident_bitmap_bits, spec.numel
+            self.peak_resident_bitmap_bits, nbytes * 8
         )
         self.peak_resident_bitmap_bytes = max(
-            self.peak_resident_bitmap_bytes, spec.numel
+            self.peak_resident_bitmap_bytes, nbytes
         )
 
-    def write_box(
+    def _write_box_bits(
         self,
         tensor_id: int,
         hf_bit_offset: int,
         dims: tuple[int, ...],
         hf_strides: tuple[int, ...],
-        values: torch.Tensor,
+        packed_bits: torch.Tensor,
+        bit_length: int,
     ) -> None:
-        if tensor_id != self._active_tensor_id or self._mask is None:
+        if tensor_id != self._active_tensor_id or self._bitmap is None:
             raise RuntimeError(
                 f"write_box for tensor {tensor_id} while active tensor is "
                 f"{self._active_tensor_id}"
             )
         spec = self.table.tensor(tensor_id)
-        bit_length = 1
-        for dim in dims:
-            bit_length *= dim
-        if values.numel() != bit_length:
-            raise ValueError(
-                f"box has {bit_length} bits, got {values.numel()} values"
-            )
         if bit_length == 0:
             return
         max_offset = hf_bit_offset + sum(
@@ -114,21 +112,54 @@ class StreamingBitmapSink:
                 f"box range [{hf_bit_offset}, {max_offset}] outside tensor "
                 f"{spec.hf_name!r} of {spec.numel} elements"
             )
-        view = torch.as_strided(
-            self._mask,
-            size=tuple(dims),
-            stride=tuple(hf_strides),
-            storage_offset=hf_bit_offset,
-        )
-        view.copy_(
-            values.to(device=self._mask.device, dtype=torch.bool).reshape(
-                tuple(dims)
-            )
+        kernels.scatter_box_bits(
+            self._bitmap,
+            hf_bit_offset,
+            tuple(dims),
+            tuple(hf_strides),
+            packed_bits,
+            bit_length,
+            bitmap_storage=self._bitmap_storage,
         )
         self._written_bits += bit_length
 
+    def write_packed_box(
+        self,
+        tensor_id: int,
+        hf_bit_offset: int,
+        dims: tuple[int, ...],
+        hf_strides: tuple[int, ...],
+        packed_bits: torch.Tensor,
+        bit_length: int,
+    ) -> None:
+        """Write a box already packed as LSB-first bytes."""
+        self._write_box_bits(
+            tensor_id, hf_bit_offset, dims, hf_strides, packed_bits, bit_length
+        )
+
+    def write_box(
+        self,
+        tensor_id: int,
+        hf_bit_offset: int,
+        dims: tuple[int, ...],
+        hf_strides: tuple[int, ...],
+        values: torch.Tensor,
+    ) -> None:
+        """Backward-compatible helper accepting dense bool values."""
+        if values.dtype is torch.bool:
+            bit_length = int(values.numel())
+            packed = bitmap.pack_bools(values.reshape(-1).to(self.device))
+        else:
+            bit_length = 1
+            for dim in dims:
+                bit_length *= int(dim)
+            packed = values
+        self._write_box_bits(
+            tensor_id, hf_bit_offset, dims, hf_strides, packed, bit_length
+        )
+
     def take_packed(self, tensor_id: int) -> torch.Tensor:
-        if tensor_id != self._active_tensor_id or self._mask is None:
+        if tensor_id != self._active_tensor_id or self._bitmap is None:
             raise RuntimeError(
                 f"take_packed for tensor {tensor_id} while active tensor is "
                 f"{self._active_tensor_id}"
@@ -139,9 +170,10 @@ class StreamingBitmapSink:
                 f"tensor {tensor_id} bitmap incomplete: wrote "
                 f"{self._written_bits} of {spec.numel} bits"
             )
-        packed = bitmap.pack_bools(self._mask)
+        packed = self._bitmap
         self._active_tensor_id = None
-        self._mask = None
+        self._bitmap = None
+        self._bitmap_storage = None
         self._written_bits = 0
         return packed
 
@@ -253,11 +285,12 @@ class StreamingBitmapSource:
                 f"expected tensor {expected_id}, got {tensor_id}"
             )
         spec = self.table.tensor(tensor_id)
+        packed_bytes = bitmap.packed_bytes(spec.numel)
         self.max_tensor_bitmap_bits = max(
-            self.max_tensor_bitmap_bits, spec.numel
+            self.max_tensor_bitmap_bits, packed_bytes * 8
         )
         self.max_tensor_bitmap_bytes = max(
-            self.max_tensor_bitmap_bytes, spec.numel
+            self.max_tensor_bitmap_bytes, packed_bytes
         )
         if self._sink is not None:
             self._sink.begin_tensor(tensor_id)
@@ -273,11 +306,12 @@ class StreamingBitmapSource:
             )
             if self._sink is not None:
                 self.peak_resident_bitmap_bits = max(
-                    self.peak_resident_bitmap_bits, spec.numel + window_bits
+                    self.peak_resident_bitmap_bits,
+                    packed_bytes * 8 + window_bits,
                 )
                 self.peak_resident_bitmap_bytes = max(
                     self.peak_resident_bitmap_bytes,
-                    spec.numel + window.payload_bytes(),
+                    packed_bytes + window.payload_bytes(),
                 )
             self._session.process_window(window)
         self._next_index += 1
@@ -371,8 +405,10 @@ def _select_changed_values(
         if mask.device != flat.device:
             mask = mask.to(flat.device)
         prefix = torch.cumsum(mask.to(torch.int64), dim=0) - 1
+        dest_raw = prefix + offset
+        writable = mask & (dest_raw < value_count)
         dest = torch.where(
-            mask, prefix + offset, torch.full_like(prefix, dummy)
+            writable, dest_raw, torch.full_like(prefix, dummy)
         )
         output.scatter_(0, dest, flat[pos : pos + chunk])
     return output[:value_count].view(tensor.dtype)
@@ -849,6 +885,7 @@ class StreamingWeightPacker:
         pack_seconds = 0.0
         stats = PackStats()
         round_started = False
+        mismatch_flag: Optional[torch.Tensor] = None
         try:
             if self.control is not None:
                 self.sender.broadcast_round_control(self.control)
@@ -916,39 +953,44 @@ class StreamingWeightPacker:
                         f"tensor {tensor_id} bitmap has {packed_bitmap.numel()} bytes "
                         f"of dtype {packed_bitmap.dtype}, expected {expected_bytes} uint8 bytes"
                     )
-                observed, tail_ok = bitmap.popcount_and_tail_ok(
+                expected = int(self.plan.changed_counts[tensor_id])
+                observed_device = bitmap.popcount_device(packed_bitmap, spec.numel)
+                tail_bad_device = bitmap.tail_is_zero_device(
                     packed_bitmap, spec.numel
                 )
-                if not tail_ok:
-                    raise PlanMismatchError(
-                        f"tensor {tensor_id} bitmap has non-zero tail padding bits"
-                    )
-                expected = self.plan.changed_counts[tensor_id]
-                if observed != expected:
-                    raise PlanMismatchError(
-                        f"tensor {tensor_id} Pass 2 popcount {observed} != plan {expected}"
-                    )
+                count_bad = (observed_device != expected).to(torch.int64)
+                tensor_bad = count_bad + tail_bad_device
+                if mismatch_flag is None:
+                    mismatch_flag = tensor_bad
+                else:
+                    mismatch_flag = mismatch_flag + tensor_bad
                 pack_start = time.perf_counter()
-                values = _select_changed_values(
-                    tensor, packed_bitmap, spec.numel, observed
-                )
-                pack_seconds += time.perf_counter() - pack_start
-                if values.numel() != observed:
-                    raise PlanMismatchError(
-                        f"tensor {tensor_id} selected {values.numel()} values for "
-                        f"{observed} changed bits"
+                direct_send = getattr(self.sender, "send_delta_inplace", None)
+                if callable(direct_send):
+                    direct_send(
+                        tensor_id=tensor_id,
+                        name=name,
+                        tensor=tensor,
+                        packed_bitmap=packed_bitmap,
+                        value_count=expected,
                     )
+                else:
+                    values = _select_changed_values(
+                        tensor, packed_bitmap, spec.numel, expected
+                    )
+                    self.sender.send_delta(
+                        tensor_id=tensor_id,
+                        name=name,
+                        tensor=tensor,
+                        packed_bitmap=packed_bitmap,
+                        values=values,
+                    )
+                    del values
+                pack_seconds += time.perf_counter() - pack_start
                 stats.delta_tensors += 1
                 stats.delta_bitmap_bytes += packed_bitmap.numel()
-                stats.delta_value_bytes += values.numel() * values.element_size()
-                self.sender.send_delta(
-                    tensor_id=tensor_id,
-                    name=name,
-                    tensor=tensor,
-                    packed_bitmap=packed_bitmap,
-                    values=values,
-                )
-                del values, packed_bitmap
+                stats.delta_value_bytes += expected * tensor.element_size()
+                del packed_bitmap
             if position != len(specs):
                 missing = [spec.hf_name for spec in specs[position:]]
                 raise PlanMismatchError(
@@ -960,6 +1002,13 @@ class StreamingWeightPacker:
                 getattr(self.source, "gather_seconds", 0.0)
             )
             self.segment_seconds["delta_pack"] = pack_seconds
+            # Validate accumulated device-side mismatch flags with one host read
+            # before emitting the end frame; a mismatch aborts the round so the
+            # receiver never commits.
+            if mismatch_flag is not None and int(mismatch_flag.item()) != 0:
+                raise PlanMismatchError(
+                    "popcount mismatch or non-zero bitmap tail padding before end frame"
+                )
             # Every sender rank ends its local round; only the broadcast
             # source's channel send_end emits a wire end frame.
             self.sender.send_end()

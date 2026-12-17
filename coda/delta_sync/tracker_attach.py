@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -94,6 +95,81 @@ class TrackerInitResult:
     detail: str = ""
 
 
+def _optional_config(obj: Any, path: str) -> Any:
+    current = obj
+    for part in path.split("."):
+        if isinstance(current, dict):
+            if part not in current:
+                return None
+            current = current[part]
+        else:
+            if not hasattr(current, part):
+                return None
+            current = getattr(current, part)
+    return current
+
+
+def _offload_chunk_bf16_bytes(optimizer: Any) -> int:
+    """Largest sum of optimizer parameter shard bytes inside one offload chunk.
+
+    Megatron's ``optimizer_state_offload_chunk_size_mb`` soft limit counts
+    *optimizer tensor state* bytes per chunk (per parameter:
+    ``numel * sum(state_dtypes.itemsize)`` plus optimizer-owned master bytes),
+    not model/parameter bytes.  The live loader therefore reports the exact
+    parameter-shard bytes per chunk; when only the config exists we convert the
+    target with the F32 Adam schema (two F32 moments + F32 master = 12 bytes per
+    element) against BF16 parameter shards (2 bytes per element), i.e. /6.
+    """
+    best = 0
+    for dist_opt in _iter_distributed_optimizers(optimizer):
+        candidates = [
+            getattr(dist_opt, "_optimizer_state_offloader", None),
+            getattr(getattr(dist_opt, "optimizer", None), "_optimizer_state_offloader", None),
+        ]
+        for offloader in candidates:
+            chunks = getattr(offloader, "chunks", None) if offloader is not None else None
+            try:
+                chunks = tuple(chunks or ())
+            except TypeError:
+                chunks = ()
+            for chunk in chunks:
+                params = getattr(chunk, "params", ())
+                total = sum(
+                    int(param.numel()) * int(param.element_size())
+                    for param in params
+                    if isinstance(param, torch.Tensor)
+                )
+                best = max(best, total)
+    return best
+
+
+def default_snapshot_budget_bytes(config: Any, optimizer: Any) -> Optional[int]:
+    """Resolve the tracker pre-step snapshot budget in bytes.
+
+    Order: explicit ``transfer_mesh.delta_sync.snapshot_budget_mb`` (0 means
+    auto) -> largest BF16 parameter-shard bytes in one live offload chunk ->
+    configured chunk target converted with the F32 Adam state schema.
+    """
+    raw_override = _optional_config(config, "transfer_mesh.delta_sync.snapshot_budget_mb")
+    if raw_override is not None:
+        mb = float(raw_override)
+        if not math.isfinite(mb) or mb < 0:
+            raise ValueError(
+                "transfer_mesh.delta_sync.snapshot_budget_mb must be finite and >= 0"
+            )
+        if mb > 0:
+            return int(mb * 1024 * 1024)
+    live = _offload_chunk_bf16_bytes(optimizer)
+    if live > 0:
+        return live
+    chunk_mb = _optional_config(config, "megatron.optimizer.optimizer_state_offload_chunk_size_mb")
+    if chunk_mb is not None:
+        value = float(chunk_mb)
+        if value > 0:
+            return int(value * 1024 * 1024) * 2 // 12
+    return None
+
+
 def initialize_delta_tracker(
     config: Any,
     optimizer: Any,
@@ -113,9 +189,14 @@ def initialize_delta_tracker(
         return TrackerInitResult(
             mode=mode, reason=eligibility.reason, detail=eligibility.detail
         )
-    factory = attached_factory or build_tracker_for_optimizer
     try:
-        attached = factory(optimizer)
+        if attached_factory is None:
+            budget = default_snapshot_budget_bytes(config, optimizer)
+            attached = build_tracker_for_optimizer(
+                optimizer, snapshot_budget_bytes=budget
+            )
+        else:
+            attached = attached_factory(optimizer)
     except (TrackerUnavailable, ValueError, TypeError) as exc:
         return TrackerInitResult(
             mode=mode,
@@ -200,6 +281,7 @@ def build_tracker_for_optimizer(
     *,
     comparison_tile_bits: int = 1 << 20,
     attach: bool = True,
+    snapshot_budget_bytes: Optional[int] = None,
 ) -> AttachedDeltaTracker:
     """Build (and attach) a :class:`DeltaBitmapTracker` on live Megatron optimizers.
 
@@ -297,6 +379,7 @@ def build_tracker_for_optimizer(
         inner_optimizers[0],
         entries,
         bucket_bit_lengths,
+        snapshot_budget_bytes=snapshot_budget_bytes,
         comparison_tile_bits=comparison_tile_bits,
         additional_optimizers=inner_optimizers[1:],
     )

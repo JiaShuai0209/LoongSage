@@ -15,7 +15,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 import torch
 
-from coda.delta_sync import bitmap
+from coda.delta_sync import bitmap, kernels
 
 _VIEW_DTYPE_BY_PARAM_DTYPE = {
     torch.bfloat16: torch.int16,
@@ -156,7 +156,15 @@ class DeltaBitmapTracker:
             self.bucket_bit_offsets[bucket_id] = cursor
             cursor += self.bucket_bit_lengths[bucket_id]
         self.rank_bit_length = cursor
-        self._rank_bitmap = bitmap.empty_bitmap(cursor, device=self._device)
+        # Backing storage is padded to 4 bytes so Triton can atomically OR
+        # 32-bit words while the public bitmap keeps its exact byte length.
+        aligned_bytes = kernels.aligned_bitmap_bytes(cursor)
+        self._rank_bitmap_storage = torch.zeros(
+            aligned_bytes, dtype=torch.uint8, device=self._device
+        )
+        self._rank_bitmap = self._rank_bitmap_storage[
+            : bitmap.packed_bytes(cursor)
+        ]
         self._step_covered_mask: list[bool] = [False] * len(self.entries)
         self._pending: list[tuple[ShardEntry, int, int]] = []
         self._scratch: Optional[torch.Tensor] = None
@@ -368,17 +376,14 @@ class DeltaBitmapTracker:
             base_offset = self.rank_bit_offset(
                 entry.bucket_key, entry.gbuf_local_range[0]
             )
-            for tile_start in range(0, numel, self.comparison_tile_bits):
-                tile_length = min(self.comparison_tile_bits, numel - tile_start)
-                changed = (
-                    old_view[tile_start : tile_start + tile_length]
-                    != new_view[tile_start : tile_start + tile_length]
-                )
-                bitmap.or_bool_mask(
-                    self._rank_bitmap,
-                    base_offset + tile_start,
-                    changed,
-                )
+            kernels.compare_or_bitmap(
+                old_view,
+                new_view,
+                self._rank_bitmap,
+                base_offset,
+                bitmap_storage=self._rank_bitmap_storage,
+                tile_bits=self.comparison_tile_bits,
+            )
             self._step_covered_mask[self._shard_positions[entry.shard_id]] = True
         self._pending = []
 

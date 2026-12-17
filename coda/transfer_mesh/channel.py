@@ -28,6 +28,7 @@ from ._c10d_compat import (
     _get_distributed_c10d_symbols,
     _register_process_group_ranks,
 )
+from coda.delta_sync import kernels
 from coda.delta_sync.types import TensorEncoding
 
 from .protocol import (
@@ -55,6 +56,11 @@ from .protocol import (
 from .topology import RankInfo, Role, partition_receivers, validate_mode_topology
 
 logger = logging.getLogger(__name__)
+
+# Default bucket size.  Mode A keeps one 1 GiB bucket; mode C on CUDA/NCCL
+# splits the same total memory into two half-sized buffers so the compute
+# stream can fill one while the communication stream sends the other.
+DEFAULT_BUCKET_BYTES = 1024 * 1024 * 1024
 
 
 @dataclass
@@ -171,7 +177,7 @@ class TransferMeshChannel:
         rank: int,
         role: Role,
         src_rank: int,
-        buffer_size_bytes: int = 1024 * 1024 * 1024,  # 1GB default
+        buffer_size_bytes: int = DEFAULT_BUCKET_BYTES,
         timeout: float = 300.0,
         gloo_port: int = 29500,
         device: str | torch.device | None = None,
@@ -242,6 +248,11 @@ class TransferMeshChannel:
         self._buffer: torch.Tensor | None = None
         self._buffer_offset: int = 0
         self._pending_specs: list[TensorSpec] = []
+        # Two-buffer sender pipeline (CUDA + NCCL receivers only).
+        self._pipeline_buffers: list[torch.Tensor | None] = [None, None]
+        self._pipeline_active: int = 0
+        self._pipeline_pending: dict[int, tuple[object, torch.cuda.Event]] = {}
+        self._comm_stream: torch.cuda.Stream | None = None
 
         if mode is None:
             self.mode = TransferMode.C if reuse_buffer else TransferMode.A
@@ -480,24 +491,46 @@ class TransferMeshChannel:
         if my_ipc_receivers:
             self._send_ipc(payload, my_ipc_receivers, meta)
 
-        if payload is not None and self._nccl_receivers and self.rank == self.src_rank:
+        was_temporary = self._buffer_is_temporary
+        use_pipeline = (
+            payload is not None
+            and not aborted
+            and not was_temporary
+            and self._pipeline_capable()
+        )
+        if use_pipeline:
+            self._launch_pipeline_send(payload, self._pipeline_active)
+        elif payload is not None and self._nccl_receivers and self.rank == self.src_rank:
             self._send_nccl(payload)
 
         self._byte_stats.metadata_bytes += len(serialized_meta)
         self._byte_stats.frames += 1
         self._bucket_seq += 1
-        was_temporary = self._buffer_is_temporary
         self._pending_specs.clear()
         self._buffer_offset = 0
         self._buffer_is_temporary = False
-        keep_buffer = (
-            self.reuse_buffer
-            and not my_ipc_receivers
-            and not was_temporary
-            and not aborted
-        )
-        if not keep_buffer:
-            self._buffer = None
+        if use_pipeline:
+            # Keep the just-sent buffer alive until its async broadcast finishes
+            # and switch the compute stream to the other slot.
+            self._pipeline_active = 1 - self._pipeline_active
+            self._buffer = self._pipeline_buffers[self._pipeline_active]
+            if self._buffer is not None:
+                self._buffer_offset = 0
+        else:
+            keep_buffer = (
+                self.reuse_buffer
+                and not my_ipc_receivers
+                and not was_temporary
+                and not aborted
+                and not self._pipeline_capable()
+            )
+            if not keep_buffer:
+                self._buffer = None
+            if self._pipeline_capable() and (was_temporary or aborted):
+                # Oversized temporary/aborted path in pipeline mode: leave the
+                # pipeline slots ready for reuse.
+                self._pipeline_buffers = [None, None]
+                self._pipeline_active = 0
         if is_end and not aborted:
             self._round_control = None
             self._bucket_seq = 0
@@ -507,6 +540,8 @@ class TransferMeshChannel:
             self._bucket_seq = 0
             self._round_active = False
             self._dirty = True
+            if self._pipeline_pending:
+                self._wait_all_pipeline()
 
         if self.reuse_buffer:
             if any(self._ipc_assignments.values()) and torch.cuda.is_available():
@@ -613,7 +648,101 @@ class TransferMeshChannel:
         if self._torch_device.type == "cuda":
             torch.cuda.synchronize(self._local_device)
 
+    def _pipeline_capable(self) -> bool:
+        return (
+            self._torch_device.type == "cuda"
+            and self.role is Role.SENDER
+            and self.reuse_buffer
+            and self.rank == self.src_rank
+            and bool(self._nccl_receivers)
+            and not any(self._ipc_assignments.values())
+        )
+
+    def _bucket_limit(self) -> int:
+        """Per-buffer capacity: C pipeline splits the configured total in two."""
+        if self._pipeline_capable():
+            return max(1, self.buffer_size_bytes // 2)
+        return self.buffer_size_bytes
+
+    def _wait_slot(self, slot: int) -> None:
+        pending = self._pipeline_pending.pop(slot, None)
+        if pending is None:
+            return
+        work, event = pending
+        if work is not None:
+            try:
+                work.wait()
+            except Exception:
+                pass
+        event.synchronize()
+
+    def _wait_all_pipeline(self) -> None:
+        for slot in list(self._pipeline_pending):
+            self._wait_slot(slot)
+
+    def _launch_pipeline_send(self, payload: torch.Tensor, slot: int) -> None:
+        if self._comm_stream is None:
+            self._comm_stream = torch.cuda.Stream(device=self._torch_device)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(self._torch_device))
+        self._comm_stream.wait_event(ready)
+        with torch.cuda.stream(self._comm_stream):
+            work = dist.broadcast(
+                payload,
+                src=self.src_rank,
+                group=self._nccl_data_group,
+                async_op=True,
+            )
+            done = torch.cuda.Event()
+            done.record(self._comm_stream)
+        self._pipeline_pending[slot] = (work, done)
+
+    def _ensure_pipeline_buffer_space(self, nbytes: int) -> None:
+        limit = self._bucket_limit()
+        if nbytes > limit:
+            if self._pending_specs:
+                self._flush_bucket()
+            self._wait_all_pipeline()
+            self._buffer = torch.empty(
+                nbytes, dtype=torch.uint8, device=self._torch_device
+            )
+            self._buffer_offset = 0
+            self._buffer_is_temporary = True
+            return
+        slot = self._pipeline_active
+        if slot in self._pipeline_pending:
+            self._wait_slot(slot)
+        if (
+            self._buffer is not None
+            and not self._buffer_is_temporary
+            and self._buffer_offset + nbytes <= limit
+        ):
+            return
+        if self._pending_specs:
+            self._flush_bucket()
+            slot = self._pipeline_active
+            if slot in self._pipeline_pending:
+                self._wait_slot(slot)
+            if (
+                self._buffer is not None
+                and not self._buffer_is_temporary
+                and self._buffer_offset + nbytes <= limit
+            ):
+                return
+        buf = self._pipeline_buffers[slot]
+        if buf is None or buf.numel() != limit:
+            buf = torch.empty(
+                limit, dtype=torch.uint8, device=self._torch_device
+            )
+            self._pipeline_buffers[slot] = buf
+        self._buffer = buf
+        self._buffer_offset = 0
+        self._buffer_is_temporary = False
+
     def _ensure_buffer_space(self, nbytes: int) -> None:
+        if self._pipeline_capable():
+            self._ensure_pipeline_buffer_space(nbytes)
+            return
         if nbytes > self.buffer_size_bytes:
             # Oversized tensor uses a one-off temporary bucket and does not
             # change the normal bucket budget or linger afterward.
@@ -681,7 +810,7 @@ class TransferMeshChannel:
             )
         )
         self._byte_stats.logical_payload_bytes[TensorEncoding.FULL] += tensor_bytes
-        if self._buffer_offset >= self.buffer_size_bytes:
+        if self._buffer_offset >= self._bucket_limit():
             self._flush_bucket()
 
     def send(self, named_tensor: tuple[str, torch.Tensor] | None, flush: bool = False) -> None:
@@ -719,6 +848,117 @@ class TransferMeshChannel:
             )
         self._append_full(name, tensor, tensor_id=tensor_id)
 
+    def reserve_bytes(self, nbytes: int) -> tuple[torch.Tensor, int]:
+        """Reserve ``nbytes`` in the current sender bucket and return its view/offset."""
+        if self.role is not Role.SENDER:
+            raise RuntimeError("Only senders can reserve bucket bytes")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_control is None:
+            raise ProtocolError(
+                "round control must be broadcast before sending v2 tensors"
+            )
+        if self.rank != self.src_rank:
+            raise ProtocolError("only broadcast source may pack v2 tensors")
+        if nbytes < 0:
+            raise ValueError("nbytes must be non-negative")
+        self._ensure_buffer_space(nbytes)
+        assert self._buffer is not None
+        start = self._buffer_offset
+        return self._buffer[start : start + nbytes], start
+
+    def _commit_reserved(
+        self,
+        start: int,
+        nbytes: int,
+        *,
+        tensor_id: int,
+        name: str,
+        tensor: torch.Tensor,
+        packed_bitmap: torch.Tensor,
+        value_count: int,
+    ) -> None:
+        bitmap_bytes = packed_bitmap.numel()
+        self._buffer_offset = start + nbytes
+        bit_length = tensor.numel()
+        self._pending_specs.append(
+            TensorSpec(
+                name=name,
+                shape=tuple(tensor.shape),
+                offset=start,
+                dtype=str(tensor.dtype),
+                tensor_id=tensor_id,
+                encoding=TensorEncoding.DELTA,
+                bit_length=bit_length,
+                value_count=value_count,
+                bitmap_offset=start,
+                value_offset=start + bitmap_bytes,
+            )
+        )
+        self._byte_stats.logical_payload_bytes[TensorEncoding.DELTA] += nbytes
+        if self._buffer_offset >= self._bucket_limit():
+            self._flush_bucket()
+
+    def send_delta_inplace(
+        self,
+        *,
+        tensor_id: int,
+        name: str,
+        tensor: torch.Tensor,
+        packed_bitmap: torch.Tensor,
+        value_count: int,
+    ) -> None:
+        """Write bitmap + selected changed values directly into the bucket."""
+        if self.role is not Role.SENDER:
+            raise RuntimeError("Only senders can call send_delta()")
+        if self._dirty:
+            raise ProtocolError("channel is dirty after an aborted/failed round")
+        if self._round_control is None:
+            raise ProtocolError(
+                "round control must be broadcast before sending v2 tensors"
+            )
+        if self.rank != self.src_rank:
+            raise ProtocolError("only broadcast source may pack v2 tensors")
+        if packed_bitmap.dtype != torch.uint8:
+            raise ValueError("packed_bitmap must be uint8")
+        bit_length = tensor.numel()
+        expected_bitmap_bytes = (bit_length + 7) // 8
+        if packed_bitmap.numel() != expected_bitmap_bytes:
+            raise ValueError(
+                f"packed_bitmap has {packed_bitmap.numel()} bytes, expected "
+                f"{expected_bitmap_bytes} for {bit_length} bits"
+            )
+        if value_count < 0 or value_count > bit_length:
+            raise ValueError(
+                f"value_count {value_count} outside [0, {bit_length}]"
+            )
+        elem_size = tensor.element_size()
+        bitmap_bytes = packed_bitmap.numel()
+        values_bytes = int(value_count) * elem_size
+        total_bytes = bitmap_bytes + values_bytes
+        view, start = self.reserve_bytes(total_bytes)
+        if bitmap_bytes:
+            view[:bitmap_bytes].copy_(
+                packed_bitmap.detach().flatten().contiguous().view(torch.uint8)
+            )
+        if values_bytes:
+            kernels.select_changed_into(
+                tensor,
+                packed_bitmap,
+                bit_length,
+                int(value_count),
+                view[bitmap_bytes:total_bytes],
+            )
+        self._commit_reserved(
+            start,
+            total_bytes,
+            tensor_id=tensor_id,
+            name=name,
+            tensor=tensor,
+            packed_bitmap=packed_bitmap,
+            value_count=int(value_count),
+        )
+
     def send_delta(
         self,
         *,
@@ -726,9 +966,21 @@ class TransferMeshChannel:
         name: str,
         tensor: torch.Tensor,
         packed_bitmap: torch.Tensor,
-        values: torch.Tensor,
+        values: torch.Tensor | None = None,
+        value_count: int | None = None,
     ) -> None:
         """Append one DELTA tensor: packed HF bitmap bytes then changed values."""
+        if values is None:
+            if value_count is None:
+                raise ValueError("send_delta requires values or value_count")
+            self.send_delta_inplace(
+                tensor_id=tensor_id,
+                name=name,
+                tensor=tensor,
+                packed_bitmap=packed_bitmap,
+                value_count=int(value_count),
+            )
+            return
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send_delta()")
         if self._dirty:
@@ -783,7 +1035,7 @@ class TransferMeshChannel:
             )
         )
         self._byte_stats.logical_payload_bytes[TensorEncoding.DELTA] += total_bytes
-        if self._buffer_offset >= self.buffer_size_bytes:
+        if self._buffer_offset >= self._bucket_limit():
             self._flush_bucket()
 
     def send_end(self) -> None:
@@ -800,6 +1052,13 @@ class TransferMeshChannel:
             raise ProtocolError("no active round control to end")
         if self.rank == self.src_rank:
             self._flush_bucket(is_end=True)
+            if self._pipeline_pending:
+                self._wait_all_pipeline()
+            if self._pipeline_capable():
+                self._pipeline_active = 0
+                self._buffer = self._pipeline_buffers[0]
+                self._buffer_offset = 0
+                self._buffer_is_temporary = False
         else:
             self._pending_specs.clear()
             self._buffer_offset = 0
@@ -818,6 +1077,8 @@ class TransferMeshChannel:
         self._abort_reason = str(reason)
         if self.rank == self.src_rank and self._round_active:
             self._flush_bucket(is_end=True, aborted=True)
+            if self._pipeline_pending:
+                self._wait_all_pipeline()
         else:
             self._pending_specs.clear()
             self._buffer_offset = 0
@@ -1188,6 +1449,8 @@ class TransferMeshChannel:
     def close(self) -> None:
         """Clean up resources."""
         logger.info("rank %d closing channel", self.rank)
+        if self._pipeline_pending:
+            self._wait_all_pipeline()
         if self._nccl_data_group is not None:
             dist.destroy_process_group(self._nccl_data_group)
             self._nccl_data_group = None
@@ -1220,7 +1483,7 @@ def create_channel(
     rank: int,
     role: Role,
     src_rank: int,
-    buffer_size_bytes: int = 1024 * 1024 * 1024,
+    buffer_size_bytes: int = DEFAULT_BUCKET_BYTES,
     timeout: float = 300.0,
     gloo_port: int = 29500,
     device: str | torch.device | None = None,
@@ -1303,7 +1566,8 @@ class ChannelMeta:
         If ``True``, close the existing process-local channel and create a
         fresh one.  Defaults to ``False``.
     buffer_size_bytes : int
-        Bucket size threshold in bytes.  Defaults to 1 GiB.
+        Bucket size threshold in bytes.  Defaults to 1 GiB; mode C on
+        CUDA/NCCL splits it into two half-sized sender buffers.
     timeout : float
         Operation timeout in seconds.  Defaults to 300.0.
     gloo_port : int
@@ -1344,7 +1608,7 @@ class ChannelMeta:
     engine_id: int = 0
     rank_base: int | None = None
     recreate: bool = False
-    buffer_size_bytes: int = 1024 * 1024 * 1024  # 1 GiB
+    buffer_size_bytes: int = DEFAULT_BUCKET_BYTES  # 1 GiB total; C pipeline splits into 2*512 MiB
     timeout: float = 300.0
     gloo_port: int = 29500
     local_ip: str | None = None

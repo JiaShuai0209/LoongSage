@@ -251,6 +251,25 @@ def popcount_and_tail_ok(
     return int(summary[0]), bool(int(summary[1]) == 0)
 
 
+def tail_is_zero_device(packed: torch.Tensor, bit_length: int) -> torch.Tensor:
+    """Device scalar flag (0/1) for non-zero unused high bits in the last byte."""
+    if bit_length < 0:
+        raise ValueError(f"tail_is_zero: negative bit_length {bit_length}")
+    if bit_length == 0:
+        return torch.zeros((), dtype=torch.int64, device=packed.device)
+    bytes_needed = packed_bytes(bit_length)
+    if packed.numel() < bytes_needed:
+        raise ValueError(
+            f"tail_is_zero: packed bitmap has {packed.numel()} bytes, "
+            f"need {bytes_needed} for {bit_length} bits"
+        )
+    remainder = bit_length % 8
+    if remainder == 0:
+        return torch.zeros((), dtype=torch.int64, device=packed.device)
+    last = packed[bytes_needed - 1].to(torch.int64)
+    return (((last >> remainder) & 0xFF) != 0).to(torch.int64)
+
+
 def popcount(packed: torch.Tensor, bit_length: int) -> int:
     """Count set bits among the first ``bit_length`` bits of ``packed``."""
     return int(popcount_device(packed, bit_length).item())
