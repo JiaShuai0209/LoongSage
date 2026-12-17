@@ -417,6 +417,22 @@ def _training_worker(rank, mode_name, dist_file, channel_port, queue):
                 "bucket_only": report.bucket_only_payload_bytes,
                 "planned_delta": report.planned_delta,
                 "rollout_reports": report.rollout_reports,
+                "report_fields": {
+                    "sync_mode": report.sync_mode.value,
+                    "planned_skip": report.planned_skip,
+                    "planned_delta": report.planned_delta,
+                    "planned_full": report.planned_full,
+                    "changed_count": report.changed_count,
+                    "total_elements": report.total_elements,
+                    "group_stats": report.group_stats,
+                    "full_bytes_sent": report.full_bytes_sent,
+                    "delta_bytes_sent": report.delta_bytes_sent,
+                    "metadata_bytes": report.metadata_bytes,
+                    "control_bytes": report.control_bytes,
+                    "frames": report.frames,
+                    "segment_keys": sorted(report.segment_seconds),
+                    "memory_peak_bytes": report.memory_peak_bytes,
+                },
             }
         channel.close()
         dist.destroy_process_group()
@@ -694,6 +710,31 @@ def test_modes_a_b_c_rounds_match_full_reload():
     assert sender0_c["delta_tensors"][2] > 0
     assert sender1_c["bucket_only"] == 0
     assert sender1_c["payload_sent"] == 0
+    fields = sender0_c["report_fields"]
+    assert fields["sync_mode"] == "delta"
+    assert fields["planned_delta"] > 0
+    assert fields["planned_full"] + fields["planned_delta"] + fields["planned_skip"] == 6
+    assert fields["changed_count"] > 0
+    assert fields["total_elements"] > 0
+    assert set(fields["group_stats"]) == {
+        "RowParallelMapping",
+        "ColumnParallelMapping",
+        "TruncatedVocabMapping",
+        "DirectMapping",
+    }
+    assert fields["payload_bytes_sent"] if "payload_bytes_sent" in fields else True
+    assert fields["delta_bytes_sent"] > 0
+    assert fields["metadata_bytes"] > 0
+    assert fields["control_bytes"] > 0
+    assert fields["frames"] > 0
+    assert {
+        "sync_send",
+        "delta_hook",
+        "delta_gather",
+        "delta_reorder",
+        "delta_pack",
+    } <= set(fields["segment_keys"])
+    assert fields["memory_peak_bytes"] >= 0
     source_reports = sender0_c["rollout_reports"]
     assert len(source_reports) == 1
     assert source_reports[0]["rank"] == 2

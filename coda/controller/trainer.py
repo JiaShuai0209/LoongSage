@@ -7,6 +7,7 @@ import os
 import logging
 import signal
 import sys
+import time
 import torch
 from enum import Enum
 from omegaconf import DictConfig, OmegaConf
@@ -30,6 +31,7 @@ from coda.controller.weight_sync_commit import (
     WeightSyncSettings,
     collect_with_timeout,
 )
+from coda.delta_sync.metrics import merge_weight_sync_metrics
 from coda.delta_sync.receiver_rules import ReceiverRules, merge_receiver_rules
 from coda.transfer_mesh import ChannelMeta, SyncMode, TransferMode
 from coda.transfer_mesh.protocol import PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION
@@ -368,21 +370,27 @@ class Trainer:
         state = self._weight_sync_state
         if state is None:
             raise RuntimeError("weight sync state is not initialized")
-        last_outcome = None
+        total_start = time.perf_counter()
+        recovery_seconds = 0.0
         while True:
             if (
                 self.config.rollout.use_fault_tolerance
                 and not state.awaiting_recovery
             ):
                 logger.info("[channel_meta] recovering faulty engines ...")
+                t0 = time.perf_counter()
                 self.rollout_manager.recover_faulty_engines()
+                recovery_seconds += time.perf_counter() - t0
             new_engines = self.rollout_manager.num_new_engines > 0
             plan = state.begin_round(
                 target_version=target_version if not state.awaiting_recovery else None,
                 new_engines=new_engines,
                 receiver_rules=self._merged_receiver_rules,
             )
+            t0 = time.perf_counter()
             meta = self._build_channel_meta_for_plan(plan)
+            if plan.recreate:
+                recovery_seconds += time.perf_counter() - t0
             train_refs = self.train_manager.async_update_weights(meta)
             rollout_refs = self.rollout_manager.async_update_weights(
                 meta, weight_version=plan.target_version
@@ -403,10 +411,9 @@ class Trainer:
             )
             if not outcome.success:
                 recovery = state.fail_round(plan, outcome)
-                with time_marker(
-                    "sync_recovery", step=step if step is not None else plan.round_number
-                ):
-                    self._execute_weight_sync_recovery(recovery)
+                t0 = time.perf_counter()
+                self._execute_weight_sync_recovery(recovery)
+                recovery_seconds += time.perf_counter() - t0
                 continue
             commit_refs = self.train_manager.async_commit_weight_version(
                 plan.target_version, plan.attempt_id
@@ -423,6 +430,22 @@ class Trainer:
             self._last_weight_sync_train_values = train_values
             self._last_weight_sync_rollout_values = rollout_values
             self._update_merged_receiver_rules(train_values)
+            total_seconds = time.perf_counter() - total_start
+            steady_seconds = max(total_seconds - recovery_seconds, 0.0)
+            sync_metrics = merge_weight_sync_metrics(
+                train_values,
+                rollout_values,
+                recovery_seconds=recovery_seconds,
+            )
+            sync_metrics["timing/update_weights"] = round(steady_seconds, 4)
+            track_step = step if step is not None else plan.round_number
+            track(sync_metrics, track_step)
+            logger.info(
+                "[step %s] weight sync target=%s metrics=%s",
+                track_step,
+                plan.target_version,
+                sync_metrics,
+            )
             return plan.target_version
 
     async def train_loop(self) -> None:
@@ -552,9 +575,8 @@ class Trainer:
 
     def _sync_weights_after_train(self, step: int, current_weight_version: int) -> int:
         """Bump the weight version and push the new weights to the rollout engines."""
-        with time_marker("update_weights", step=step):
-            target_version = current_weight_version + 1
-            self._sync_weights_to_version(target_version, step=step)
+        target_version = current_weight_version + 1
+        self._sync_weights_to_version(target_version, step=step)
         return target_version
 
     def _compute_teacher(self, splited_batch_refs: list, step: int) -> list:
@@ -577,7 +599,9 @@ class Trainer:
         self.rollout_manager._health_monitoring_pause()
         if self.is_colocated:
             self.rollout_manager.offload_kv()
-        self._sync_weights_to_version(current_weight_version)
+        self._sync_weights_to_version(
+            current_weight_version, step=max(current_weight_version - 1, 0)
+        )
         if self.is_colocated:
             self.rollout_manager.onload_kv()
         self.rollout_manager.health_monitoring_resume()

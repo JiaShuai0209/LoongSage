@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import time
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Mapping, Optional
 
@@ -568,6 +569,8 @@ class WindowReorderSession:
         self._tracker = _TempTracker()
         self._device_counts = _DeviceCounts(device)
         self.counts: dict[int, int] = {}
+        self.transfer_seconds = 0.0
+        self.sink_seconds = 0.0
         self.total_payload_bytes = 0
         self.max_window_bytes = 0
         self.windows = 0
@@ -583,74 +586,90 @@ class WindowReorderSession:
         self.max_window_bytes = max(self.max_window_bytes, window.payload_bytes())
         if self.rank != self.reorder_rank:
             if payload_by_rank.get(self.rank, 0) > 0:
-                send_buffer = _extract_window_buffer(
-                    window.blocks,
-                    self.rank,
-                    self.local_bitmap,
-                    self.tile_bits,
-                    tracker,
-                )
+                transfer_start = time.perf_counter()
                 try:
-                    ops = [
-                        dist.P2POp(
-                            dist.isend,
-                            send_buffer,
-                            peer=_global_peer(self.group, self.reorder_rank),
-                            group=self.group,
-                        )
-                    ]
-                    for request in dist.batch_isend_irecv(ops):
-                        request.wait()
+                    send_buffer = _extract_window_buffer(
+                        window.blocks,
+                        self.rank,
+                        self.local_bitmap,
+                        self.tile_bits,
+                        tracker,
+                    )
+                    try:
+                        ops = [
+                            dist.P2POp(
+                                dist.isend,
+                                send_buffer,
+                                peer=_global_peer(self.group, self.reorder_rank),
+                                group=self.group,
+                            )
+                        ]
+                        for request in dist.batch_isend_irecv(ops):
+                            request.wait()
+                    finally:
+                        tracker.release(send_buffer.numel())
                 finally:
-                    tracker.release(send_buffer.numel())
+                    self.transfer_seconds += time.perf_counter() - transfer_start
             return
 
-        recv_buffers: dict[int, torch.Tensor] = {}
-        ops = []
-        for sender_rank in sorted(payload_by_rank):
-            nbytes = payload_by_rank[sender_rank]
-            if nbytes == 0 or sender_rank == self.rank:
-                continue
-            buffer = torch.zeros(nbytes, dtype=torch.uint8, device=self.device)
-            tracker.acquire(nbytes)
-            recv_buffers[sender_rank] = buffer
-            ops.append(
-                dist.P2POp(
-                    dist.irecv,
-                    buffer,
-                    peer=_global_peer(self.group, sender_rank),
-                    group=self.group,
+        recv_start = time.perf_counter()
+        try:
+            recv_buffers: dict[int, torch.Tensor] = {}
+            ops = []
+            for sender_rank in sorted(payload_by_rank):
+                nbytes = payload_by_rank[sender_rank]
+                if nbytes == 0 or sender_rank == self.rank:
+                    continue
+                buffer = torch.zeros(nbytes, dtype=torch.uint8, device=self.device)
+                tracker.acquire(nbytes)
+                recv_buffers[sender_rank] = buffer
+                ops.append(
+                    dist.P2POp(
+                        dist.irecv,
+                        buffer,
+                        peer=_global_peer(self.group, sender_rank),
+                        group=self.group,
+                    )
                 )
-            )
-        if ops:
-            for request in dist.batch_isend_irecv(ops):
-                request.wait()
-        for sender_rank in sorted(payload_by_rank):
-            nbytes = payload_by_rank[sender_rank]
-            if nbytes == 0:
-                continue
-            if sender_rank == self.rank:
-                buffer = _extract_window_buffer(
+            if ops:
+                for request in dist.batch_isend_irecv(ops):
+                    request.wait()
+            local_buffers: dict[int, torch.Tensor] = {}
+            if payload_by_rank.get(self.rank, 0) > 0:
+                local_buffers[self.rank] = _extract_window_buffer(
                     window.blocks,
                     self.rank,
                     self.local_bitmap,
                     self.tile_bits,
                     tracker,
                 )
-            else:
-                buffer = recv_buffers[sender_rank]
-            try:
-                _process_window_boxes(
-                    window,
-                    sender_rank,
-                    buffer,
-                    self.sink,
-                    self.tile_bits,
-                    tracker,
-                    self._device_counts,
+        finally:
+            self.transfer_seconds += time.perf_counter() - recv_start
+        sink_start = time.perf_counter()
+        try:
+            for sender_rank in sorted(payload_by_rank):
+                nbytes = payload_by_rank[sender_rank]
+                if nbytes == 0:
+                    continue
+                buffer = (
+                    local_buffers[sender_rank]
+                    if sender_rank == self.rank
+                    else recv_buffers[sender_rank]
                 )
-            finally:
-                tracker.release(buffer.numel())
+                try:
+                    _process_window_boxes(
+                        window,
+                        sender_rank,
+                        buffer,
+                        self.sink,
+                        self.tile_bits,
+                        tracker,
+                        self._device_counts,
+                    )
+                finally:
+                    tracker.release(buffer.numel())
+        finally:
+            self.sink_seconds += time.perf_counter() - sink_start
 
     def finish(self) -> Optional[tuple[dict[int, int], ReorderStats]]:
         if not self._finished:

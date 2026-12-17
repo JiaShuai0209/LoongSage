@@ -297,6 +297,7 @@ class SglangEngine(RolloutWorker):
         # marker is cleared afterwards so the next version flushes exactly once.
         if not self._cache_flushed:
             self._flush_cache()
+        recv_start = time.perf_counter()
         # selector="target": the draft runner would call the loader again and wait for a
         # second stream the trainer never sends.
         try:
@@ -305,11 +306,13 @@ class SglangEngine(RolloutWorker):
             )
         except Exception as exc:
             result_payload["message"] = f"begin_weight_update failed: {type(exc).__name__}: {exc}"
+            result_payload["recv_apply_seconds"] = time.perf_counter() - recv_start
             return result_payload
         if isinstance(begin_result, dict) and not bool(begin_result.get("success", True)):
             result_payload["message"] = (
                 f"begin_weight_update failed: {begin_result.get('message', '')}"
             )
+            result_payload["recv_apply_seconds"] = time.perf_counter() - recv_start
             return result_payload
 
         update_result = None
@@ -336,6 +339,7 @@ class SglangEngine(RolloutWorker):
         except Exception as exc:
             end_exc = exc
         self._cache_flushed = False
+        recv_elapsed = time.perf_counter() - recv_start
         if end_exc is not None:
             # Never swallow an end_weight_update failure.
             raise end_exc
@@ -362,6 +366,7 @@ class SglangEngine(RolloutWorker):
                 "success": bool(update_ok and end_ok),
                 "update_message": update_message,
                 "end_message": end_message,
+                "recv_apply_seconds": recv_elapsed,
                 "message": "; ".join(
                     part
                     for part in (

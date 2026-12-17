@@ -1800,10 +1800,11 @@ def run_legacy_full_round(
 
         timer.run("sync_send", send_all)
         report.planned_full = len(names)
+        report.segment_seconds = dict(timer.segments)
+        report.segment_seconds.setdefault("delta_hook", 0.0)
         _fill_channel_stats(
             report, channel, is_broadcast_source=is_broadcast_source
         )
-        report.segment_seconds = timer.segments
         report.memory_peak_bytes = _peak_memory_bytes()
         return report, names
     except Exception as exc:  # noqa: BLE001 - reported to controller
@@ -1893,6 +1894,11 @@ def run_packed_round(
             stats = packer.run(export_stream())
 
         timer.run("sync_send", run_pack)
+        report.segment_seconds.update(packer.segment_seconds)
+        if tracker is not None and hasattr(tracker, "consume_hook_seconds"):
+            report.segment_seconds["delta_hook"] = tracker.consume_hook_seconds()
+        else:
+            report.segment_seconds.setdefault("delta_hook", 0.0)
         reports = []
         if hasattr(channel, "exchange_rollout_reports"):
             reports = channel.exchange_rollout_reports(None)
@@ -1919,13 +1925,13 @@ def run_packed_round(
         _fill_channel_stats(
             report, channel, is_broadcast_source=is_broadcast_source
         )
-        report.segment_seconds = timer.segments
+        report.segment_seconds.update(timer.segments)
         report.memory_peak_bytes = _peak_memory_bytes()
         return report, stats, names
     except Exception as exc:  # noqa: BLE001 - reported to controller
         report.success = False
         report.error = f"{type(exc).__name__}: {exc}"
-        report.segment_seconds = timer.segments
+        report.segment_seconds.update(timer.segments)
         report.memory_peak_bytes = _peak_memory_bytes()
         try:
             _fill_channel_stats(

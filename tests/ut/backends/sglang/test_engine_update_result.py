@@ -107,6 +107,8 @@ def test_engine_returns_structured_success_after_update_and_end():
     assert result["target_version"] == 9
     assert result["engine_id"] == 0
     assert result["rank_base"] == 0
+    assert isinstance(result["recv_apply_seconds"], float)
+    assert result["recv_apply_seconds"] >= 0.0
 
 
 @pytest.mark.parametrize(

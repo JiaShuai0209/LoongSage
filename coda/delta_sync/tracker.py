@@ -9,6 +9,7 @@ dtype component is implicit in the tracked shards.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -166,6 +167,9 @@ class DeltaBitmapTracker:
         self.fallback_shard_ids: set[int] = set()
         self._pending_commit: Optional[tuple[int, int]] = None
         self._ever_bound_commit = False
+        self._hook_cpu_seconds = 0.0
+        self._hook_event_pairs: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        self._hook_timer_token = None
 
     # ------------------------------------------------------------------
     # Validation and hook registration
@@ -269,8 +273,37 @@ class DeltaBitmapTracker:
                 f"optimizer shard device {shard.device} changed from {self._device}"
             )
 
+    def _hook_timer_begin(self):
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+            return ("cuda", start)
+        return ("cpu", time.perf_counter())
+
+    def _hook_timer_end(self, token) -> None:
+        if token is None:
+            return
+        if token[0] == "cuda":
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self._hook_event_pairs.append((token[1], end))
+        else:
+            self._hook_cpu_seconds += time.perf_counter() - token[1]
+
+    def consume_hook_seconds(self) -> float:
+        """Return and reset accumulated optimizer-hook timing since last call."""
+        total = self._hook_cpu_seconds
+        self._hook_cpu_seconds = 0.0
+        if self._hook_event_pairs:
+            for start, end in self._hook_event_pairs:
+                end.synchronize()
+                total += start.elapsed_time(end) / 1000.0
+            self._hook_event_pairs.clear()
+        return float(total)
+
     def _step_pre_hook(self, optimizer, args, kwargs) -> None:
         del args, kwargs
+        self._hook_timer_token = self._hook_timer_begin()
         selected = self._selected_entries(optimizer)
         self._pending = []
         if not selected:
@@ -314,6 +347,14 @@ class DeltaBitmapTracker:
 
     def _step_post_hook(self, optimizer, args, kwargs) -> None:
         del optimizer, args, kwargs
+        try:
+            self._step_post_hook_body()
+        finally:
+            token = self._hook_timer_token
+            self._hook_timer_token = None
+            self._hook_timer_end(token)
+
+    def _step_post_hook_body(self) -> None:
         if not self._pending:
             return
         assert self._scratch is not None

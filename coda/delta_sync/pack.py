@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional
 
@@ -283,6 +284,14 @@ class StreamingBitmapSource:
         if self._sink is None:
             return None
         return self._sink.take_packed(tensor_id)
+
+    @property
+    def gather_seconds(self) -> float:
+        return float(getattr(self._session, "transfer_seconds", 0.0))
+
+    @property
+    def reorder_seconds(self) -> float:
+        return float(getattr(self._session, "sink_seconds", 0.0))
 
     def finish(self):
         """Finish all windows and return the reorder stats on reorder rank."""
@@ -787,6 +796,7 @@ class StreamingWeightPacker:
         self.broadcast_source = broadcast_source
         self.control = control
         self.decision: Optional[RoundDecision] = None
+        self.segment_seconds: dict[str, float] = {}
         self._name_to_id = {spec.hf_name: spec.tensor_id for spec in table.tensors}
 
     def _admit_round(self) -> RoundDecision:
@@ -832,7 +842,11 @@ class StreamingWeightPacker:
         return agreed
 
     def run(self, exported_weights: Iterable[tuple[str, torch.Tensor]]) -> PackStats:
+        self.segment_seconds = {}
+        admit_start = time.perf_counter()
         self._admit_round()
+        self.segment_seconds["delta_decision"] = time.perf_counter() - admit_start
+        pack_seconds = 0.0
         stats = PackStats()
         round_started = False
         try:
@@ -881,7 +895,12 @@ class StreamingWeightPacker:
                     raise PlanMismatchError(
                         f"unsupported plan encoding {encoding!r} for tensor {tensor_id}"
                     )
+                reorder_start = time.perf_counter()
                 packed_bitmap = self.source.bitmap_for(tensor_id)
+                self.segment_seconds["delta_reorder"] = (
+                    self.segment_seconds.get("delta_reorder", 0.0)
+                    + (time.perf_counter() - reorder_start)
+                )
                 if not self.broadcast_source:
                     continue
                 if packed_bitmap is None:
@@ -909,9 +928,11 @@ class StreamingWeightPacker:
                     raise PlanMismatchError(
                         f"tensor {tensor_id} Pass 2 popcount {observed} != plan {expected}"
                     )
+                pack_start = time.perf_counter()
                 values = _select_changed_values(
                     tensor, packed_bitmap, spec.numel, observed
                 )
+                pack_seconds += time.perf_counter() - pack_start
                 if values.numel() != observed:
                     raise PlanMismatchError(
                         f"tensor {tensor_id} selected {values.numel()} values for "
@@ -935,6 +956,10 @@ class StreamingWeightPacker:
                     f"missing {missing}"
                 )
             self.source.finish()
+            self.segment_seconds["delta_gather"] = float(
+                getattr(self.source, "gather_seconds", 0.0)
+            )
+            self.segment_seconds["delta_pack"] = pack_seconds
             # Every sender rank ends its local round; only the broadcast
             # source's channel send_end emits a wire end frame.
             self.sender.send_end()

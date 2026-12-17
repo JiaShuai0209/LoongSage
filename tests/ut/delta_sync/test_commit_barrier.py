@@ -67,6 +67,8 @@ def test_stale_or_duplicate_commit_never_clears_current_or_next_round():
     optimizer, tracker, param = _make_tracker(numel=8)
     _step_change(tracker, optimizer, param, 1)
     assert tracker.bucket_popcount((0, 0)) == 1
+    assert tracker.consume_hook_seconds() >= 0.0
+    assert tracker.consume_hook_seconds() == 0.0
 
     tracker.prepare_round(2, 5)
     # wrong target/attempt does not clear and keeps pending identity
