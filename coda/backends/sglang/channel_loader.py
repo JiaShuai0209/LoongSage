@@ -33,6 +33,7 @@ from coda.transfer_mesh.protocol import (
     ProtocolError,
     ProtocolVersionError,
     SyncMode,
+    TransferMode,
     str_to_dtype,
 )
 
@@ -101,8 +102,11 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> None:
     """Full round: baseline raw path or v2 control+recording+validated stream."""
     from coda.backends.sglang.direct_write import record_full_load
 
-    if not getattr(meta, "delta_enabled", False):
-        # A path: legacy full load only; no recording and no control frame.
+    if (
+        not getattr(meta, "delta_enabled", False)
+        or getattr(meta, "mode", TransferMode.A) is TransferMode.B
+    ):
+        # A/B baseline path: legacy full load only; no recording and no control frame.
         model.load_weights(channel.get_iterator())
         return
     if meta.protocol_version < PROTOCOL_VERSION:
@@ -233,7 +237,7 @@ def load_from_channel(model: torch.nn.Module, named_tensors: Iterable[tuple[str,
     meta = dataclasses.replace(meta, local_ip=get_local_ip_auto())
     try:
         channel = create_receiver_channel(meta)
-        if not meta.delta_enabled:
+        if not meta.delta_enabled or meta.mode is TransferMode.B:
             # A/B baseline path is byte-for-byte the legacy loader.
             model.load_weights(channel.get_iterator())
             return None

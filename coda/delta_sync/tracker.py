@@ -92,8 +92,10 @@ class DeltaBitmapTracker:
         snapshot_budget_bytes: Optional[int] = None,
         on_budget_exceeded: Optional[Callable[[tuple[ShardEntry, ...]], None]] = None,
         comparison_tile_bits: int = 1 << 20,
+        additional_optimizers: Sequence[torch.optim.Optimizer] = (),
     ) -> None:
         self.optimizer = optimizer
+        self.optimizers = (optimizer, *tuple(additional_optimizers))
         self.entries = tuple(entries)
         if snapshot_budget_bytes is not None and snapshot_budget_bytes < 0:
             raise ValueError("snapshot_budget_bytes must be non-negative")
@@ -220,12 +222,13 @@ class DeltaBitmapTracker:
     def attach(self) -> "DeltaBitmapTracker":
         if self._attached:
             return self
-        self._hook_handles.append(
-            self.optimizer.register_step_pre_hook(self._step_pre_hook)
-        )
-        self._hook_handles.append(
-            self.optimizer.register_step_post_hook(self._step_post_hook)
-        )
+        for optimizer in self.optimizers:
+            self._hook_handles.append(
+                optimizer.register_step_pre_hook(self._step_pre_hook)
+            )
+            self._hook_handles.append(
+                optimizer.register_step_post_hook(self._step_post_hook)
+            )
         self._attached = True
         return self
 
@@ -238,10 +241,11 @@ class DeltaBitmapTracker:
     # ------------------------------------------------------------------
     # Step hooks
     # ------------------------------------------------------------------
-    def _selected_entries(self) -> list[ShardEntry]:
+    def _selected_entries(self, optimizer=None) -> list[ShardEntry]:
         selected: list[ShardEntry] = []
         seen: set[int] = set()
-        for group in self.optimizer.param_groups:
+        target = self.optimizer if optimizer is None else optimizer
+        for group in target.param_groups:
             for param in group["params"]:
                 entry = self._entries_by_param_id.get(id(param))
                 if entry is None or id(param) in seen:
@@ -264,8 +268,8 @@ class DeltaBitmapTracker:
             )
 
     def _step_pre_hook(self, optimizer, args, kwargs) -> None:
-        del optimizer, args, kwargs
-        selected = self._selected_entries()
+        del args, kwargs
+        selected = self._selected_entries(optimizer)
         self._pending = []
         if not selected:
             return

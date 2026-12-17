@@ -1323,6 +1323,8 @@ class ChannelMeta:
     base_version: int = 0
     target_version: int = 0
     group_epoch: int = 0
+    receiver_rules: dict | None = None
+    audit: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.sync_mode, SyncMode):

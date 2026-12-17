@@ -32,3 +32,8 @@ class FullSendReason(Enum):
     RECEIVER_NON_DIRECT = auto()
     RANK_FLAGGED = auto()
     ROUND_INVALIDATED = auto()
+    TRACKER_UNAVAILABLE = auto()
+    DELTA_DISABLED = auto()
+    RECOVERY_FULL = auto()
+    AUDIT_ROUND = auto()
+    RECEIVER_RULES_CHANGED = auto()

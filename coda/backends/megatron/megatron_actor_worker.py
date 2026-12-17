@@ -12,7 +12,23 @@ from typing import override
 import torch
 
 from megatron.core import parallel_state
-from coda.transfer_mesh import ChannelMeta, create_sender_channel
+from coda.delta_sync.integration import (
+    ModelGeometry,
+    WeightSyncReport,
+    build_delta_plan,
+    build_full_plan,
+    build_round_control,
+    build_table_collectively,
+    build_tracker_for_optimizer,
+    check_tracker_eligibility,
+    receiver_rules_digest,
+    rules_force_full_reason,
+    run_legacy_full_round,
+    run_packed_round,
+)
+from coda.delta_sync.receiver_rules import ReceiverRules
+from coda.delta_sync.types import FullSendReason
+from coda.transfer_mesh import ChannelMeta, create_sender_channel, TransferMode
 
 from coda.backends.megatron.megatron_train_worker import MegatronTrainWorker
 from coda.backends.megatron.checkpoint import async_calls, load_model_weights
@@ -117,6 +133,8 @@ class MegatronActorWorker(MegatronTrainWorker):
         elif self._quant.quantized:
             logger.info(f"[Rank {self.rank}] Quantized checkpoint without QAT: bridge exports the checkpoint format, no snapping")
 
+        self._init_delta_sync(config)
+
         # Step 9: build KL policy instances and set up teacher lm_heads if an
         # active policy needs teacher logits (full_kl/full_jsd). The
         # TeacherLMHeads singleton owns the lm_head lifecycle (last PP stage only).
@@ -138,6 +156,178 @@ class MegatronActorWorker(MegatronTrainWorker):
         self._setup_ref_model()
 
         logger.info(f"[Rank {self.rank}] MegatronActorWorker initialization complete")
+
+    # ── Delta weight sync wiring ────────────────────────────────────────
+
+    def _init_delta_sync(self, config):
+        """Attach the optimizer bitmap tracker when the configured path supports it."""
+        self._delta_tracker = None
+        self._delta_attached = None
+        self._delta_tracker_reason: FullSendReason | None = None
+        self._delta_table_result = None
+        self._delta_table_rules_digest = ""
+        self._delta_rules_seen_digest = ""
+        self._delta_geometry: ModelGeometry | None = None
+        eligibility = check_tracker_eligibility(config)
+        if not eligibility.eligible:
+            self._delta_tracker_reason = eligibility.reason
+            logger.info(
+                "[Rank %s] delta sync tracker disabled: %s", self.rank, eligibility.detail
+            )
+            return
+        try:
+            attached = build_tracker_for_optimizer(self.optimizer)
+        except Exception:
+            logger.exception(
+                "[Rank %s] failed to attach delta sync tracker; staying in full-send mode",
+                self.rank,
+            )
+            self._delta_tracker_reason = FullSendReason.TRACKER_UNAVAILABLE
+            return
+        self._delta_attached = attached
+        self._delta_tracker = attached.tracker
+        logger.info(
+            "[Rank %s] delta sync tracker attached (%d shards)",
+            self.rank,
+            len(attached.tracker.entries),
+        )
+
+    def _delta_model_geometry(self) -> ModelGeometry:
+        if self._delta_geometry is not None:
+            return self._delta_geometry
+        hf_config = getattr(self.bridge, "hf_config", None)
+        if hf_config is None:
+            pretrained = getattr(self.bridge, "hf_pretrained", None)
+            hf_config = getattr(pretrained, "config", pretrained)
+        if hf_config is None:
+            hf_config = self.bridge.get_model_config()
+        default_dtype = torch.float32 if not bool(
+            getattr(self.config.megatron.model, "bf16", True)
+        ) else torch.bfloat16
+        self._delta_geometry = ModelGeometry.from_config(
+            hf_config, default_dtype=default_dtype
+        )
+        return self._delta_geometry
+
+    def _delta_task_list(self) -> list:
+        tasks = []
+        for task in self.bridge.get_conversion_tasks(list(self.model)):
+            if task is None:
+                continue
+            tasks.append(task)
+        return tasks
+
+    def _delta_coords(self):
+        from coda.delta_sync.contribution import ParallelCoords
+
+        try:
+            dp_cp_group = parallel_state.get_data_parallel_group(
+                with_context_parallel=True
+            )
+            dp_cp_rank = torch.distributed.get_rank(group=dp_cp_group)
+            dp_cp_size = torch.distributed.get_world_size(group=dp_cp_group)
+        except Exception:
+            dp_cp_rank, dp_cp_size = 0, 1
+        return ParallelCoords(
+            tp_rank=parallel_state.get_tensor_model_parallel_rank(),
+            pp_rank=parallel_state.get_pipeline_model_parallel_rank(),
+            dp_cp_rank=dp_cp_rank,
+            dp_cp_size=dp_cp_size,
+        )
+
+    def _delta_static_excluded(self) -> tuple[str, ...]:
+        names = getattr(self, "_coda_static_excluded", None)
+        if names:
+            return tuple(names)
+        configured = None
+        try:
+            configured = self.config.transfer_mesh.delta_sync.static_excluded
+        except Exception:
+            pass
+        return tuple(configured or ())
+
+    @staticmethod
+    def _delta_rules_from_meta(meta: ChannelMeta) -> ReceiverRules | None:
+        rules = getattr(meta, "receiver_rules", None)
+        if rules is None or rules == {}:
+            return None
+        if isinstance(rules, ReceiverRules):
+            return rules
+        return ReceiverRules.from_dict(rules)
+
+    def _ensure_delta_table(self, meta: ChannelMeta):
+        rules = self._delta_rules_from_meta(meta)
+        rules_digest = receiver_rules_digest(rules)
+        if (
+            self._delta_table_result is not None
+            and rules_digest == self._delta_table_rules_digest
+        ):
+            return self._delta_table_result, rules, rules_digest
+        tasks = self._delta_task_list()
+        geometry = self._delta_model_geometry()
+        if self._delta_tracker is not None:
+            bindings = self._delta_attached.bindings_for_tasks(tasks)
+            local_bit_length = self._delta_tracker.rank_bit_length
+            valid_ranges = self._delta_tracker.valid_local_ranges
+        else:
+            bindings = {}
+            local_bit_length = 0
+            valid_ranges = ()
+        rank = torch.distributed.get_rank()
+        world_size = torch.distributed.get_world_size()
+        result = build_table_collectively(
+            tasks,
+            geometry,
+            rank=rank,
+            world_size=world_size,
+            group=None,
+            bindings_by_task=bindings,
+            coords=self._delta_coords(),
+            local_bit_length=local_bit_length,
+            local_valid_ranges=valid_ranges,
+            receiver_rules=rules,
+            static_excluded=self._delta_static_excluded(),
+        )
+        self._delta_table_result = result
+        self._delta_table_rules_digest = rules_digest
+        logger.info(
+            "[Rank %s] delta contribution table built: %d outputs, %d groups",
+            self.rank,
+            result.table.tensor_count,
+            len(result.groups),
+        )
+        return result, rules, rules_digest
+
+    def _export_hf_weights_for_delta(self):
+        hf_weights = self.bridge.export_hf_weights(self.model)
+        if self._quant.quantized:
+            hf_weights = self._quant.check_export(hf_weights)
+        yield from hf_weights
+
+    def _finish_weight_sync(self, report: WeightSyncReport) -> WeightSyncReport:
+        if not report.success and self._delta_tracker is not None:
+            self._delta_tracker.mark_invalidated()
+        if self.offloaded:
+            self._offload_model(move_params=True, move_grads=False)
+            self.params_offloaded = True
+        clear_memory()
+        print_memory("after send huggingface weights")
+        return report
+
+    def commit_weight_version(self, target_version: int, attempt_id: int) -> dict:
+        """Commit barrier: clear the tracker bitmap only for the matching round."""
+        committed = True
+        if self._delta_tracker is not None:
+            committed = bool(
+                self._delta_tracker.commit_round(int(target_version), int(attempt_id))
+            )
+        return {
+            "rank": self.rank,
+            "attempt_id": int(attempt_id),
+            "target_version": int(target_version),
+            "success": True,
+            "committed": committed,
+        }
 
     @override
     @torch.no_grad()
@@ -409,28 +599,111 @@ class MegatronActorWorker(MegatronTrainWorker):
 
 
     @torch.no_grad()
-    def update_weights(self, channel_meta: ChannelMeta):
-        """Export the current weights as HF tensors and send them to rollout over ``channel_meta``."""
+    def update_weights(self, channel_meta: ChannelMeta) -> WeightSyncReport:
+        """Export the current weights as HF tensors and send them over ``channel_meta``.
+
+        Mode A keeps the legacy path and frame stream; mode B sends the same
+        legacy frames but only the broadcast source packs (reusing its bucket);
+        mode C runs the delta protocol (decision -> streaming reorder -> packer).
+        """
         if self.params_offloaded:
             self._onload_model(move_params=True, move_grads=False)
             self.params_offloaded = False
             clear_memory()
         print_memory("before send huggingface weights")
-        send_channel = create_sender_channel(channel_meta)
-        hf_weights = self.bridge.export_hf_weights(self.model)
-        if self._quant.quantized:  # the bridge re-quantizes to the checkpoint format; verify it
-            hf_weights = self._quant.check_export(hf_weights)
-        names = set()
-        for name, tensor in hf_weights:
-            names.add(name)
-            send_channel.send((name, tensor))
-        send_channel.send(None, flush=True)
-        self._hf_export_names = names  # reused by _save_hf_like_source
-        if self.offloaded:
-            self._offload_model(move_params=True, move_grads=False)
-            self.params_offloaded = True
-        clear_memory()
-        print_memory("after send huggingface weights")
+        mode = channel_meta.mode
+        report = WeightSyncReport(
+            rank=self.rank,
+            mode=mode,
+            sync_mode=channel_meta.sync_mode,
+            protocol_version=channel_meta.protocol_version,
+            attempt_id=channel_meta.attempt_id,
+            base_version=channel_meta.base_version,
+            target_version=channel_meta.target_version,
+            table_epoch=channel_meta.table_epoch,
+            group_epoch=channel_meta.group_epoch,
+        )
+        try:
+            send_channel = create_sender_channel(channel_meta)
+            is_source = send_channel.rank == send_channel.src_rank
+            if mode in (TransferMode.A, TransferMode.B):
+                report, names = run_legacy_full_round(
+                    self._export_hf_weights_for_delta,
+                    send_channel,
+                    channel_meta,
+                    is_broadcast_source=is_source,
+                    source_only=(mode is TransferMode.B),
+                )
+                report.rank = self.rank
+                if report.success:
+                    self._hf_export_names = names
+                return self._finish_weight_sync(report)
+
+            result, rules, rules_digest = self._ensure_delta_table(channel_meta)
+            table = result.table
+            force_reason = rules_force_full_reason(
+                self._delta_rules_seen_digest,
+                rules_digest,
+                self._delta_tracker_reason,
+            )
+            if channel_meta.sync_mode.value == "full":
+                plan = build_full_plan(
+                    table,
+                    channel_meta,
+                    reason=force_reason or FullSendReason.MANDATORY_RELOAD,
+                    groups=result.groups,
+                )
+            else:
+                try:
+                    dense_ratio = float(
+                        self.config.transfer_mesh.delta_sync.dense_fallback_byte_ratio
+                    )
+                except Exception:
+                    dense_ratio = 0.8
+                plan = build_delta_plan(
+                    table,
+                    self._delta_tracker,
+                    channel_meta,
+                    rank=torch.distributed.get_rank(),
+                    group=None,
+                    dense_fallback_byte_ratio=dense_ratio,
+                    groups=result.groups,
+                    force_full_reason=force_reason,
+                )
+            control = build_round_control(
+                table,
+                plan,
+                channel_meta,
+                receiver_rules_digest=rules_digest,
+            )
+            report, stats, names = run_packed_round(
+                self._export_hf_weights_for_delta,
+                table,
+                plan,
+                self._delta_tracker,
+                send_channel,
+                control,
+                rank=torch.distributed.get_rank(),
+                world_size=torch.distributed.get_world_size(),
+                reorder_rank=0,
+                group=None,
+                is_broadcast_source=is_source,
+                mapping_types=result.mapping_types,
+            )
+            report.rank = self.rank
+            if plan is not None:
+                plan_reasons = [r for r in plan.reasons if r is not None]
+                if plan_reasons and report.full_send_reason is None:
+                    report.full_send_reason = plan_reasons[0]
+            if report.success:
+                self._hf_export_names = names
+                self._delta_rules_seen_digest = rules_digest
+            return self._finish_weight_sync(report)
+        except Exception as exc:  # noqa: BLE001 - reported to controller
+            logger.exception("[Rank %s] update_weights failed (mode=%s)", self.rank, mode)
+            report.success = False
+            report.error = f"{type(exc).__name__}: {exc}"
+            return self._finish_weight_sync(report)
 
 
     @time_tracker("compute_log_probs")
