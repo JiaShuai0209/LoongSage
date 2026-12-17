@@ -38,8 +38,10 @@ from coda.transfer_mesh.protocol import (
     PROTOCOL_VERSION,
     ProtocolError,
     ProtocolVersionError,
+    RoundIdentity,
     SyncMode,
     str_to_dtype,
+    validate_round_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -139,14 +141,8 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
         expected_base_version=meta.base_version,
         expected_target_version=meta.target_version,
         expected_group_epoch=meta.group_epoch,
+        expected_protocol_version=meta.protocol_version,
     )
-    if control.table_epoch != meta.table_epoch or control.attempt_id != meta.attempt_id:
-        raise ProtocolError("control frame does not match HTTP request identity")
-    if control.protocol_version != meta.protocol_version:
-        raise ProtocolError(
-            f"protocol_version mismatch: control {control.protocol_version}, "
-            f"request {meta.protocol_version}"
-        )
     state = {"end_seen": False, "exhausted": False}
 
     def tensor_stream():
@@ -192,11 +188,12 @@ def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
             "delta update requested before a full recording round established "
             "the load mapping"
         )
-    if meta.table_epoch != recording.table_epoch:
-        raise ProtocolError(
-            f"table_epoch mismatch: request {meta.table_epoch}, recording "
-            f"{recording.table_epoch}"
-        )
+    validate_round_identity(
+        RoundIdentity(table_epoch=meta.table_epoch),
+        RoundIdentity(table_epoch=recording.table_epoch),
+        context="request",
+        order=("table_epoch",),
+    )
     control = channel.receive_round_control(
         expected_table_epoch=meta.table_epoch,
         expected_manifest_digest=recording.manifest_digest,
@@ -205,28 +202,17 @@ def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
         expected_base_version=meta.base_version,
         expected_target_version=meta.target_version,
         expected_group_epoch=meta.group_epoch,
+        expected_protocol_version=meta.protocol_version,
     )
-    if control.protocol_version != meta.protocol_version:
-        raise ProtocolError(
-            f"protocol_version mismatch: control {control.protocol_version}, "
-            f"request {meta.protocol_version}"
-        )
-    if (
-        recording.target_version is not None
-        and control.base_version != recording.target_version
-    ):
-        raise ProtocolError(
-            f"base_version {control.base_version} does not match committed "
-            f"target_version {recording.target_version}"
-        )
-    if (
-        recording.group_epoch is not None
-        and control.group_epoch != recording.group_epoch
-    ):
-        raise ProtocolError(
-            f"group_epoch {control.group_epoch} != committed "
-            f"{recording.group_epoch}"
-        )
+    validate_round_identity(
+        RoundIdentity.from_control(control),
+        RoundIdentity(
+            base_version=recording.target_version,
+            group_epoch=recording.group_epoch,
+        ),
+        context="control",
+        order=("base_version", "group_epoch"),
+    )
     frames = channel.iter_frames(
         expected_attempt_id=meta.attempt_id,
         expected_table_epoch=meta.table_epoch,

@@ -31,6 +31,7 @@ from ._c10d_compat import (
 from coda.delta_sync.types import TensorEncoding
 
 from .protocol import (
+    CONTROL_IDENTITY_ORDER,
     LEGACY_PROTOCOL_VERSION,
     ManifestEntry,
     PROTOCOL_VERSION,
@@ -38,6 +39,7 @@ from .protocol import (
     ProtocolError,
     ProtocolVersionError,
     RoundControl,
+    RoundIdentity,
     StaleAttemptError,
     SyncMode,
     TensorSpec,
@@ -48,6 +50,7 @@ from .protocol import (
     validate_frame_meta,
     validate_frame_tensor_specs,
     validate_manifest_entries,
+    validate_round_identity,
 )
 from .topology import RankInfo, Role, partition_receivers, validate_mode_topology
 
@@ -885,6 +888,7 @@ class TransferMeshChannel:
         expected_base_version: int | None = None,
         expected_target_version: int | None = None,
         expected_group_epoch: int | None = None,
+        expected_protocol_version: int | None = None,
     ) -> RoundControl:
         """Begin a v2 receive round: receive and validate control frame."""
         if self.role != Role.RECEIVER:
@@ -904,49 +908,29 @@ class TransferMeshChannel:
             raise ProtocolError("round control broadcast returned None")
         control = RoundControl.deserialize(raw)
         self._validate_round_control(control)
-        if expected_table_epoch is not None and control.table_epoch != expected_table_epoch:
-            raise ProtocolError(
-                f"table_epoch mismatch: control {control.table_epoch}, "
-                f"expected {expected_table_epoch}"
-            )
-        if expected_attempt_id is not None and control.attempt_id != expected_attempt_id:
-            raise StaleAttemptError(
-                f"stale attempt_id {control.attempt_id}, expected {expected_attempt_id}"
-            )
-        if expected_base_version is not None and control.base_version != expected_base_version:
-            raise ProtocolError(
-                f"base_version mismatch: control {control.base_version}, "
-                f"expected {expected_base_version}"
-            )
-        if expected_target_version is not None and control.target_version != expected_target_version:
-            raise ProtocolError(
-                f"target_version mismatch: control {control.target_version}, "
-                f"expected {expected_target_version}"
-            )
-        if expected_group_epoch is not None and control.group_epoch != expected_group_epoch:
-            raise ProtocolError(
-                f"group_epoch mismatch: control {control.group_epoch}, "
-                f"expected {expected_group_epoch}"
-            )
-        if expected_sync_mode is not None:
-            expected_mode = (
-                expected_sync_mode
-                if isinstance(expected_sync_mode, SyncMode)
-                else SyncMode(str(expected_sync_mode))
-            )
-            if control.sync_mode is not expected_mode:
-                raise ProtocolError(
-                    f"sync_mode mismatch: control {control.sync_mode.value}, "
-                    f"expected {expected_mode.value}"
-                )
-        if (
-            expected_manifest_digest is not None
-            and control.manifest_digest != expected_manifest_digest
-        ):
-            raise ProtocolError(
-                "manifest digest mismatch: control "
-                f"{control.manifest_digest}, expected {expected_manifest_digest}"
-            )
+        validate_round_identity(
+            RoundIdentity.from_control(control),
+            RoundIdentity(
+                table_epoch=expected_table_epoch,
+                attempt_id=expected_attempt_id,
+                base_version=expected_base_version,
+                target_version=expected_target_version,
+                group_epoch=expected_group_epoch,
+                sync_mode=(
+                    expected_sync_mode
+                    if isinstance(expected_sync_mode, SyncMode)
+                    else (
+                        SyncMode(str(expected_sync_mode))
+                        if expected_sync_mode is not None
+                        else None
+                    )
+                ),
+                manifest_digest=expected_manifest_digest,
+                protocol_version=expected_protocol_version,
+            ),
+            context="control",
+            order=CONTROL_IDENTITY_ORDER,
+        )
         self._received_control = control
         self._receive_active = True
         self._byte_stats.control_bytes += len(raw)

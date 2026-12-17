@@ -341,3 +341,94 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             ),
             {0: entry},
         )
+
+
+def test_round_identity_fields_mismatch_keep_exception_types_and_order():
+    from dataclasses import replace
+
+    from coda.transfer_mesh.protocol import (
+        CONTROL_IDENTITY_ORDER,
+        FRAME_IDENTITY_ORDER,
+        RoundIdentity,
+        validate_round_identity,
+    )
+
+    expected = RoundIdentity(
+        attempt_id=5,
+        table_epoch=7,
+        base_version=2,
+        target_version=3,
+        group_epoch=1,
+        sync_mode=SyncMode.DELTA,
+        protocol_version=2,
+        manifest_digest="digest",
+    )
+    mismatches = {
+        "attempt_id": (4, StaleAttemptError),
+        "table_epoch": (8, ProtocolError),
+        "base_version": (9, ProtocolError),
+        "target_version": (9, ProtocolError),
+        "group_epoch": (9, ProtocolError),
+        "sync_mode": (SyncMode.FULL, ProtocolError),
+        "protocol_version": (1, ProtocolError),
+        "manifest_digest": ("other", ProtocolError),
+    }
+    for field, (bad, exc_type) in mismatches.items():
+        actual = replace(expected, **{field: bad})
+        orders = (
+            (CONTROL_IDENTITY_ORDER,)
+            if field == "manifest_digest"
+            else (FRAME_IDENTITY_ORDER, CONTROL_IDENTITY_ORDER)
+        )
+        for order in orders:
+            with pytest.raises(exc_type):
+                validate_round_identity(actual, expected, order=order)
+
+    # Field iteration order is preserved per layer.
+    both_wrong = replace(expected, attempt_id=4, table_epoch=99)
+    with pytest.raises(StaleAttemptError):
+        validate_round_identity(
+            both_wrong, expected, context="frame", order=FRAME_IDENTITY_ORDER
+        )
+    with pytest.raises(ProtocolError, match="table_epoch"):
+        validate_round_identity(
+            both_wrong, expected, context="control", order=CONTROL_IDENTITY_ORDER
+        )
+
+
+def test_validate_frame_meta_wrapper_matches_identity_checks():
+    from coda.transfer_mesh.protocol import RoundIdentity, validate_frame_meta
+
+    frame = MetaFrame(
+        is_end=True,
+        protocol_version=2,
+        sync_mode=SyncMode.DELTA,
+        table_epoch=7,
+        attempt_id=5,
+        base_version=2,
+        target_version=3,
+        group_epoch=1,
+    )
+    validate_frame_meta(
+        frame,
+        expected_attempt_id=5,
+        expected_table_epoch=7,
+        expected_sync_mode=SyncMode.DELTA,
+        expected_protocol_version=2,
+        expected_base_version=2,
+        expected_target_version=3,
+        expected_group_epoch=1,
+    )
+    cases = [
+        ({"expected_attempt_id": 4}, StaleAttemptError),
+        ({"expected_table_epoch": 8}, ProtocolError),
+        ({"expected_sync_mode": SyncMode.FULL}, ProtocolError),
+        ({"expected_protocol_version": 1}, ProtocolError),
+        ({"expected_base_version": 9}, ProtocolError),
+        ({"expected_target_version": 9}, ProtocolError),
+        ({"expected_group_epoch": 9}, ProtocolError),
+    ]
+    for kwargs, exc_type in cases:
+        with pytest.raises(exc_type):
+            validate_frame_meta(frame, **kwargs)
+    assert RoundIdentity.from_frame(frame).attempt_id == 5

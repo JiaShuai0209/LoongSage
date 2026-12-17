@@ -38,7 +38,10 @@ from coda.transfer_mesh.protocol import (
     manifest_digest,
     str_to_dtype,
     supports_delta,
+    RoundIdentity,
+    validate_frame_identity,
     validate_frame_meta,
+    validate_round_identity,
     validate_frame_tensor_specs,
     validate_manifest_entries,
 )
@@ -1306,16 +1309,15 @@ def _normalize_plan(
             raise ProtocolError(
                 f"protocol_version {control.protocol_version} cannot carry DELTA"
             )
-        if control.table_epoch != recording.table_epoch:
-            raise ProtocolError(
-                f"table_epoch mismatch: control {control.table_epoch}, "
-                f"recording {recording.table_epoch}"
-            )
-        if control.manifest_digest != recording.manifest_digest:
-            raise ProtocolError(
-                "manifest digest mismatch: control "
-                f"{control.manifest_digest}, recording {recording.manifest_digest}"
-            )
+        validate_round_identity(
+            RoundIdentity.from_control(control),
+            RoundIdentity(
+                table_epoch=recording.table_epoch,
+                manifest_digest=recording.manifest_digest,
+            ),
+            context="control",
+            order=("table_epoch", "manifest_digest"),
+        )
         if control.manifest:
             dig = manifest_digest(control.manifest)
             if dig != recording.manifest_digest:
@@ -1423,11 +1425,13 @@ def apply_stream(
 
     def handle_frame(payload: torch.Tensor, meta: MetaFrame):
         nonlocal last_tensor_id
-        validate_frame_meta(
+        validate_frame_identity(
             meta,
-            expected_attempt_id=control.attempt_id if control is not None else None,
-            expected_table_epoch=recording.table_epoch,
-            expected_sync_mode=SyncMode.DELTA,
+            RoundIdentity(
+                attempt_id=control.attempt_id if control is not None else None,
+                table_epoch=recording.table_epoch,
+                sync_mode=SyncMode.DELTA,
+            ),
         )
         if meta.sync_mode is not SyncMode.DELTA:
             raise ProtocolError("apply_stream received a non-DELTA frame")

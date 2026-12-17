@@ -60,6 +60,97 @@ def _coerce_sync_mode(value) -> SyncMode:
 
 
 @dataclass(frozen=True)
+class RoundIdentity:
+    """Online round identity fields shared by request/recording/control/frame."""
+
+    attempt_id: Optional[int] = None
+    table_epoch: Optional[int] = None
+    base_version: Optional[int] = None
+    target_version: Optional[int] = None
+    group_epoch: Optional[int] = None
+    sync_mode: Optional[SyncMode] = None
+    protocol_version: Optional[int] = None
+    manifest_digest: Optional[str] = None
+
+    @classmethod
+    def from_control(cls, control: "RoundControl") -> "RoundIdentity":
+        return cls(
+            attempt_id=control.attempt_id,
+            table_epoch=control.table_epoch,
+            base_version=control.base_version,
+            target_version=control.target_version,
+            group_epoch=control.group_epoch,
+            sync_mode=control.sync_mode,
+            protocol_version=control.protocol_version,
+            manifest_digest=control.manifest_digest,
+        )
+
+    @classmethod
+    def from_frame(cls, meta: "MetaFrame") -> "RoundIdentity":
+        return cls(
+            attempt_id=meta.attempt_id,
+            table_epoch=meta.table_epoch,
+            base_version=meta.base_version,
+            target_version=meta.target_version,
+            group_epoch=meta.group_epoch,
+            sync_mode=meta.sync_mode,
+            protocol_version=meta.protocol_version,
+        )
+
+
+FRAME_IDENTITY_ORDER = (
+    "attempt_id",
+    "table_epoch",
+    "sync_mode",
+    "protocol_version",
+    "base_version",
+    "target_version",
+    "group_epoch",
+)
+CONTROL_IDENTITY_ORDER = (
+    "table_epoch",
+    "attempt_id",
+    "base_version",
+    "target_version",
+    "group_epoch",
+    "sync_mode",
+    "manifest_digest",
+    "protocol_version",
+)
+
+
+def validate_round_identity(
+    actual: RoundIdentity,
+    expected: RoundIdentity,
+    *,
+    context: str = "frame",
+    order: Optional[tuple[str, ...]] = None,
+) -> None:
+    """Compare online round identity fields, preserving error type and order."""
+    fields = order or FRAME_IDENTITY_ORDER
+    for field in fields:
+        want = getattr(expected, field)
+        if want is None:
+            continue
+        have = getattr(actual, field)
+        if have == want:
+            continue
+        if field == "attempt_id":
+            raise StaleAttemptError(
+                f"stale attempt_id {have}, expected {want}"
+            )
+        if field == "sync_mode":
+            raise ProtocolError(
+                f"sync_mode mismatch: {context} {have.value}, expected {want.value}"
+            )
+        if field == "manifest_digest":
+            raise ProtocolError(
+                f"manifest digest mismatch: {context} {have}, expected {want}"
+            )
+        raise ProtocolError(f"{field} mismatch: {context} {have}, expected {want}")
+
+
+@dataclass(frozen=True)
 class ManifestEntry:
     tensor_id: int
     hf_name: str
@@ -278,8 +369,24 @@ class MetaFrame:
         return result
 
 
+def validate_frame_identity(
+    meta: "MetaFrame",
+    expected: RoundIdentity,
+) -> None:
+    validate_round_identity(
+        RoundIdentity.from_frame(meta),
+        expected,
+        context="frame",
+        order=FRAME_IDENTITY_ORDER,
+    )
+    if meta.sync_mode is SyncMode.DELTA and not supports_delta(meta.protocol_version):
+        raise ProtocolVersionError(
+            f"protocol_version {meta.protocol_version} cannot carry DELTA frames"
+        )
+
+
 def validate_frame_meta(
-    meta: MetaFrame,
+    meta: "MetaFrame",
     *,
     expected_attempt_id: int | None = None,
     expected_table_epoch: int | None = None,
@@ -289,44 +396,20 @@ def validate_frame_meta(
     expected_target_version: int | None = None,
     expected_group_epoch: int | None = None,
 ) -> None:
-    if expected_attempt_id is not None and meta.attempt_id != expected_attempt_id:
-        raise StaleAttemptError(
-            f"stale attempt_id {meta.attempt_id}, expected {expected_attempt_id}"
-        )
-    if expected_table_epoch is not None and meta.table_epoch != expected_table_epoch:
-        raise ProtocolError(
-            f"table_epoch mismatch: frame {meta.table_epoch}, expected {expected_table_epoch}"
-        )
-    if expected_sync_mode is not None:
-        mode = _coerce_sync_mode(expected_sync_mode)
-        if meta.sync_mode is not mode:
-            raise ProtocolError(
-                f"sync_mode mismatch: frame {meta.sync_mode.value}, expected {mode.value}"
-            )
-    if expected_protocol_version is not None and meta.protocol_version != expected_protocol_version:
-        raise ProtocolError(
-            f"protocol_version mismatch: frame {meta.protocol_version}, "
-            f"expected {expected_protocol_version}"
-        )
-    if expected_base_version is not None and meta.base_version != expected_base_version:
-        raise ProtocolError(
-            f"base_version mismatch: frame {meta.base_version}, expected "
-            f"{expected_base_version}"
-        )
-    if expected_target_version is not None and meta.target_version != expected_target_version:
-        raise ProtocolError(
-            f"target_version mismatch: frame {meta.target_version}, expected "
-            f"{expected_target_version}"
-        )
-    if expected_group_epoch is not None and meta.group_epoch != expected_group_epoch:
-        raise ProtocolError(
-            f"group_epoch mismatch: frame {meta.group_epoch}, expected "
-            f"{expected_group_epoch}"
-        )
-    if meta.sync_mode is SyncMode.DELTA and not supports_delta(meta.protocol_version):
-        raise ProtocolVersionError(
-            f"protocol_version {meta.protocol_version} cannot carry DELTA frames"
-        )
+    expected = RoundIdentity(
+        attempt_id=expected_attempt_id,
+        table_epoch=expected_table_epoch,
+        sync_mode=(
+            _coerce_sync_mode(expected_sync_mode)
+            if expected_sync_mode is not None
+            else None
+        ),
+        protocol_version=expected_protocol_version,
+        base_version=expected_base_version,
+        target_version=expected_target_version,
+        group_epoch=expected_group_epoch,
+    )
+    validate_frame_identity(meta, expected)
 
 
 def validate_manifest_entries(entries) -> int:
