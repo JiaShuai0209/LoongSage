@@ -238,6 +238,19 @@ class RolloutManager:
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
  
+    def rollout_engine_targets(self) -> list[tuple[int, int]]:
+        """Return (engine_id, rank_base) for each logical HTTP engine (node-0 actors)."""
+        targets: list[tuple[int, int]] = []
+        rank_base = 0
+        engine_id = 0
+        for replica in self.replica_groups:
+            engine_world_size = replica.replica_config.num_gpus_per_replica
+            for _engine in replica.engines:
+                targets.append((engine_id, rank_base))
+                engine_id += 1
+                rank_base += engine_world_size
+        return targets
+
     def kill_engines(self, engine_ids) -> None:
         """Kill engines fail-closed and independently confirm they exited.
 

@@ -289,6 +289,7 @@ def test_inference_failure_never_commits_and_recovers_same_target_full(failure_k
     assert recovery_plan.recreate is True
     assert recovery_plan.table_epoch == recovery.table_epoch
     assert recovery_plan.attempt_id == plan.attempt_id + 1
+    assert not state.allow_sampling()
     outcome2 = state.evaluate_round(
         recovery_plan,
         train_results=_train_items(
@@ -747,3 +748,224 @@ def test_execute_recovery_orders_kill_before_recover():
         recover_fn=lambda: order.append(("recover", None)),
     )
     assert [item[0] for item in order] == ["kill", "recover"]
+
+
+def test_cross_node_single_replica_uses_one_http_receipt_for_16_ranks():
+    settings = _settings(
+        train_world_size=32,
+        rollout_world_size=16,
+        rollout_engine_count=1,
+        use_fault_tolerance=True,
+    )
+    targets = [(0, 0)]
+    state = WeightSyncCommitStateMachine(settings)
+
+    def train_items(plan, reports):
+        items = []
+        for rank in range(32):
+            items.append(
+                FetchedResult(
+                    tag="train",
+                    index=rank,
+                    value=WeightSyncReport(
+                        rank=rank,
+                        is_broadcast_source=(rank == 0),
+                        attempt_id=plan.attempt_id,
+                        target_version=plan.target_version,
+                        mode=plan.mode,
+                        sync_mode=plan.sync_mode,
+                        train_success=True,
+                        success=True,
+                        rollout_reports=list(reports) if rank == 0 else [],
+                    ),
+                )
+            )
+        return items
+
+    def reports_for(plan, *, fail_rank=None):
+        return [
+            RolloutRankReport(
+                rank=32 + index,
+                attempt_id=plan.attempt_id,
+                target_version=plan.target_version,
+                success=(32 + index != fail_rank),
+                error="" if 32 + index != fail_rank else "rank failed",
+                sync_mode=plan.sync_mode,
+                receiver_rules=_rules() if plan.sync_mode is SyncMode.FULL else None,
+            )
+            for index in range(16)
+        ]
+
+    def engine_items(plan):
+        return [
+            FetchedResult(
+                tag="rollout",
+                index=0,
+                value=EngineUpdateResult(
+                    engine_id=0,
+                    rank_base=0,
+                    attempt_id=plan.attempt_id,
+                    target_version=plan.target_version,
+                    success=True,
+                    update_success=True,
+                    end_success=True,
+                ),
+            )
+        ]
+
+    plan = state.begin_round(target_version=1, rollout_targets=targets)
+    outcome = state.evaluate_round(
+        plan,
+        train_results=train_items(plan, reports_for(plan)),
+        rollout_results=engine_items(plan),
+    )
+    assert outcome.success, outcome.error
+    commits = [
+        FetchedResult(
+            tag="commit",
+            index=rank,
+            value=CommitConfirmation(
+                rank=rank,
+                attempt_id=plan.attempt_id,
+                target_version=plan.target_version,
+                success=True,
+                committed=True,
+            ),
+        )
+        for rank in range(32)
+    ]
+    state.commit_round(plan, commits)
+    assert state.committed_version == 1
+
+    # Missing HTTP receipt (1 logical replica) -> inference failure, no commit.
+    state2 = WeightSyncCommitStateMachine(settings)
+    plan2 = state2.begin_round(target_version=1, rollout_targets=targets)
+    missing = state2.evaluate_round(
+        plan2,
+        train_results=train_items(plan2, reports_for(plan2)),
+        rollout_results=[],
+    )
+    assert not missing.success
+    assert missing.failure_side == "inference"
+    assert missing.failed_engine_ids == (0,)
+    recovery = state2.fail_round(plan2, missing)
+    assert recovery.failed_engine_ids == (0,)
+    assert recovery.target_version == 1
+    assert state2.committed_version == 0
+
+    # One failed receiver rank on the two-node replica maps to the single engine.
+    state3 = WeightSyncCommitStateMachine(settings)
+    plan3 = state3.begin_round(target_version=1, rollout_targets=targets)
+    failed = state3.evaluate_round(
+        plan3,
+        train_results=train_items(plan3, reports_for(plan3, fail_rank=40)),
+        rollout_results=engine_items(plan3),
+    )
+    assert not failed.success
+    assert failed.failure_side == "inference"
+    assert failed.failed_receiver_ranks == (40,)
+    assert failed.failed_engine_ids == (0,)
+    assert state3.committed_version == 0
+
+
+def test_engine_result_must_match_target_engine_id_and_rank_base():
+    state = _ready_state()
+    plan = state.begin_round()
+
+    wrong_target = _engine_items(plan)
+    wrong_target[0].value.target_version = 999
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(plan, reports=_receiver_reports(plan)),
+        rollout_results=wrong_target,
+    )
+    assert not outcome.success
+    assert outcome.failure_side == "inference"
+    assert "target 999" in outcome.error
+    assert state.committed_version == 1
+
+    state = _ready_state()
+    plan = state.begin_round()
+    duplicate_engine = _engine_items(plan)
+    duplicate_engine[1] = FetchedResult(
+        tag="rollout",
+        index=1,
+        value=EngineUpdateResult(
+            engine_id=0,
+            rank_base=0,
+            attempt_id=plan.attempt_id,
+            target_version=plan.target_version,
+            success=True,
+            update_success=True,
+            end_success=True,
+        ),
+    )
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(plan, reports=_receiver_reports(plan)),
+        rollout_results=duplicate_engine,
+    )
+    assert not outcome.success
+    assert "duplicate rollout engine id 0" in outcome.error or "missing rollout engine" in outcome.error
+    assert state.committed_version == 1
+
+    state = _ready_state()
+    plan = state.begin_round()
+    bad_base = _engine_items(plan)
+    bad_base[0].value.rank_base = 7
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(plan, reports=_receiver_reports(plan)),
+        rollout_results=bad_base,
+    )
+    assert not outcome.success
+    assert "rank_base" in outcome.error
+
+
+def test_train_and_commit_receipts_require_unique_complete_ranks():
+    state = _ready_state()
+    plan = state.begin_round()
+    train = _train_items(plan, reports=_receiver_reports(plan))
+    train[1].value.rank = 0  # duplicate rank 0 replaces missing rank 1
+    outcome = state.evaluate_round(
+        plan, train_results=train, rollout_results=_engine_items(plan)
+    )
+    assert not outcome.success
+    assert outcome.failure_side == "training"
+    assert "duplicate training rank 0" in outcome.error
+    assert state.committed_version == 1
+
+    state = _ready_state()
+    plan = state.begin_round()
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(plan, reports=_receiver_reports(plan)),
+        rollout_results=_engine_items(plan),
+    )
+    assert outcome.success
+    commits = _commit_items(plan)
+    commits[1].value.rank = 0  # duplicate commit rank 0 replaces missing rank 1
+    with pytest.raises(WeightSyncFailStop):
+        state.commit_round(plan, commits)
+    assert state.committed_version == 1
+
+
+def test_channel_meta_carries_configured_timeout():
+    settings = _settings(timeout_seconds=12.5)
+    state = WeightSyncCommitStateMachine(settings)
+    plan = state.begin_round(target_version=1)
+    meta = _mod.build_weight_sync_channel_meta(
+        plan,
+        settings,
+        world_size=4,
+        train_world_size=2,
+        master_addr="127.0.0.1",
+        gloo_port=29500,
+        recreate=True,
+    )
+    assert meta.timeout == 12.5
+    assert meta.recreate is True
+    assert meta.attempt_id == plan.attempt_id
+    assert meta.target_version == plan.target_version
+    assert meta.mode is plan.mode
+    assert meta.sync_mode is plan.sync_mode

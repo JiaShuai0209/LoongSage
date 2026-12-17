@@ -70,6 +70,7 @@ class RoundPlan:
     round_number: int
     is_recovery: bool
     new_engines: bool
+    rollout_targets: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,41 @@ def _engine_for_rank(pairs: Sequence[tuple[int, int]], rank: int) -> Optional[in
     return chosen
 
 
+def build_weight_sync_channel_meta(
+    plan: RoundPlan,
+    settings: WeightSyncSettings,
+    *,
+    world_size: int,
+    train_world_size: int,
+    master_addr: str,
+    gloo_port: int,
+    recreate: bool,
+):
+    """Build the ChannelMeta for a round, explicitly carrying the configured timeout."""
+    from coda.transfer_mesh import ChannelMeta
+
+    return ChannelMeta(
+        world_size=int(world_size),
+        master_addr=master_addr,
+        gloo_port=int(gloo_port),
+        train_world_size=int(train_world_size),
+        recreate=bool(recreate),
+        buffer_size_bytes=1024 * 1024 * 1024,
+        timeout=float(settings.timeout_seconds),
+        protocol_version=plan.protocol_version,
+        sync_mode=plan.sync_mode,
+        delta_enabled=plan.delta_enabled,
+        mode=plan.mode,
+        table_epoch=plan.table_epoch,
+        attempt_id=plan.attempt_id,
+        base_version=plan.base_version,
+        target_version=plan.target_version,
+        group_epoch=plan.group_epoch,
+        receiver_rules=plan.receiver_rules,
+        audit=plan.audit_round,
+    )
+
+
 class WeightSyncCommitStateMachine:
     """Controller-side versioning, commit barrier and recovery state."""
 
@@ -260,6 +296,8 @@ class WeightSyncCommitStateMachine:
         self._failed_stop_error: Optional[str] = None
         self._awaiting_audit = False
         self._pending_audit_plan: Optional[RoundPlan] = None
+        self._recovery_targets: tuple[tuple[int, int], ...] = ()
+        self._recovery_in_progress = False
 
     @property
     def awaiting_recovery(self) -> bool:
@@ -297,6 +335,7 @@ class WeightSyncCommitStateMachine:
         return (
             self._failed_stop_error is None
             and not self._awaiting_recovery
+            and not self._recovery_in_progress
             and not self._awaiting_audit
         )
 
@@ -313,6 +352,7 @@ class WeightSyncCommitStateMachine:
         *,
         new_engines: bool = False,
         receiver_rules: Optional[dict] = None,
+        rollout_targets: Optional[Sequence[tuple[int, int]]] = None,
     ) -> RoundPlan:
         if self._failed_stop_error is not None:
             raise WeightSyncFailStop(self._failed_stop_error)
@@ -329,6 +369,7 @@ class WeightSyncCommitStateMachine:
                 )
             target = int(recovery_target)
             self._awaiting_recovery = False
+            self._recovery_in_progress = True
         else:
             target = (
                 self.committed_version + 1
@@ -391,6 +432,9 @@ class WeightSyncCommitStateMachine:
             and self.round_number % self.settings.audit_freq == 0
         )
         audit_due_after = bool(audit_due and sync_mode is SyncMode.DELTA)
+        targets = self._normalize_rollout_targets(rollout_targets)
+        if is_recovery and rollout_targets is None and self._recovery_targets:
+            targets = self._recovery_targets
 
         return RoundPlan(
             attempt_id=attempt,
@@ -411,7 +455,34 @@ class WeightSyncCommitStateMachine:
             round_number=self.round_number,
             is_recovery=is_recovery,
             new_engines=bool(new_engines),
+            rollout_targets=targets,
         )
+
+    def _normalize_rollout_targets(
+        self,
+        rollout_targets: Optional[Sequence[tuple[int, int]]],
+    ) -> tuple[tuple[int, int], ...]:
+        if rollout_targets is None:
+            width = self.settings.rollout_world_size // max(
+                self.settings.rollout_engine_count, 1
+            )
+            targets = tuple(
+                (index, index * width)
+                for index in range(self.settings.rollout_engine_count)
+            )
+        else:
+            targets = tuple(
+                (int(engine_id), int(rank_base))
+                for engine_id, rank_base in rollout_targets
+            )
+        if len(targets) != self.settings.rollout_engine_count:
+            raise ValueError(
+                f"rollout_targets count {len(targets)} != rollout_engine_count "
+                f"{self.settings.rollout_engine_count}"
+            )
+        if len({engine_id for engine_id, _ in targets}) != len(targets):
+            raise ValueError(f"duplicate engine ids in rollout_targets: {targets}")
+        return targets
 
     def begin_audit_round(self) -> RoundPlan:
         """Start the audit FULL transfer after a DELTA commit (same target)."""
@@ -440,6 +511,7 @@ class WeightSyncCommitStateMachine:
             round_number=source.round_number,
             is_recovery=False,
             new_engines=False,
+            rollout_targets=source.rollout_targets,
         )
 
     def complete_audit_round(self, plan: RoundPlan, outcome: RoundOutcome) -> bool:
@@ -489,6 +561,7 @@ class WeightSyncCommitStateMachine:
             )
 
         combined_reports: list[RolloutRankReport] = []
+        seen_train_ranks: set[int] = set()
         for item in train_results:
             if item.pending:
                 train_failure = train_failure or f"training rank {item.index} pending"
@@ -504,6 +577,17 @@ class WeightSyncCommitStateMachine:
                     f"training result must be WeightSyncReport, got "
                     f"{type(result).__name__}"
                 )
+            if not 0 <= result.rank < settings.train_world_size:
+                train_failure = train_failure or (
+                    f"training rank {result.rank} out of range"
+                )
+                continue
+            if result.rank in seen_train_ranks:
+                train_failure = train_failure or (
+                    f"duplicate training rank {result.rank}"
+                )
+                continue
+            seen_train_ranks.add(result.rank)
             if result.attempt_id != plan.attempt_id:
                 stale += 1
                 train_failure = train_failure or (
@@ -526,18 +610,39 @@ class WeightSyncCommitStateMachine:
                 reported_receiver_failure.append(result.receiver_failure)
                 failed_ranks.update(int(r) for r in result.receiver_failed_ranks)
 
+        missing_train = sorted(
+            set(range(settings.train_world_size)) - seen_train_ranks
+        )
+        if missing_train:
+            train_failure = train_failure or (
+                f"missing training ranks: {missing_train}"
+            )
+
+        expected_targets = dict(plan.rollout_targets)
+        expected_engine_ids = sorted(expected_targets)
+        seen_engines: set[int] = set()
         for item in rollout_results:
             if item.pending:
-                inference_failure = inference_failure or (
-                    f"rollout engine {item.index} pending"
+                engine_id = (
+                    expected_engine_ids[item.index]
+                    if item.index < len(expected_engine_ids)
+                    else item.index
                 )
-                failed_engines.add(int(item.index))
+                inference_failure = inference_failure or (
+                    f"rollout engine {engine_id} pending"
+                )
+                failed_engines.add(int(engine_id))
                 continue
             if item.error:
-                inference_failure = inference_failure or (
-                    f"rollout engine {item.index} failed: {item.error}"
+                engine_id = (
+                    expected_engine_ids[item.index]
+                    if item.index < len(expected_engine_ids)
+                    else item.index
                 )
-                failed_engines.add(int(item.index))
+                inference_failure = inference_failure or (
+                    f"rollout engine {engine_id} failed: {item.error}"
+                )
+                failed_engines.add(int(engine_id))
                 continue
             result = item.value
             if not isinstance(result, EngineUpdateResult):
@@ -545,19 +650,53 @@ class WeightSyncCommitStateMachine:
                     f"rollout result must be EngineUpdateResult, got "
                     f"{type(result).__name__}"
                 )
+            engine_id = int(result.engine_id)
+            if engine_id not in expected_targets:
+                inference_failure = inference_failure or (
+                    f"unexpected rollout engine id {engine_id}"
+                )
+                failed_engines.update(expected_engine_ids)
+                continue
+            if engine_id in seen_engines:
+                inference_failure = inference_failure or (
+                    f"duplicate rollout engine id {engine_id}"
+                )
+                failed_engines.update(expected_engine_ids)
+                continue
+            seen_engines.add(engine_id)
+            if int(result.rank_base) != int(expected_targets[engine_id]):
+                inference_failure = inference_failure or (
+                    f"rollout engine {engine_id} rank_base {result.rank_base} != "
+                    f"{expected_targets[engine_id]}"
+                )
+                failed_engines.add(engine_id)
+                continue
             if result.attempt_id != plan.attempt_id:
                 stale += 1
                 inference_failure = inference_failure or (
                     f"stale rollout attempt {result.attempt_id} != {plan.attempt_id}"
                 )
-                failed_engines.add(int(result.engine_id))
+                failed_engines.add(engine_id)
+                continue
+            if int(result.target_version) != int(plan.target_version):
+                inference_failure = inference_failure or (
+                    f"rollout engine {engine_id} target {result.target_version} != "
+                    f"{plan.target_version}"
+                )
+                failed_engines.add(engine_id)
                 continue
             if not result.success or not result.update_success or not result.end_success:
                 inference_failure = inference_failure or (
-                    f"rollout engine {result.engine_id} failed: {result.message}"
+                    f"rollout engine {engine_id} failed: {result.message}"
                 )
-                failed_engines.add(int(result.engine_id))
+                failed_engines.add(engine_id)
                 continue
+        missing_engines = sorted(set(expected_engine_ids) - seen_engines)
+        if missing_engines:
+            inference_failure = inference_failure or (
+                f"missing rollout engine results: {missing_engines}"
+            )
+            failed_engines.update(missing_engines)
 
         if plan.mode is TransferMode.C and int(plan.protocol_version) >= PROTOCOL_VERSION:
             expected_receiver_ranks = list(
@@ -640,9 +779,11 @@ class WeightSyncCommitStateMachine:
             )
             raise WeightSyncFailStop(self._failed_stop_error)
         self._awaiting_recovery = True
+        self._recovery_in_progress = False
         self._awaiting_audit = False
         self._pending_audit_plan = None
         self._recovery_target = plan.target_version
+        self._recovery_targets = plan.rollout_targets
         self.table_epoch += 1
         self.group_epoch += 1
         self._last_round_all_committed = False
@@ -678,6 +819,7 @@ class WeightSyncCommitStateMachine:
                 f"expected {self.settings.train_world_size} commit confirmations, "
                 f"got {len(commit_results)}"
             )
+        seen_commit_ranks: set[int] = set()
         for item in commit_results:
             if error:
                 break
@@ -693,6 +835,13 @@ class WeightSyncCommitStateMachine:
                     f"commit result must be CommitConfirmation, got "
                     f"{type(result).__name__}"
                 )
+            if not 0 <= result.rank < self.settings.train_world_size:
+                error = f"commit rank {result.rank} out of range"
+                break
+            if result.rank in seen_commit_ranks:
+                error = f"duplicate commit rank {result.rank}"
+                break
+            seen_commit_ranks.add(result.rank)
             if result.attempt_id != plan.attempt_id:
                 error = (
                     f"commit rank {item.index} attempt {result.attempt_id} != "
@@ -711,12 +860,19 @@ class WeightSyncCommitStateMachine:
                     f"{result.error or 'not committed'}"
                 )
                 break
+        if not error:
+            missing_commit = sorted(
+                set(range(self.settings.train_world_size)) - seen_commit_ranks
+            )
+            if missing_commit:
+                error = f"missing commit confirmations for ranks: {missing_commit}"
         if error:
             self._failed_stop_error = error
             raise WeightSyncFailStop(error)
         self.committed_version = plan.target_version
         self._last_committed_table_epoch = plan.table_epoch
         self._awaiting_recovery = False
+        self._recovery_in_progress = False
         self._recovery_target = None
         if plan.audit_due_after:
             self._awaiting_audit = True

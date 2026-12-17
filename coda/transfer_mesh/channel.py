@@ -49,7 +49,7 @@ from .protocol import (
     validate_frame_tensor_specs,
     validate_manifest_entries,
 )
-from .topology import RankInfo, Role, partition_receivers
+from .topology import RankInfo, Role, partition_receivers, validate_mode_topology
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +312,7 @@ class TransferMeshChannel:
 
         # Partition receivers into IPC (same-GPU) and NCCL (cross-GPU) groups
         self._ipc_assignments, self._nccl_receivers = partition_receivers(gathered)
+        validate_mode_topology(self.mode, self._ipc_assignments)
 
         # Create NCCL groups for cross-GPU receivers (data + metadata)
         if self._nccl_receivers:

@@ -248,6 +248,14 @@ class SglangEngine(RolloutWorker):
         else:
             raise TimeoutError("Timeout while flushing cache.")
 
+    def confirm_shutdown(self) -> bool:
+        """Return True only when the SGLang server process has exited."""
+        process = getattr(self, "process", None)
+        if process is None:
+            return True
+        process.join(timeout=0.1)
+        return not process.is_alive()
+
     @override
     def shutdown(self):
         """Shutdown the SGLang engine and clean up resources.

@@ -2,10 +2,12 @@
 
 import pytest
 
+from coda.transfer_mesh.protocol import ProtocolError, TransferMode
 from coda.transfer_mesh.topology import (
     RankInfo,
     Role,
     partition_receivers,
+    validate_mode_topology,
 )
 
 
@@ -98,3 +100,17 @@ class TestPartitionReceivers:
         ])
         with pytest.raises(ValueError, match="Duplicate sender location"):
             partition_receivers(rank_infos)
+
+
+def test_validate_mode_topology_rejects_ipc_for_b_and_c_only():
+    ipc = {0: [2], 1: []}
+    validate_mode_topology(TransferMode.A, ipc)
+    validate_mode_topology(TransferMode.B, {0: [], 1: []})
+    validate_mode_topology(TransferMode.C, {0: [], 1: []})
+    for mode in (TransferMode.B, TransferMode.C):
+        try:
+            validate_mode_topology(mode, ipc)
+        except ProtocolError as exc:
+            assert "separated" in str(exc)
+        else:
+            raise AssertionError(f"mode {mode} accepted IPC topology")

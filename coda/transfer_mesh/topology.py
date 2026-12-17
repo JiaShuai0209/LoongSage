@@ -6,7 +6,7 @@ Detects optimal communication method between rank pairs based on GPU placement.
 from dataclasses import dataclass
 from enum import Enum
 
-from .protocol import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION
+from .protocol import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtocolError, TransferMode
 
 
 class Role(str, Enum):
@@ -92,3 +92,22 @@ def partition_receivers(
             nccl_receivers.append(rr)
 
     return ipc_assignments, nccl_receivers
+
+
+def validate_mode_topology(
+    mode: TransferMode | str,
+    ipc_assignments: dict[int, list[int]],
+) -> None:
+    """Reject co-located IPC topology for separated-deployment modes B and C.
+
+    Every rank derives ``ipc_assignments`` from the same all-gathered RankInfo,
+    so raising here rejects the whole group before any data group is created.
+    """
+    resolved = mode if isinstance(mode, TransferMode) else TransferMode(str(mode).upper())
+    if resolved in (TransferMode.B, TransferMode.C) and any(
+        receivers for receivers in ipc_assignments.values()
+    ):
+        raise ProtocolError(
+            f"TransferMode {resolved.value} requires a separated training/rollout "
+            f"deployment (no IPC co-location); got ipc_assignments={ipc_assignments}"
+        )

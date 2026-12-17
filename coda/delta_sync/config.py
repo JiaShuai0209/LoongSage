@@ -62,6 +62,17 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
             "transfer_mesh.delta_sync.dense_fallback_byte_ratio must be non-negative, "
             f"got {dense_ratio}"
         )
+    colocate = bool(required_config(config, "colocate"))
+    fully_async = bool(required_config(config, "fully_async.enable"))
+    if mode in (TransferMode.B, TransferMode.C) and colocate:
+        raise ValueError(
+            f"transfer_mesh.delta_sync.mode={mode.value} requires colocate=false "
+            "(separated training/rollout deployment)"
+        )
+    if mode is TransferMode.C and fully_async:
+        raise ValueError(
+            "transfer_mesh.delta_sync.mode=C does not support fully_async.enable=true"
+        )
     return DeltaSyncConfig(
         mode=mode,
         timeout_seconds=timeout,

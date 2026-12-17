@@ -29,6 +29,7 @@ from coda.controller.sft_sampler import SFTSampler, validate_config
 from coda.controller.weight_sync_commit import (
     WeightSyncCommitStateMachine,
     WeightSyncSettings,
+    build_weight_sync_channel_meta,
     collect_with_timeout,
     execute_recovery,
 )
@@ -276,11 +277,7 @@ class Trainer:
     def _weight_sync_settings(self) -> WeightSyncSettings:
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
         rollout_world_size = replica_utils.rollout_num_gpus(self.config.rollout)
-        num_gpus_per_node = self.config.rollout.num_gpus_per_node
-        rollout_engine_count = sum(
-            replica_utils.num_engines(replica_cfg, num_gpus_per_node)
-            for _name, replica_cfg in self.config.rollout.sglang_replicas.items()
-        )
+        rollout_engine_count = len(self.rollout_manager.rollout_engine_targets())
         settings = WeightSyncSettings.from_config(
             self.config,
             train_world_size=train_world_size,
@@ -300,6 +297,7 @@ class Trainer:
         return ready, pending
 
     def _build_channel_meta_for_plan(self, plan) -> ChannelMeta:
+        settings = self._weight_sync_state.settings
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
         rollout_world_size = replica_utils.rollout_num_gpus(self.config.rollout)
         world_size = train_world_size + rollout_world_size
@@ -314,23 +312,14 @@ class Trainer:
                 self.scheduler.get_gloo_master_address()
             )
             self.rollout_manager.clear_num_new_engines()
-        meta = ChannelMeta(
+        meta = build_weight_sync_channel_meta(
+            plan,
+            settings,
             world_size=world_size,
+            train_world_size=train_world_size,
             master_addr=self.channel_master_addr,
             gloo_port=self.channel_gloo_port,
-            train_world_size=train_world_size,
             recreate=recreate,
-            protocol_version=plan.protocol_version,
-            sync_mode=plan.sync_mode,
-            delta_enabled=plan.delta_enabled,
-            mode=plan.mode,
-            table_epoch=plan.table_epoch,
-            attempt_id=plan.attempt_id,
-            base_version=plan.base_version,
-            target_version=plan.target_version,
-            group_epoch=plan.group_epoch,
-            receiver_rules=plan.receiver_rules,
-            audit=plan.audit_round,
         )
         logger.info("[channel_meta] ChannelMeta: %s", meta)
         return meta
@@ -392,6 +381,7 @@ class Trainer:
                     ),
                     new_engines=new_engines,
                     receiver_rules=self._merged_receiver_rules,
+                    rollout_targets=self.rollout_manager.rollout_engine_targets(),
                 )
             t0 = time.perf_counter()
             meta = self._build_channel_meta_for_plan(plan)
@@ -478,6 +468,131 @@ class Trainer:
             sync_metrics,
         )
         return plan.target_version
+
+    async def train_loop(self) -> None:
+        """training loop: shared setup, then dispatch to the mode-specific loop."""
+        # resume_datasource returns the last completed step (0 if fresh);
+        # +1 because we are starting a new training round.
+        start_step = current_weight_version = self.resume_datasource() + 1
+
+        if start_step > self.config.total_steps:
+            logger.info(
+                "Training already complete: start_step=%d > total_steps=%d.",
+                start_step, self.config.total_steps,
+            )
+            return
+
+        self._initial_weight_sync(current_weight_version)
+
+        if self.is_fully_async:
+            await self._fully_async_train_loop(start_step, current_weight_version)
+        else:
+            await self._sync_train_loop(start_step, current_weight_version)
+
+        self._finalize_training()
+
+    async def _fully_async_train_loop(self, start_step: int, current_weight_version: int) -> None:
+        """Fully-async loop: a background rollout thread keeps generating while the trainer trains.
+
+        Each step the trainer pulls the whole step's groups and trains once on
+        them (mini-batches are split inside the train worker, as in sync mode),
+        so the step-start weights are exactly the policy pushed to rollout at
+        the previous boundary.
+
+        fully_async and colocate are mutually exclusive (see _validate_config),
+        so there is no offload/onload handling here.
+        """
+        self.rollout_sampler.step = start_step
+        rollout_thread = threading.Thread(
+            target=lambda: asyncio.run(self.rollout_sampler.rollout_loop()), daemon=True)
+        rollout_thread.start()
+
+        for step in range(start_step, self.config.total_steps + 1):
+            with time_marker("step", step=step):
+                with TimeMarkerAcc(step=step) as timers:
+                    with timers("rollout"):
+                        groups = await self.rollout_sampler(step)
+
+                    with timers("process_traj"):
+                        refs = self._process_traj_for_train(
+                            groups, Mode.DEFAULT, step,
+                            current_weight_version=current_weight_version,
+                        )
+
+                    if self.teacher_manager is not None:
+                        with timers("teacher"):
+                            refs = self.teacher_manager.compute_teacher(refs)
+
+                    with timers.inverse_timer("wait"), timers("train"):
+                        ray.get(self.train_manager.async_train(step, refs))
+
+                    with timers("pause_delay"):
+                        self.rollout_sampler.pause()
+
+                # Fraction of the step the trainer spent NOT training (waiting
+                # for / preparing rollout data, pausing) vs training.
+                wait = timers.elapsed("wait")
+                train = timers.elapsed("train")
+                if wait + train > 0:
+                    track({"perf/wait_ratio": wait / (wait + train)}, step=step)
+
+                with time_marker("save_ckpt", step=step):
+                    self.save_ckpt(step)
+
+                if step == self.config.total_steps:
+                    break
+
+                current_weight_version = self._sync_weights_after_train(step, current_weight_version)
+                self.rollout_sampler.resume()
+
+        self.rollout_sampler.stop()
+        rollout_thread.join(timeout=30)
+
+    async def _sync_train_loop(self, start_step: int, current_weight_version: int) -> None:
+        """Synchronous loop: rollout the whole step, then train on it."""
+        for step in range(start_step, self.config.total_steps + 1):
+            with time_marker("step", step=step):
+                with time_marker("rollout", step=step):
+                    accepted_traj_group_list = await self.rollout_sampler(step)
+
+                with time_marker("process_traj", step=step):
+                    splited_batch_refs = self._process_traj_for_train(
+                        accepted_traj_group_list, Mode.DEFAULT, step,
+                        current_weight_version=current_weight_version,
+                    )
+
+                if self.is_colocated:
+                    with time_marker("offload_rollout", step=step):
+                        self.rollout_manager._health_monitoring_pause()
+                        self.rollout_manager.offload()
+
+                splited_batch_refs = self._compute_teacher(splited_batch_refs, step)
+
+                if self.is_colocated:
+                    with time_marker("onload_train", step=step):
+                        self.train_manager.onload()
+
+                with time_marker("train", step=step):
+                    ray.get(self.train_manager.async_train(step, splited_batch_refs))
+
+                with time_marker("save_ckpt", step=step):
+                    self.save_ckpt(step)
+
+                if step == self.config.total_steps:
+                    break
+
+                if self.is_colocated:
+                    with time_marker("offload_train", step=step):
+                        self.train_manager.offload()
+                    with time_marker("onload_rollout_weights", step=step):
+                        self.rollout_manager.onload_weights()
+
+                current_weight_version = self._sync_weights_after_train(step, current_weight_version)
+
+                if self.is_colocated:
+                    with time_marker("onload_rollout_kv", step=step):
+                        self.rollout_manager.onload_kv()
+                        self.rollout_manager.health_monitoring_resume()
 
     def _sync_weights_after_train(self, step: int, current_weight_version: int) -> int:
         """Bump the weight version and push the new weights to the rollout engines."""

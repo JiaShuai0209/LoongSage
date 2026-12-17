@@ -51,6 +51,8 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
 
     base = {
         "rollout": {"use_fault_tolerance": False},
+        "colocate": False,
+        "fully_async": {"enable": False},
         "transfer_mesh": {
             "delta_sync": {
                 "mode": "C",
@@ -80,7 +82,7 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
     assert not settings_a.delta_capable
 
     bad_mode = {
-        "rollout": {"use_fault_tolerance": False},
+        **base,
         "transfer_mesh": {
             "delta_sync": {**base["transfer_mesh"]["delta_sync"], "mode": "D"}
         },
@@ -88,7 +90,7 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
     with pytest.raises(ValueError, match="invalid transfer_mesh.delta_sync.mode"):
         parse_delta_sync_config(bad_mode)
     missing = {
-        "rollout": {"use_fault_tolerance": False},
+        **base,
         "transfer_mesh": {
             "delta_sync": {k: v for k, v in base["transfer_mesh"]["delta_sync"].items() if k != "timeout"}
         },
@@ -216,3 +218,33 @@ def test_q3_explicitly_sets_expert_tensor_parallel_size_one():
     raw = _load(ROOT / "conf/qwen3_30b_a3b/dapo_h20_2node_delta.yaml")
     assert _get(raw, "megatron.model.expert_tensor_parallel_size") == 1
     assert _get(raw, "megatron.model.expert_model_parallel_size") == 4
+
+
+def test_delta_sync_topology_gates_reject_colocate_bc_and_fully_async_c():
+    import pytest
+
+    from coda.delta_sync.config import parse_delta_sync_config
+
+    def make(mode, *, colocate, fully_async):
+        return {
+            "rollout": {"use_fault_tolerance": False},
+            "colocate": colocate,
+            "fully_async": {"enable": fully_async},
+            "transfer_mesh": {
+                "delta_sync": {
+                    "mode": mode,
+                    "timeout": 10.0,
+                    "audit_freq": 0,
+                    "dense_fallback_byte_ratio": 0.8,
+                }
+            },
+        }
+
+    assert parse_delta_sync_config(make("A", colocate=True, fully_async=True)).mode.value == "A"
+    for mode in ("B", "C"):
+        with pytest.raises(ValueError, match="colocate=false"):
+            parse_delta_sync_config(make(mode, colocate=True, fully_async=False))
+    with pytest.raises(ValueError, match="fully_async"):
+        parse_delta_sync_config(make("C", colocate=False, fully_async=True))
+    # B (non-delta) may run fully_async; only C rejects it.
+    assert parse_delta_sync_config(make("B", colocate=False, fully_async=True)).mode.value == "B"

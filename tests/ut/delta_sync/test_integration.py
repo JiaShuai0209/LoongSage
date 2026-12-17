@@ -160,6 +160,8 @@ def _full_config(mode="C"):
             },
         },
         "rollout": {"use_fault_tolerance": False},
+        "colocate": False,
+        "fully_async": {"enable": False},
         "transfer_mesh": {
             "delta_sync": {
                 "mode": mode,
