@@ -185,3 +185,22 @@ def tail_is_zero(packed: torch.Tensor, bit_length: int) -> bool:
     if packed.numel() < packed_bytes(bit_length):
         return True
     return bool(((int(packed[packed_bytes(bit_length) - 1]) >> remainder) & 0xFF) == 0)
+
+
+def popcount_range(
+    packed: torch.Tensor,
+    bit_offset: int,
+    bit_length: int,
+    *,
+    tile_bits: int = 1 << 20,
+) -> int:
+    """Count set bits in an arbitrary bit range of a packed bitmap."""
+    if tile_bits <= 0:
+        raise ValueError("tile_bits must be positive")
+    total = 0
+    done = 0
+    while done < bit_length:
+        chunk = min(tile_bits, bit_length - done)
+        total += popcount(extract_bits(packed, bit_offset + done, chunk), chunk)
+        done += chunk
+    return total
