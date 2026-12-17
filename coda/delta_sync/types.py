@@ -34,5 +34,4 @@ class FullSendReason(Enum):
     ROUND_INVALIDATED = auto()
     TRACKER_UNAVAILABLE = auto()
     DELTA_DISABLED = auto()
-    AUDIT_ROUND = auto()
     RECEIVER_RULES_CHANGED = auto()

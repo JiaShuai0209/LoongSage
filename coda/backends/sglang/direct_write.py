@@ -1360,10 +1360,6 @@ def apply_stream(
     control: Optional[RoundControl] = None,
     plan=None,
     expected_device: str | torch.device | None = None,
-    audit_loader: Optional[Callable[[torch.nn.Module], None]] = None,
-    audit_freq: int = 0,
-    audit_round: Optional[int] = None,
-    audit_max_snapshot_bytes: Optional[int] = None,
 ) -> ApplyResult:
     """Apply one delta frame stream and run required post-load hooks.
 
@@ -1517,18 +1513,6 @@ def apply_stream(
 
     if expected.type == "cuda":
         torch.cuda.current_stream(expected).synchronize()
-
-    audit_due = audit_loader is not None
-    if audit_freq and audit_round is not None:
-        audit_due = should_run_audit(audit_freq, audit_round)
-    if audit_due:
-        if audit_loader is None:
-            raise StreamError(
-                "audit_freq requested an audit but no full loader was provided"
-            )
-        result.audit = audit_model(
-            model, audit_loader, max_snapshot_bytes=audit_max_snapshot_bytes
-        )
     return result
 
 
@@ -1558,42 +1542,28 @@ def model_state_bytes(model: torch.nn.Module) -> int:
     return total
 
 
-def should_run_audit(audit_freq: int, round_number: int) -> bool:
-    """Whether ``audit_freq`` triggers an audit on this round number."""
-    if audit_freq <= 0:
-        return False
-    return round_number % audit_freq == 0
+def snapshot_model_state(model: torch.nn.Module):
+    """Host byte snapshot of parameters and persistent buffers.
 
-
-def audit_model(
-    model: torch.nn.Module,
-    full_loader: Callable[[torch.nn.Module], None],
-    *,
-    max_snapshot_bytes: Optional[int] = None,
-) -> AuditResult:
-    """Snapshot parameters+buffers to host, replay full load, compare bytes.
-
-    The snapshot holds one host copy of every parameter and buffer (for
-    DSV4.1 ~66 GiB per inference rank); callers should set
-    ``max_snapshot_bytes`` (or enforce an equivalent host-memory config check)
-    before enabling audit on large models.
+    Use with :func:`compare_model_state_bytes` to replay an on-machine check:
+    snapshot after the delta round, run the same-version full load, then
+    compare bitwise without wiring audit into the production sync path.
     """
-    required = model_state_bytes(model)
-    if max_snapshot_bytes is not None and required > max_snapshot_bytes:
-        raise DirectWriteError(
-            f"audit host snapshot needs {required} bytes but limit is "
-            f"{max_snapshot_bytes}"
-        )
-    snapshot = _snapshot_tensors(model)
-    full_loader(model)
+    return _snapshot_tensors(model)
+
+
+def compare_model_state_bytes(snapshot, model: torch.nn.Module) -> AuditResult:
+    """Compare a :func:`snapshot_model_state` snapshot with ``model`` bytes."""
     checked_bytes = 0
+    named_params = dict(model.named_parameters())
+    named_buffers = dict(model.named_buffers())
     for key, (dtype, shape, expected_raw) in snapshot.items():
         if key.startswith("buffer:"):
             name = key[len("buffer:") :]
-            tensor = dict(model.named_buffers()).get(name)
+            tensor = named_buffers.get(name)
         else:
             name = key
-            tensor = dict(model.named_parameters()).get(name)
+            tensor = named_params.get(name)
         if tensor is None or tensor.dtype != dtype or tuple(tensor.shape) != shape:
             return AuditResult(
                 ok=False,
@@ -1630,3 +1600,27 @@ def audit_model(
         checked_tensors=len(snapshot),
         checked_bytes=checked_bytes,
     )
+
+
+def audit_model(
+    model: torch.nn.Module,
+    full_loader: Callable[[torch.nn.Module], None],
+    *,
+    max_snapshot_bytes: Optional[int] = None,
+) -> AuditResult:
+    """Snapshot parameters+buffers to host, replay full load, compare bytes.
+
+    The snapshot holds one host copy of every parameter and buffer (for
+    DSV4.1 ~66 GiB per inference rank); callers should set
+    ``max_snapshot_bytes`` (or enforce an equivalent host-memory config check)
+    before enabling audit on large models.
+    """
+    required = model_state_bytes(model)
+    if max_snapshot_bytes is not None and required > max_snapshot_bytes:
+        raise DirectWriteError(
+            f"audit host snapshot needs {required} bytes but limit is "
+            f"{max_snapshot_bytes}"
+        )
+    snapshot = snapshot_model_state(model)
+    full_loader(model)
+    return compare_model_state_bytes(snapshot, model)

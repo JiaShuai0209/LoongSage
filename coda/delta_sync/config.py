@@ -17,7 +17,6 @@ from coda.transfer_mesh.protocol import (
 class DeltaSyncConfig:
     mode: TransferMode
     timeout_seconds: float
-    audit_freq: int
     dense_fallback_byte_ratio: float
 
 
@@ -49,11 +48,6 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
         raise ValueError(
             f"transfer_mesh.delta_sync.timeout must be finite and positive, got {timeout}"
         )
-    audit_freq = int(required_config(config, "transfer_mesh.delta_sync.audit_freq"))
-    if audit_freq < 0:
-        raise ValueError(
-            f"transfer_mesh.delta_sync.audit_freq must be non-negative, got {audit_freq}"
-        )
     dense_ratio = float(
         required_config(config, "transfer_mesh.delta_sync.dense_fallback_byte_ratio")
     )
@@ -76,7 +70,6 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
     return DeltaSyncConfig(
         mode=mode,
         timeout_seconds=timeout,
-        audit_freq=audit_freq,
         dense_fallback_byte_ratio=dense_ratio,
     )
 
@@ -89,7 +82,6 @@ class WeightSyncSettings:
     mode: TransferMode
     protocol_version: int
     timeout_seconds: float
-    audit_freq: int
     use_fault_tolerance: bool
     dense_fallback_byte_ratio: float
 
@@ -124,7 +116,6 @@ class WeightSyncSettings:
                 PROTOCOL_VERSION if mode is TransferMode.C else LEGACY_PROTOCOL_VERSION
             ),
             timeout_seconds=parsed.timeout_seconds,
-            audit_freq=parsed.audit_freq,
             use_fault_tolerance=bool(
                 required_config(config, "rollout.use_fault_tolerance")
             ),

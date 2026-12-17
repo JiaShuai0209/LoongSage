@@ -393,10 +393,7 @@ class MegatronActorWorker(MegatronTrainWorker):
 
     def _finish_weight_sync(self, report: WeightSyncReport) -> WeightSyncReport:
         if self._delta_tracker is not None and report.mode is TransferMode.C:
-            if report.audit_round:
-                if not report.success:
-                    self._delta_tracker.mark_invalidated()
-            elif report.success:
+            if report.success:
                 self._delta_tracker.prepare_round(
                     report.target_version, report.attempt_id
                 )
@@ -719,7 +716,6 @@ class MegatronActorWorker(MegatronTrainWorker):
             target_version=channel_meta.target_version,
             table_epoch=channel_meta.table_epoch,
             group_epoch=channel_meta.group_epoch,
-            audit_round=bool(channel_meta.audit),
         )
         try:
             send_channel = create_sender_channel(channel_meta)
@@ -745,15 +741,10 @@ class MegatronActorWorker(MegatronTrainWorker):
                 self._delta_tracker_reason,
             )
             if channel_meta.sync_mode is SyncMode.FULL:
-                full_reason = (
-                    FullSendReason.AUDIT_ROUND
-                    if channel_meta.audit
-                    else (force_reason or FullSendReason.MANDATORY_RELOAD)
-                )
                 plan = build_full_plan(
                     table,
                     channel_meta,
-                    reason=full_reason,
+                    reason=force_reason or FullSendReason.MANDATORY_RELOAD,
                     groups=result.groups,
                 )
             else:

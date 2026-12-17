@@ -109,7 +109,6 @@ class RoundControl:
     plan: bytes = b""
     tensor_count: int = 0
     receiver_rules_digest: str = ""
-    audit: bool = False
 
     def __post_init__(self) -> None:
         self.sync_mode = _coerce_sync_mode(self.sync_mode)

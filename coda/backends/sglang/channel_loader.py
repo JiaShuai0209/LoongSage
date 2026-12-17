@@ -31,8 +31,6 @@ from coda.delta_sync.types import TensorEncoding
 from dataclasses import dataclass
 
 from coda.delta_sync.reports import (
-    ReportAuditMismatch,
-    ReportAuditResult,
     RolloutDirectStats,
     RolloutRankReport,
 )
@@ -53,26 +51,6 @@ META_TENSOR_NAME = "__coda_channel_meta__"
 @dataclass
 class FullLoadResult:
     recording: object = None
-    audit: object = None
-
-
-def _to_report_audit(audit) -> ReportAuditResult | None:
-    if audit is None:
-        return None
-    mismatch = None
-    if audit.mismatch is not None:
-        mismatch = ReportAuditMismatch(
-            name=audit.mismatch.name,
-            byte_offset=int(audit.mismatch.byte_offset),
-            expected_byte=int(audit.mismatch.expected_byte),
-            actual_byte=int(audit.mismatch.actual_byte),
-        )
-    return ReportAuditResult(
-        ok=bool(audit.ok),
-        mismatch=mismatch,
-        checked_tensors=int(audit.checked_tensors),
-        checked_bytes=int(audit.checked_bytes),
-    )
 
 
 def _peak_memory_bytes() -> int:
@@ -143,7 +121,7 @@ def _full_tensors_from_frames(channel, meta, control, state: dict):
 
 def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | None:
     """Full round: baseline raw path or v2 control+recording+validated stream."""
-    from coda.backends.sglang.direct_write import audit_model, record_full_load
+    from coda.backends.sglang.direct_write import record_full_load
 
     if not getattr(meta, "delta_enabled", False):
         # A/B baseline path: legacy full load only; no recording and no control frame.
@@ -174,33 +152,14 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
     def tensor_stream():
         yield from _full_tensors_from_frames(channel, meta, control, state)
 
-    audit_result = None
-    if getattr(meta, "audit", False):
-        holder = {}
-
-        def full_loader(target_model):
-            holder["recording"] = record_full_load(
-                target_model,
-                tensor_stream(),
-                manifest=control.manifest,
-                table_epoch=control.table_epoch,
-                static_excluded=getattr(target_model, "_coda_static_excluded", ()),
-                expected_device=default_expected_device(),
-            )
-
-        audit_result = audit_model(model, full_loader)
-        recording = holder.get("recording")
-        if recording is None:
-            raise ProtocolError("audit full load did not produce a recording")
-    else:
-        recording = record_full_load(
-            model,
-            tensor_stream(),
-            manifest=control.manifest,
-            table_epoch=control.table_epoch,
-            static_excluded=getattr(model, "_coda_static_excluded", ()),
-            expected_device=default_expected_device(),
-        )
+    recording = record_full_load(
+        model,
+        tensor_stream(),
+        manifest=control.manifest,
+        table_epoch=control.table_epoch,
+        static_excluded=getattr(model, "_coda_static_excluded", ()),
+        expected_device=default_expected_device(),
+    )
     if not state["end_seen"] or not state["exhausted"]:
         raise ProtocolError(
             "full loader returned before consuming the complete validated stream"
@@ -217,9 +176,8 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
     recording.base_version = control.base_version
     recording.target_version = control.target_version
     recording.group_epoch = control.group_epoch
-    if audit_result is None or audit_result.ok:
-        model._coda_delta_recording = recording
-    return FullLoadResult(recording=recording, audit=audit_result)
+    model._coda_delta_recording = recording
+    return FullLoadResult(recording=recording)
 
 
 def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
@@ -326,7 +284,6 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
                     post_load_weights_calls=int(result.post_load_weights_calls),
                 ),
                 peak_memory_bytes=_peak_memory_bytes(),
-                audit_result=_to_report_audit(result.audit),
             )
         else:
             load_result = load_full_round(model, channel, meta)
@@ -356,9 +313,6 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
                     ),
                 ),
                 peak_memory_bytes=_peak_memory_bytes(),
-                audit_result=_to_report_audit(
-                    load_result.audit if load_result is not None else None
-                ),
             )
             result = load_result
     except (ProtocolError, RuntimeError, ValueError, KeyError, OSError) as exc:

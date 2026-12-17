@@ -398,5 +398,4 @@ transfer_mesh:
   delta_sync:
     mode: A                          # A legacy full | B source-only full | C delta
     timeout: 600.0                   # seconds; ray.wait bound + report-exchange gloo timeout
-    audit_freq: 0                    # >0: every N-th DELTA sync runs an audit FULL comparison
     dense_fallback_byte_ratio: 0.8   # delta bytes / full bytes threshold

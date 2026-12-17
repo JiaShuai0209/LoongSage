@@ -1,4 +1,4 @@
-"""Pure state-machine tests for weight sync commit, audit and recovery."""
+"""Pure state-machine tests for weight sync commit and failure handling."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from coda.delta_sync.receiver_rules import ReceiverRules
 from coda.delta_sync.reports import (
     CommitConfirmation,
     EngineUpdateResult,
-    ReportAuditResult,
     RolloutRankReport,
     WeightSyncReport,
 )
@@ -50,7 +49,6 @@ def _settings(**overrides):
         mode=TransferMode.C,
         protocol_version=2,
         timeout_seconds=5.0,
-        audit_freq=0,
         use_fault_tolerance=True,
         dense_fallback_byte_ratio=0.8,
     )
@@ -75,14 +73,12 @@ def _receiver_reports(
     attempt=None,
     target=None,
     sync_mode=None,
-    audit_ok=None,
     include_rules=True,
 ):
     attempt = plan.attempt_id if attempt is None else attempt
     target = plan.target_version if target is None else target
     mode = plan.sync_mode if sync_mode is None else sync_mode
     rules = _rules() if mode is SyncMode.FULL and include_rules else None
-    audit = None if audit_ok is None else ReportAuditResult(ok=audit_ok)
     return [
         RolloutRankReport(
             rank=2 + index,
@@ -92,7 +88,6 @@ def _receiver_reports(
             error="" if success else "receiver failed",
             sync_mode=mode,
             receiver_rules=rules,
-            audit_result=audit,
         )
         for index in range(2)
     ]
@@ -206,18 +201,6 @@ def _ready_state(**settings):
     assert outcome.success, outcome.error
     state.commit_round(plan, _commit_items(plan))
     assert state.committed_version == 1
-    if state.awaiting_audit:
-        audit_plan = state.begin_audit_round()
-        outcome = state.evaluate_round(
-            audit_plan,
-            train_results=_train_items(
-                audit_plan,
-                reports=_receiver_reports(audit_plan, audit_ok=True),
-            ),
-            rollout_results=_engine_items(audit_plan),
-        )
-        assert outcome.success, outcome.error
-        state.complete_audit_round(audit_plan, outcome)
     return state
 
 
@@ -456,115 +439,6 @@ def test_commit_barrier_requires_matching_attempt_and_confirmations():
         state.commit_round(plan, pending_commit)
     assert state.committed_version == 0
     assert state.phase is SyncPhase.FAILED
-
-
-def test_audit_round_runs_after_delta_commit_and_does_not_advance_version():
-    state = _ready_state(audit_freq=1)
-    # _ready_state committed the initial FULL round (round_number=1)
-    plan_delta = state.begin_round()
-    assert plan_delta.round_number == 2
-    assert plan_delta.sync_mode is SyncMode.DELTA
-    assert plan_delta.audit_due_after is True
-    outcome = state.evaluate_round(
-        plan_delta,
-        train_results=_train_items(
-            plan_delta, reports=_receiver_reports(plan_delta)
-        ),
-        rollout_results=_engine_items(plan_delta),
-    )
-    assert outcome.success
-    state.commit_round(plan_delta, _commit_items(plan_delta))
-    assert state.committed_version == 2
-    assert state.awaiting_audit
-    assert not state.allow_sampling()
-
-    version_before_audit = state.committed_version
-    audit_plan = state.begin_audit_round()
-    assert audit_plan.audit_round is True
-    assert audit_plan.sync_mode is SyncMode.FULL
-    assert audit_plan.target_version == plan_delta.target_version
-    assert audit_plan.attempt_id > plan_delta.attempt_id
-    assert audit_plan.force_full_reason is FullSendReason.AUDIT_ROUND
-    audit_outcome = state.evaluate_round(
-        audit_plan,
-        train_results=_train_items(
-            audit_plan,
-            reports=_receiver_reports(audit_plan, audit_ok=True),
-        ),
-        rollout_results=_engine_items(audit_plan),
-    )
-    assert audit_outcome.success
-    # audit transfer itself must never go through commit_round
-    with pytest.raises(WeightSyncFailStop):
-        state.commit_round(audit_plan, _commit_items(audit_plan))
-    # use a fresh state check for completion path
-    state2 = _ready_state(audit_freq=1)
-    p = state2.begin_round()
-    state2.evaluate_round(
-        p,
-        train_results=_train_items(p, reports=_receiver_reports(p)),
-        rollout_results=_engine_items(p),
-    )
-    state2.commit_round(p, _commit_items(p))
-    ap = state2.begin_audit_round()
-    assert state2.committed_version == version_before_audit
-    ao = state2.evaluate_round(
-        ap,
-        train_results=_train_items(
-            ap, reports=_receiver_reports(ap, audit_ok=True)
-        ),
-        rollout_results=_engine_items(ap),
-    )
-    assert ao.success
-    state2.complete_audit_round(ap, ao)
-    assert state2.committed_version == version_before_audit
-    assert state2.allow_sampling()
-    next_plan = state2.begin_round()
-    assert next_plan.target_version == version_before_audit + 1
-    assert next_plan.sync_mode is SyncMode.DELTA
-
-
-def test_audit_mismatch_fail_stops_without_advancing_version():
-    state = _ready_state(audit_freq=1)
-    plan = state.begin_round()
-    state.evaluate_round(
-        plan,
-        train_results=_train_items(plan, reports=_receiver_reports(plan)),
-        rollout_results=_engine_items(plan),
-    )
-    state.commit_round(plan, _commit_items(plan))
-    committed_after_delta = state.committed_version
-    audit_plan = state.begin_audit_round()
-    audit_outcome = state.evaluate_round(
-        audit_plan,
-        train_results=_train_items(
-            audit_plan,
-            reports=_receiver_reports(audit_plan, audit_ok=False),
-        ),
-        rollout_results=_engine_items(audit_plan),
-    )
-    assert not audit_outcome.success
-    assert audit_outcome.failure_side == "inference"
-    with pytest.raises(WeightSyncFailStop):
-        state.fail_round(audit_plan, audit_outcome)
-    assert state.committed_version == committed_after_delta
-    assert state.phase is SyncPhase.FAILED
-    assert not state.allow_sampling()
-
-
-def test_audit_result_ok_false_never_commits_regular_round():
-    state = _ready_state()
-    plan = state.begin_round()
-    reports = _receiver_reports(plan, audit_ok=False)
-    outcome = state.evaluate_round(
-        plan,
-        train_results=_train_items(plan, reports=reports),
-        rollout_results=_engine_items(plan),
-    )
-    assert not outcome.success
-    assert outcome.failure_side == "inference"
-    assert "audit mismatch" in outcome.error
-    assert state.committed_version == 1
 
 
 def test_new_engines_and_rule_change_force_full():

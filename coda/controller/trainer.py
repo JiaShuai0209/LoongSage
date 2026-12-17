@@ -345,95 +345,70 @@ class Trainer:
             raise RuntimeError("weight sync state is not initialized")
         total_start = time.perf_counter()
         recovery_seconds = 0.0
-        normal_train_values: list = []
-        normal_rollout_values: list = []
-        audit_train_values: list = []
-        audit_rollout_values: list = []
-        plan = None
-        while True:
-            if self.config.rollout.use_fault_tolerance:
-                logger.info("[channel_meta] recovering faulty engines ...")
-                t0 = time.perf_counter()
-                self.rollout_manager.recover_faulty_engines()
-                recovery_seconds += time.perf_counter() - t0
-            new_engines = self.rollout_manager.num_new_engines > 0
-            if plan is None:
-                plan = state.begin_round(
-                    target_version=target_version,
-                    new_engines=new_engines,
-                    receiver_rules=self._merged_receiver_rules,
-                    rollout_targets=self.rollout_manager.rollout_engine_targets(),
-                )
+        if self.config.rollout.use_fault_tolerance:
+            logger.info("[channel_meta] recovering faulty engines ...")
             t0 = time.perf_counter()
-            meta = self._build_channel_meta_for_plan(plan)
-            if plan.recreate:
-                recovery_seconds += time.perf_counter() - t0
-            train_refs = self.train_manager.async_update_weights(meta)
-            rollout_refs = self.rollout_manager.async_update_weights(
-                meta, weight_version=plan.target_version
+            self.rollout_manager.recover_faulty_engines()
+            recovery_seconds += time.perf_counter() - t0
+        new_engines = self.rollout_manager.num_new_engines > 0
+        plan = state.begin_round(
+            target_version=target_version,
+            new_engines=new_engines,
+            receiver_rules=self._merged_receiver_rules,
+            rollout_targets=self.rollout_manager.rollout_engine_targets(),
+        )
+        t0 = time.perf_counter()
+        meta = self._build_channel_meta_for_plan(plan)
+        if plan.recreate:
+            recovery_seconds += time.perf_counter() - t0
+        train_refs = self.train_manager.async_update_weights(meta)
+        rollout_refs = self.rollout_manager.async_update_weights(
+            meta, weight_version=plan.target_version
+        )
+        results, timed_out = collect_with_timeout(
+            [("train", train_refs), ("rollout", rollout_refs)],
+            wait_fn=self._ray_wait,
+            get_fn=ray.get,
+            timeout_seconds=state.settings.timeout_seconds,
+        )
+        train_items = results.get("train", [])
+        rollout_items = results.get("rollout", [])
+        outcome = state.evaluate_round(
+            plan,
+            train_results=train_items,
+            rollout_results=rollout_items,
+            timed_out=timed_out,
+        )
+        if not outcome.success:
+            state.fail_round(plan, outcome)
+        train_values = [item.value for item in train_items if item.value is not None]
+        rollout_values = [item.value for item in rollout_items if item.value is not None]
+        commit_refs = self.train_manager.async_commit_weight_version(
+            plan.target_version, plan.attempt_id
+        )
+        commit_results, commit_timed_out = collect_with_timeout(
+            [("commit", commit_refs)],
+            wait_fn=self._ray_wait,
+            get_fn=ray.get,
+            timeout_seconds=state.settings.timeout_seconds,
+        )
+        if commit_timed_out:
+            logger.error(
+                "[weight_sync] commit barrier timed out for target=%s attempt=%s",
+                plan.target_version,
+                plan.attempt_id,
             )
-            results, timed_out = collect_with_timeout(
-                [("train", train_refs), ("rollout", rollout_refs)],
-                wait_fn=self._ray_wait,
-                get_fn=ray.get,
-                timeout_seconds=state.settings.timeout_seconds,
-            )
-            train_items = results.get("train", [])
-            rollout_items = results.get("rollout", [])
-            outcome = state.evaluate_round(
-                plan,
-                train_results=train_items,
-                rollout_results=rollout_items,
-                timed_out=timed_out,
-            )
-            if not outcome.success:
-                state.fail_round(plan, outcome)
-            train_values = [item.value for item in train_items if item.value is not None]
-            rollout_values = [item.value for item in rollout_items if item.value is not None]
-            if plan.audit_round:
-                state.complete_audit_round(plan, outcome)
-                audit_train_values = train_values
-                audit_rollout_values = rollout_values
-                break
-            commit_refs = self.train_manager.async_commit_weight_version(
-                plan.target_version, plan.attempt_id
-            )
-            commit_results, commit_timed_out = collect_with_timeout(
-                [("commit", commit_refs)],
-                wait_fn=self._ray_wait,
-                get_fn=ray.get,
-                timeout_seconds=state.settings.timeout_seconds,
-            )
-            if commit_timed_out:
-                logger.error(
-                    "[weight_sync] commit barrier timed out for target=%s attempt=%s",
-                    plan.target_version,
-                    plan.attempt_id,
-                )
-            state.commit_round(plan, commit_results.get("commit", []))
-            normal_train_values = train_values
-            normal_rollout_values = rollout_values
-            self._update_merged_receiver_rules(train_values)
-            if plan.audit_due_after:
-                plan = state.begin_audit_round()
-                continue
-            break
-        self._last_weight_sync_train_values = normal_train_values
-        self._last_weight_sync_rollout_values = normal_rollout_values
+        state.commit_round(plan, commit_results.get("commit", []))
+        self._last_weight_sync_train_values = train_values
+        self._last_weight_sync_rollout_values = rollout_values
+        self._update_merged_receiver_rules(train_values)
         total_seconds = time.perf_counter() - total_start
         steady_seconds = max(total_seconds - recovery_seconds, 0.0)
         sync_metrics = merge_weight_sync_metrics(
-            normal_train_values,
-            normal_rollout_values,
+            train_values,
+            rollout_values,
             recovery_seconds=recovery_seconds,
         )
-        if audit_train_values:
-            audit_metrics = merge_weight_sync_metrics(
-                audit_train_values, audit_rollout_values
-            )
-            for key in ("delta/audit_checked", "delta/audit_mismatch"):
-                if key in audit_metrics:
-                    sync_metrics[key] = audit_metrics[key]
         sync_metrics["timing/update_weights"] = round(steady_seconds, 4)
         track_step = step if step is not None else plan.round_number
         track(sync_metrics, track_step)

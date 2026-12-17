@@ -15,9 +15,10 @@ from coda.backends.sglang.direct_write import (
     SliceTarget,
     StreamError,
     apply_stream,
+    compare_model_state_bytes,
+    snapshot_model_state,
     audit_model,
     record_full_load,
-    should_run_audit,
 )
 from coda.delta_sync import bitmap
 from coda.delta_sync.types import TensorEncoding
@@ -599,12 +600,6 @@ def test_channel_loader_full_recording_then_delta_round():
     assert model.post_load_calls == before_post + 1
     reference = _full_reference(new_sources)
     _assert_states_bitwise_equal(model, reference)
-
-def test_audit_frequency_helper():
-    assert should_run_audit(2, 4)
-    assert should_run_audit(1, 0)
-    assert not should_run_audit(2, 3)
-    assert not should_run_audit(0, 0)
 
 class _BigModel(torch.nn.Module):
     N = 2_000_000
@@ -1263,7 +1258,7 @@ def test_apply_local_scalar_reads_constant_across_target_count():
     assert reads[0] <= 1
 
 
-def test_audit_full_after_delta_detects_wrong_direct_write_and_passes_when_ok():
+def test_on_machine_snapshot_compare_detects_wrong_direct_write():
     model, old_sources, recording = _record()
     new_sources = clone_sources(old_sources)
     new_map = sources_to_dict(new_sources)
@@ -1280,62 +1275,17 @@ def test_audit_full_after_delta_detects_wrong_direct_write_and_passes_when_ok():
     frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
     control = _control_for(recording, encodings)
     apply_stream(model, frames, recording, control=control, expected_device="cpu")
+    reference = _full_reference(new_sources)
 
-    class _AuditChannel:
-        def __init__(self, control, frames):
-            self.control = control
-            self.frames = frames
+    # On-machine helper: snapshot after delta, compare against full replay model bitwise.
+    snapshot = snapshot_model_state(model)
+    good = compare_model_state_bytes(snapshot, reference)
+    assert good.ok is True and good.mismatch is None
 
-        def receive_round_control(self, **kwargs):
-            assert kwargs["expected_sync_mode"] is SyncMode.FULL
-            return self.control
-
-        def iter_frames(self, **kwargs):
-            yield from self.frames
-
-    manifest = list(MANIFEST_ENTRIES)
-    digest = manifest_digest(manifest)
-    full_control = RoundControl(
-        sync_mode=SyncMode.FULL,
-        protocol_version=PROTOCOL_VERSION,
-        table_epoch=recording.table_epoch,
-        attempt_id=7,
-        base_version=0,
-        target_version=0,
-        group_epoch=0,
-        manifest=manifest,
-        manifest_digest=digest,
-    )
-    full_meta = ChannelMeta(
-        master_addr="127.0.0.1",
-        world_size=1,
-        train_world_size=1,
-        protocol_version=PROTOCOL_VERSION,
-        delta_enabled=True,
-        table_epoch=recording.table_epoch,
-        attempt_id=7,
-        base_version=0,
-        target_version=0,
-        group_epoch=0,
-        sync_mode=SyncMode.FULL,
-        audit=True,
-    )
-    full_frames = _full_frames(
-        new_sources, table_epoch=recording.table_epoch, attempt_id=7
-    )
-    # Clean audit passes bitwise.
-    good_result = channel_loader.load_full_round(
-        model, _AuditChannel(full_control, full_frames), full_meta
-    )
-    assert good_result.audit is not None and good_result.audit.ok is True
-
-    # Simulate a wrong direct write into the delta-applied model.
     with torch.no_grad():
         model.col.weight[0, 0] += 123.0
-    bad_result = channel_loader.load_full_round(
-        model, _AuditChannel(full_control, full_frames), full_meta
-    )
-    assert bad_result.audit is not None
-    assert bad_result.audit.ok is False
-    assert bad_result.audit.mismatch is not None
-    assert bad_result.audit.mismatch.name == "col.weight"
+    bad_snapshot = snapshot_model_state(model)
+    bad = compare_model_state_bytes(bad_snapshot, reference)
+    assert bad.ok is False
+    assert bad.mismatch is not None
+    assert bad.mismatch.name == "col.weight"

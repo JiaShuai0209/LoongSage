@@ -20,22 +20,6 @@ from coda.transfer_mesh.protocol import SyncMode, TransferMode
 
 
 @dataclass(frozen=True)
-class ReportAuditMismatch:
-    name: str
-    byte_offset: int
-    expected_byte: int
-    actual_byte: int
-
-
-@dataclass(frozen=True)
-class ReportAuditResult:
-    ok: bool
-    mismatch: Optional[ReportAuditMismatch] = None
-    checked_tensors: int = 0
-    checked_bytes: int = 0
-
-
-@dataclass(frozen=True)
 class RolloutDirectStats:
     direct_ops: int = 0
     direct_elements: int = 0
@@ -59,7 +43,6 @@ class RolloutRankReport:
     receiver_rules: Optional["ReceiverRules"] = None
     direct_stats: RolloutDirectStats = field(default_factory=RolloutDirectStats)
     peak_memory_bytes: int = 0
-    audit_result: Optional[ReportAuditResult] = None
 
 
 @dataclass
@@ -76,7 +59,6 @@ class WeightSyncReport:
     mode: TransferMode = TransferMode.A
     sync_mode: SyncMode = SyncMode.FULL
     protocol_version: int = 1
-    audit_round: bool = False
     train_success: bool = True
     success: bool = True
     error: str = ""
@@ -156,7 +138,6 @@ def validate_rollout_reports(
     target_version: int,
     sync_mode: SyncMode,
     require_rules_for_full: bool = True,
-    require_audit: bool = False,
 ) -> RolloutReportValidation:
     """Validate collected rollout reports; collect failed ranks for recovery."""
     expected = sorted(int(rank) for rank in expected_ranks)
@@ -214,10 +195,6 @@ def validate_rollout_reports(
             )
         elif sync_mode is SyncMode.FULL and require_rules_for_full and report.receiver_rules is None:
             rank_error = f"rollout rank {rank} full report missing receiver_rules"
-        elif report.audit_result is not None and not report.audit_result.ok:
-            rank_error = f"rollout rank {rank} audit mismatch"
-        elif require_audit and report.audit_result is None:
-            rank_error = f"rollout rank {rank} missing audit result"
         if rank_error:
             errors.append(rank_error)
             failed.add(rank)

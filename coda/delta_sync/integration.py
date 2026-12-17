@@ -1829,7 +1829,6 @@ def build_round_control(
         plan=plan.encodings_bytes() if sync_mode is SyncMode.DELTA else b"",
         tensor_count=table.tensor_count,
         receiver_rules_digest=receiver_rules_digest,
-        audit=bool(_attr(meta, "audit", False)),
     )
 
 
@@ -1974,7 +1973,6 @@ def run_packed_round(
         target_version=control.target_version,
         table_epoch=control.table_epoch,
         group_epoch=control.group_epoch,
-        audit_round=bool(getattr(control, "audit", False)),
         receiver_rules_digest=control.receiver_rules_digest,
     )
     _reset_peak_memory()
@@ -2034,7 +2032,6 @@ def run_packed_round(
             target_version=control.target_version,
             sync_mode=control.sync_mode,
             require_rules_for_full=(control.sync_mode is SyncMode.FULL),
-            require_audit=bool(getattr(control, "audit", False)),
         )
         if not validation.ok:
             report.receiver_failure = validation.error

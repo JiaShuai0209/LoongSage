@@ -90,15 +90,6 @@ def merge_weight_sync_metrics(
     metrics["mem/delta_peak_rollout"] = float(
         max((int(report.peak_memory_bytes) for report in receiver_reports), default=0)
     )
-    audit_mismatches = 0
-    audit_checked = 0
-    for report in receiver_reports:
-        if report.audit_result is not None:
-            audit_checked += 1
-            if not report.audit_result.ok:
-                audit_mismatches += 1
-    metrics["delta/audit_mismatch"] = float(audit_mismatches)
-    metrics["delta/audit_checked"] = float(audit_checked)
 
     segment_max: dict[str, float] = {
         "delta_hook": 0.0,

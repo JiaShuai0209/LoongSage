@@ -7,7 +7,6 @@ import pytest
 from coda.delta_sync.receiver_rules import ReceiverRules
 from coda.delta_sync.reports import (
     EngineUpdateResult,
-    ReportAuditResult,
     RolloutRankReport,
     WeightSyncReport,
 )
@@ -42,7 +41,6 @@ def _receiver(rank=2, **overrides):
         sync_mode=SyncMode.DELTA,
         receiver_rules=None,
         peak_memory_bytes=2048,
-        audit_result=ReportAuditResult(ok=True),
     )
     base.update(overrides)
     return RolloutRankReport(**base)
@@ -159,7 +157,6 @@ def test_merged_metrics_uses_explicit_source_and_dataclass_reports():
         "timing/sync_recovery",
         "mem/delta_peak_train",
         "mem/delta_peak_rollout",
-        "delta/audit_mismatch",
     }
     assert required <= set(metrics)
     assert metrics["delta/sync_mode"] == 1.0
@@ -181,7 +178,6 @@ def test_merged_metrics_uses_explicit_source_and_dataclass_reports():
     assert metrics["timing/sync_recovery"] == 0.25
     assert metrics["mem/delta_peak_train"] == 8192.0
     assert metrics["mem/delta_peak_rollout"] == 2048.0
-    assert metrics["delta/audit_mismatch"] == 0.0
 
 
 def test_metrics_require_exactly_one_broadcast_source():
@@ -216,7 +212,6 @@ def test_skip_only_round_payload_zero_but_metadata_counted():
                 target_version=4,
                 sync_mode=SyncMode.DELTA,
                 peak_memory_bytes=0,
-                audit_result=None,
             )
         ],
     )
@@ -246,7 +241,7 @@ def test_skip_only_round_payload_zero_but_metadata_counted():
     assert metrics["delta/full_tasks"] == 0.0
 
 
-def test_full_round_reason_and_audit_mismatch_reported():
+def test_full_round_reason_reported():
     source = _report(
         rank=0,
         attempt_id=1,
@@ -263,7 +258,6 @@ def test_full_round_reason_and_audit_mismatch_reported():
                 target_version=1,
                 sync_mode=SyncMode.FULL,
                 receiver_rules=ReceiverRules(manifest_digest="d"),
-                audit_result=ReportAuditResult(ok=False),
             )
         ],
     )
@@ -271,5 +265,3 @@ def test_full_round_reason_and_audit_mismatch_reported():
     assert metrics["delta/sync_mode"] == 0.0
     assert metrics["delta/fallback_full"] == 1.0
     assert metrics["delta/full_reason/MANDATORY_RELOAD"] == 1.0
-    assert metrics["delta/audit_mismatch"] == 1.0
-    assert metrics["delta/audit_checked"] == 1.0

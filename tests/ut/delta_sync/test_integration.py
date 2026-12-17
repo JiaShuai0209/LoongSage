@@ -167,7 +167,6 @@ def _full_config(mode="C"):
             "delta_sync": {
                 "mode": mode,
                 "timeout": 10.0,
-                "audit_freq": 0,
                 "dense_fallback_byte_ratio": 0.8,
             }
         },

@@ -39,7 +39,7 @@ def test_default_config_keeps_delta_disabled_in_mode_a():
     assert "enable" not in ds
     assert ds["mode"] == "A"
     assert "timeout" in ds and ds["timeout"] > 0
-    assert "audit_freq" in ds and ds["audit_freq"] == 0
+    assert "audit_freq" not in ds
     assert "dense_fallback_byte_ratio" in ds
 
 
@@ -57,7 +57,6 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
             "delta_sync": {
                 "mode": "C",
                 "timeout": 12.5,
-                "audit_freq": 3,
                 "dense_fallback_byte_ratio": 0.7,
             }
         },
@@ -65,7 +64,6 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
     parsed = parse_delta_sync_config(base)
     assert parsed.mode is TransferMode.C
     assert parsed.timeout_seconds == 12.5
-    assert parsed.audit_freq == 3
     settings = WeightSyncSettings.from_config(
         base, train_world_size=2, rollout_world_size=4, rollout_engine_count=2
     )
@@ -113,7 +111,6 @@ CASES = {
         "expected_engines": 2,
         "rollout_gpus": 4,
         "dp": 4,
-        "audit_freq": 1,
     },
     "conf/qwen3.8_27b/dapo_h20_1node_delta.yaml": {
         "train_gpus": 4,
@@ -128,7 +125,6 @@ CASES = {
         "expected_engines": 1,
         "rollout_gpus": 4,
         "dp": 1,
-        "audit_freq": 10,
     },
     "conf/qwen3_30b_a3b/dapo_h20_2node_delta.yaml": {
         "train_gpus": 8,
@@ -143,7 +139,6 @@ CASES = {
         "expected_engines": 2,
         "rollout_gpus": 8,
         "dp": 4,
-        "audit_freq": 10,
     },
 }
 
@@ -166,7 +161,7 @@ def test_qwen_delta_configs_match_plan_preconditions_and_topology():
         assert "enable" not in ds
         assert ds["mode"] == "C"
         assert ds["timeout"] > 0
-        assert ds["audit_freq"] == expected["audit_freq"]
+        assert "audit_freq" not in ds
         assert "enable" not in _get(raw, "transfer_mesh.delta_sync")
 
         # Topology: training.
@@ -234,7 +229,6 @@ def test_delta_sync_topology_gates_reject_colocate_bc_and_fully_async_c():
                 "delta_sync": {
                     "mode": mode,
                     "timeout": 10.0,
-                    "audit_freq": 0,
                     "dense_fallback_byte_ratio": 0.8,
                 }
             },

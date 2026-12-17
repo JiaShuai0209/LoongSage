@@ -57,8 +57,6 @@ class RoundPlan:
     protocol_version: int
     sync_mode: SyncMode
     recreate: bool
-    audit_round: bool
-    audit_due_after: bool
     receiver_rules: Optional[dict]
     receiver_rules_digest: str
     force_full_reason: Optional[FullSendReason]
@@ -222,7 +220,6 @@ def build_weight_sync_channel_meta(
         target_version=plan.target_version,
         group_epoch=plan.group_epoch,
         receiver_rules=plan.receiver_rules,
-        audit=plan.audit_round,
     )
 
 
@@ -248,12 +245,6 @@ class WeightSyncCommitStateMachine:
         self._last_round_all_committed = False
         self._last_committed_table_epoch: Optional[int] = None
         self._failed_stop_error: Optional[str] = None
-        self._awaiting_audit = False
-        self._pending_audit_plan: Optional[RoundPlan] = None
-
-    @property
-    def awaiting_audit(self) -> bool:
-        return self._awaiting_audit
 
     @property
     def phase(self) -> SyncPhase:
@@ -274,7 +265,7 @@ class WeightSyncCommitStateMachine:
         return self._failed_stop_error
 
     def allow_sampling(self) -> bool:
-        return self._failed_stop_error is None and not self._awaiting_audit
+        return self._failed_stop_error is None
 
     def allow_training(self) -> bool:
         return self.allow_sampling()
@@ -289,10 +280,6 @@ class WeightSyncCommitStateMachine:
     ) -> RoundPlan:
         if self._failed_stop_error is not None:
             raise WeightSyncFailStop(self._failed_stop_error)
-        if self._awaiting_audit:
-            raise RuntimeError(
-                "previous round still requires its audit FULL transfer"
-            )
         target = (
             self.committed_version + 1
             if target_version is None
@@ -346,11 +333,6 @@ class WeightSyncCommitStateMachine:
         if not self.settings.delta_capable:
             sync_mode = SyncMode.FULL
 
-        audit_due = (
-            self.settings.audit_freq > 0
-            and self.round_number % self.settings.audit_freq == 0
-        )
-        audit_due_after = bool(audit_due and sync_mode is SyncMode.DELTA)
         targets = self._normalize_rollout_targets(rollout_targets)
 
         return RoundPlan(
@@ -364,8 +346,6 @@ class WeightSyncCommitStateMachine:
             protocol_version=int(self.settings.protocol_version),
             sync_mode=sync_mode,
             recreate=recreate,
-            audit_round=False,
-            audit_due_after=audit_due_after,
             receiver_rules=self._receiver_rules,
             receiver_rules_digest=self._rule_digest,
             force_full_reason=force_reason,
@@ -399,44 +379,6 @@ class WeightSyncCommitStateMachine:
         if len({engine_id for engine_id, _ in targets}) != len(targets):
             raise ValueError(f"duplicate engine ids in rollout_targets: {targets}")
         return targets
-
-    def begin_audit_round(self) -> RoundPlan:
-        """Start the audit FULL transfer after a DELTA commit (same target)."""
-        if self._failed_stop_error is not None:
-            raise WeightSyncFailStop(self._failed_stop_error)
-        if not self._awaiting_audit or self._pending_audit_plan is None:
-            raise RuntimeError("no audit round is pending")
-        source = self._pending_audit_plan
-        self.attempt_counter += 1
-        return RoundPlan(
-            attempt_id=self.attempt_counter,
-            target_version=source.target_version,
-            base_version=source.base_version,
-            table_epoch=source.table_epoch,
-            group_epoch=source.group_epoch,
-            mode=source.mode,
-            delta_enabled=source.delta_enabled,
-            protocol_version=source.protocol_version,
-            sync_mode=SyncMode.FULL,
-            recreate=False,
-            audit_round=True,
-            audit_due_after=False,
-            receiver_rules=source.receiver_rules,
-            receiver_rules_digest=source.receiver_rules_digest,
-            force_full_reason=FullSendReason.AUDIT_ROUND,
-            round_number=source.round_number,
-            new_engines=False,
-            rollout_targets=source.rollout_targets,
-        )
-
-    def complete_audit_round(self, plan: RoundPlan, outcome: RoundOutcome) -> bool:
-        if not plan.audit_round:
-            raise ValueError("complete_audit_round requires an audit plan")
-        if not outcome.success:
-            raise ValueError("audit round did not succeed")
-        self._awaiting_audit = False
-        self._pending_audit_plan = None
-        return True
 
     def evaluate_round(
         self,
@@ -627,7 +569,6 @@ class WeightSyncCommitStateMachine:
                 target_version=plan.target_version,
                 sync_mode=plan.sync_mode,
                 require_rules_for_full=(plan.sync_mode is SyncMode.FULL),
-                require_audit=plan.audit_round,
             )
             if not validation.ok:
                 inference_failure = inference_failure or validation.error
@@ -697,9 +638,7 @@ class WeightSyncCommitStateMachine:
     ) -> bool:
         """Advance committed_version after all training ranks confirm commit."""
         error = ""
-        if plan.audit_round:
-            error = "audit transfers must not be committed"
-        elif len(commit_results) != self.settings.train_world_size:
+        if len(commit_results) != self.settings.train_world_size:
             error = (
                 f"expected {self.settings.train_world_size} commit confirmations, "
                 f"got {len(commit_results)}"
@@ -756,10 +695,5 @@ class WeightSyncCommitStateMachine:
             raise WeightSyncFailStop(error)
         self.committed_version = plan.target_version
         self._last_committed_table_epoch = plan.table_epoch
-        if plan.audit_due_after:
-            self._awaiting_audit = True
-            self._pending_audit_plan = plan
-            self._last_round_all_committed = True
-        else:
-            self._last_round_all_committed = True
+        self._last_round_all_committed = True
         return True
