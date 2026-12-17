@@ -1180,3 +1180,84 @@ def test_receiver_fixed_write_preserves_raw_bf16_bits_and_skips_all_invalid():
         flat.view(torch.int16),
         values_raw.flip(0),
     )
+
+
+def test_apply_local_scalar_reads_constant_across_target_count():
+    class _ManyTargetsModel(torch.nn.Module):
+        def __init__(self, num_targets):
+            super().__init__()
+            self.num_targets = num_targets
+            for index in range(num_targets):
+                setattr(
+                    self,
+                    f"p{index}",
+                    torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.float32)),
+                )
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                if name != "w":
+                    raise KeyError(name)
+                with torch.no_grad():
+                    for index in range(self.num_targets):
+                        getattr(self, f"p{index}").copy_(tensor)
+
+    manifest = [ManifestEntry(0, "w", (4, 4), "torch.float32")]
+    mask = torch.zeros(16, dtype=torch.bool)
+    mask[0] = True
+    bitmap_bytes = bitmap.pack_bools(mask)
+    value_bytes = torch.tensor([123.0], dtype=torch.float32).view(torch.uint8)
+    payload = torch.cat([bitmap_bytes, value_bytes])
+    spec = TensorSpec(
+        name="w",
+        shape=(4, 4),
+        offset=0,
+        dtype="torch.float32",
+        tensor_id=0,
+        encoding=TensorEncoding.DELTA,
+        bit_length=16,
+        value_count=1,
+        bitmap_offset=0,
+        value_offset=bitmap_bytes.numel(),
+    )
+    reads = []
+    for num_targets in (1, 4, 16):
+        model = _ManyTargetsModel(num_targets)
+        source = torch.randn(4, 4, dtype=torch.float32)
+        recording = record_full_load(
+            model,
+            [("w", source)],
+            manifest=manifest,
+            table_epoch=1,
+            expected_device="cpu",
+        )
+        assert len(recording.targets_by_tensor_id[0]) == num_targets
+        meta = MetaFrame(
+            is_end=True,
+            tensor_specs=[spec],
+            payload_numel=payload.numel(),
+            protocol_version=2,
+            sync_mode=SyncMode.DELTA,
+            table_epoch=1,
+            attempt_id=1,
+            base_version=0,
+            target_version=1,
+            group_epoch=0,
+            bucket_seq=0,
+        )
+        with _OpCounter() as counter:
+            apply_stream(
+                model,
+                [(payload, meta)],
+                recording,
+                plan=[TensorEncoding.DELTA],
+                expected_device="cpu",
+            )
+        reads.append(counter.local_scalar)
+        assert counter.nonzero == 0
+        raw = model.p0.view(-1).view(torch.int32)
+        assert int(raw[0].item()) == int(
+            torch.tensor([123.0], dtype=torch.float32).view(torch.int32)[0].item()
+        )
+    assert len(set(reads)) == 1
+    assert reads[0] <= 1

@@ -1219,9 +1219,6 @@ def _write_fixed_capacity(
     vals_raw = values.reshape(-1).view(raw_dtype).to(device=device)
     valid_long = valid.to(torch.int64)
     count = valid_long.sum()
-    if int(count.item()) == 0:
-        # All-invalid slice must not touch the destination at all.
-        return count
     buf_idx = torch.zeros(k + 1, dtype=torch.int64, device=device)
     buf_val = torch.empty(k + 1, dtype=raw_dtype, device=device)
     buf_val[0] = flat_raw[0]
