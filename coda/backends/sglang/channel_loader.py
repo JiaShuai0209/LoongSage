@@ -30,11 +30,16 @@ import torch
 from coda.delta_sync.types import TensorEncoding
 from dataclasses import dataclass
 
+from coda.delta_sync.reports import (
+    ReportAuditMismatch,
+    ReportAuditResult,
+    RolloutDirectStats,
+    RolloutRankReport,
+)
 from coda.transfer_mesh.protocol import (
     PROTOCOL_VERSION,
     ProtocolError,
     ProtocolVersionError,
-    RolloutRankReport,
     SyncMode,
     TransferMode,
     str_to_dtype,
@@ -52,23 +57,23 @@ class FullLoadResult:
     audit: object = None
 
 
-def _audit_to_dict(audit) -> dict | None:
+def _to_report_audit(audit) -> ReportAuditResult | None:
     if audit is None:
         return None
     mismatch = None
     if audit.mismatch is not None:
-        mismatch = {
-            "name": audit.mismatch.name,
-            "byte_offset": int(audit.mismatch.byte_offset),
-            "expected_byte": int(audit.mismatch.expected_byte),
-            "actual_byte": int(audit.mismatch.actual_byte),
-        }
-    return {
-        "ok": bool(audit.ok),
-        "mismatch": mismatch,
-        "checked_tensors": int(audit.checked_tensors),
-        "checked_bytes": int(audit.checked_bytes),
-    }
+        mismatch = ReportAuditMismatch(
+            name=audit.mismatch.name,
+            byte_offset=int(audit.mismatch.byte_offset),
+            expected_byte=int(audit.mismatch.expected_byte),
+            actual_byte=int(audit.mismatch.actual_byte),
+        )
+    return ReportAuditResult(
+        ok=bool(audit.ok),
+        mismatch=mismatch,
+        checked_tensors=int(audit.checked_tensors),
+        checked_bytes=int(audit.checked_bytes),
+    )
 
 
 def _peak_memory_bytes() -> int:
@@ -169,22 +174,37 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
             f"request {meta.protocol_version}"
         )
     state = {"end_seen": False, "exhausted": False}
-    saved_tensors = [] if getattr(meta, "audit", False) else None
 
     def tensor_stream():
-        for item in _full_tensors_from_frames(channel, meta, control, state):
-            if saved_tensors is not None:
-                saved_tensors.append(item)
-            yield item
+        yield from _full_tensors_from_frames(channel, meta, control, state)
 
-    recording = record_full_load(
-        model,
-        tensor_stream(),
-        manifest=control.manifest,
-        table_epoch=control.table_epoch,
-        static_excluded=getattr(model, "_coda_static_excluded", ()),
-        expected_device=default_expected_device(),
-    )
+    audit_result = None
+    if getattr(meta, "audit", False):
+        holder = {}
+
+        def full_loader(target_model):
+            holder["recording"] = record_full_load(
+                target_model,
+                tensor_stream(),
+                manifest=control.manifest,
+                table_epoch=control.table_epoch,
+                static_excluded=getattr(target_model, "_coda_static_excluded", ()),
+                expected_device=default_expected_device(),
+            )
+
+        audit_result = audit_model(model, full_loader)
+        recording = holder.get("recording")
+        if recording is None:
+            raise ProtocolError("audit full load did not produce a recording")
+    else:
+        recording = record_full_load(
+            model,
+            tensor_stream(),
+            manifest=control.manifest,
+            table_epoch=control.table_epoch,
+            static_excluded=getattr(model, "_coda_static_excluded", ()),
+            expected_device=default_expected_device(),
+        )
     if not state["end_seen"] or not state["exhausted"]:
         raise ProtocolError(
             "full loader returned before consuming the complete validated stream"
@@ -201,15 +221,8 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
     recording.base_version = control.base_version
     recording.target_version = control.target_version
     recording.group_epoch = control.group_epoch
-    model._coda_delta_recording = recording
-    audit_result = None
-    if saved_tensors is not None:
-        # Audit round: replay the same materialized full stream against the
-        # post-load snapshot and report the first differing byte.
-        audit_result = audit_model(
-            model,
-            lambda m: m.load_weights(iter(saved_tensors)),
-        )
+    if audit_result is None or audit_result.ok:
+        model._coda_delta_recording = recording
     return FullLoadResult(recording=recording, audit=audit_result)
 
 
@@ -298,28 +311,29 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
         model.load_weights(channel.get_iterator())
         return None, None
     sync_mode = meta.sync_mode
-    sync_mode_value = sync_mode.value if isinstance(sync_mode, SyncMode) else str(sync_mode)
-    rank = int(getattr(channel, "rank", 0))
+    if not isinstance(sync_mode, SyncMode):
+        raise ProtocolError(f"invalid sync_mode {sync_mode!r}")
+    rank = int(channel.rank)
     _reset_peak_memory()
     try:
-        if sync_mode_value == SyncMode.DELTA.value:
+        if sync_mode is SyncMode.DELTA:
             result = load_delta_round(model, channel, meta)
             report = RolloutRankReport(
                 rank=rank,
                 attempt_id=int(meta.attempt_id),
                 target_version=int(meta.target_version),
                 success=True,
-                sync_mode=sync_mode_value,
+                sync_mode=sync_mode,
                 receiver_rules=None,
-                direct_stats={
-                    "direct_ops": int(result.direct_ops),
-                    "direct_elements": int(result.direct_elements),
-                    "loader_tensors": int(result.loader_tensors),
-                    "skipped_tensors": int(result.skipped_tensors),
-                    "post_load_weights_calls": int(result.post_load_weights_calls),
-                },
+                direct_stats=RolloutDirectStats(
+                    direct_ops=int(result.direct_ops),
+                    direct_elements=int(result.direct_elements),
+                    loader_tensors=int(result.loader_tensors),
+                    skipped_tensors=int(result.skipped_tensors),
+                    post_load_weights_calls=int(result.post_load_weights_calls),
+                ),
                 peak_memory_bytes=_peak_memory_bytes(),
-                audit_result=_audit_to_dict(result.audit),
+                audit_result=_to_report_audit(result.audit),
             )
         else:
             load_result = load_full_round(model, channel, meta)
@@ -334,37 +348,41 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
                 attempt_id=int(meta.attempt_id),
                 target_version=int(meta.target_version),
                 success=True,
-                sync_mode=sync_mode_value,
-                receiver_rules=rules.to_dict() if rules is not None else None,
-                direct_stats={
-                    "recording_targets": int(len(recording.slice_targets))
-                    if recording is not None
-                    else 0,
-                    "static_excluded": int(len(recording.static_excluded))
-                    if recording is not None
-                    else 0,
-                },
+                sync_mode=sync_mode,
+                receiver_rules=rules,
+                direct_stats=RolloutDirectStats(
+                    recording_targets=(
+                        int(len(recording.slice_targets))
+                        if recording is not None
+                        else 0
+                    ),
+                    static_excluded=(
+                        int(len(recording.static_excluded))
+                        if recording is not None
+                        else 0
+                    ),
+                ),
                 peak_memory_bytes=_peak_memory_bytes(),
-                audit_result=_audit_to_dict(
+                audit_result=_to_report_audit(
                     load_result.audit if load_result is not None else None
                 ),
             )
             result = load_result
-    except BaseException as exc:
+    except (ProtocolError, RuntimeError, ValueError, KeyError, OSError) as exc:
         report = RolloutRankReport(
             rank=rank,
             attempt_id=int(meta.attempt_id),
             target_version=int(meta.target_version),
             success=False,
             error=f"{type(exc).__name__}: {exc}",
-            sync_mode=sync_mode_value,
+            sync_mode=sync_mode,
             receiver_rules=None,
-            direct_stats={},
+            direct_stats=RolloutDirectStats(),
             peak_memory_bytes=_peak_memory_bytes(),
         )
         try:
             channel.exchange_rollout_reports(report)
-        except Exception:
+        except (ProtocolError, RuntimeError, TimeoutError, OSError):
             logger.exception("failed to exchange rollout failure report")
         raise
     channel.exchange_rollout_reports(report)

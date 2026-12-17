@@ -18,6 +18,7 @@ from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers
 from coda.backends.rollout_worker import RolloutWorker
 from coda.backends.sglang.channel_loader import LOADER_FQN, encode_channel_meta
+from coda.delta_sync.reports import EngineUpdateResult
 from coda.utils.logging_utils import redact_secrets
 from coda.utils import replica_utils
 logger = logging.getLogger(__name__)
@@ -263,57 +264,40 @@ class SglangEngine(RolloutWorker):
     def update_weights_from_channel(self, meta_dict: dict):
         """Pull new weights over the already-established transfer-mesh channel.
 
-        The weights arrive through SGLang's /update_weights_from_tensor with the
-        channel loader as load_format; the request only carries the ChannelMeta.
-        It runs inside a begin/end_weight_update session, whose end re-derives the
-        kernel layouts (e.g. MXFP8 swizzled scales) from the freshly loaded weights.
-
         Checks ``success`` on both the update and end responses and returns a
-        structured result.  An exception from ``end_weight_update`` is never
-        swallowed by ``finally``: it is re-raised after the update request.
+        structured :class:`EngineUpdateResult`.  ``end_weight_update`` is not
+        wrapped in a catching ``finally``: its exception propagates after the
+        update request.
 
         Args:
             meta_dict: The ChannelMeta dict, plus the ``weight_version`` label.
         """
         meta_dict = dict(meta_dict)
         weight_version = meta_dict.pop("weight_version")
-        result_payload = {
-            "engine_id": meta_dict.get("engine_id"),
-            "rank_base": meta_dict.get("rank_base"),
-            "attempt_id": meta_dict.get("attempt_id"),
-            "target_version": meta_dict.get("target_version"),
-            "weight_version": weight_version,
-            "update_success": False,
-            "end_success": False,
-            "success": False,
-            "update_message": "",
-            "end_message": "",
-            "message": "",
-        }
-        # Ensure the prefix/KV cache computed under the old weights is dropped before
-        # the new weights take effect. The colocate offload path (release_memory_occupation)
-        # already flushed and set the marker; in that case we skip the redundant flush here.
-        # The fully-async path does not offload, so it flushes on demand. Either way the
-        # marker is cleared afterwards so the next version flushes exactly once.
+        result = EngineUpdateResult(
+            engine_id=int(meta_dict.get("engine_id", 0) or 0),
+            rank_base=int(meta_dict.get("rank_base", 0) or 0),
+            attempt_id=int(meta_dict.get("attempt_id", 0) or 0),
+            target_version=int(meta_dict.get("target_version", 0) or 0),
+            weight_version=str(weight_version),
+        )
         if not self._cache_flushed:
             self._flush_cache()
         recv_start = time.perf_counter()
-        # selector="target": the draft runner would call the loader again and wait for a
-        # second stream the trainer never sends.
         try:
             begin_result = self._make_request(
                 "begin_weight_update", {"selector": "target"}, timeout=600.0
             )
-        except Exception as exc:
-            result_payload["message"] = f"begin_weight_update failed: {type(exc).__name__}: {exc}"
-            result_payload["recv_apply_seconds"] = time.perf_counter() - recv_start
-            return result_payload
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
+            result.message = f"begin_weight_update failed: {type(exc).__name__}: {exc}"
+            result.recv_apply_seconds = time.perf_counter() - recv_start
+            return result
         if isinstance(begin_result, dict) and not bool(begin_result.get("success", True)):
-            result_payload["message"] = (
+            result.message = (
                 f"begin_weight_update failed: {begin_result.get('message', '')}"
             )
-            result_payload["recv_apply_seconds"] = time.perf_counter() - recv_start
-            return result_payload
+            result.recv_apply_seconds = time.perf_counter() - recv_start
+            return result
 
         update_result = None
         update_exc: Exception | None = None
@@ -328,21 +312,13 @@ class SglangEngine(RolloutWorker):
                 },
                 timeout=600.0,
             )
-        except Exception as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
             update_exc = exc
 
-        end_result = None
-        end_exc: Exception | None = None
-        try:
-            # Always close the session, or the next begin_weight_update is rejected.
-            end_result = self._make_request("end_weight_update", {}, timeout=600.0)
-        except Exception as exc:
-            end_exc = exc
+        # end_weight_update errors propagate (never swallowed by finally).
+        end_result = self._make_request("end_weight_update", {}, timeout=600.0)
         self._cache_flushed = False
-        recv_elapsed = time.perf_counter() - recv_start
-        if end_exc is not None:
-            # Never swallow an end_weight_update failure.
-            raise end_exc
+        result.recv_apply_seconds = time.perf_counter() - recv_start
 
         update_ok = (
             update_exc is None
@@ -359,25 +335,20 @@ class SglangEngine(RolloutWorker):
         end_message = (
             str(end_result.get("message", "")) if isinstance(end_result, dict) else ""
         )
-        result_payload.update(
-            {
-                "update_success": bool(update_ok),
-                "end_success": bool(end_ok),
-                "success": bool(update_ok and end_ok),
-                "update_message": update_message,
-                "end_message": end_message,
-                "recv_apply_seconds": recv_elapsed,
-                "message": "; ".join(
-                    part
-                    for part in (
-                        "" if update_ok else f"update: {update_message}",
-                        "" if end_ok else f"end: {end_message}",
-                    )
-                    if part
-                ),
-            }
+        result.update_success = bool(update_ok)
+        result.end_success = bool(end_ok)
+        result.success = bool(update_ok and end_ok)
+        result.update_message = update_message
+        result.end_message = end_message
+        result.message = "; ".join(
+            part
+            for part in (
+                "" if update_ok else f"update: {update_message}",
+                "" if end_ok else f"end: {end_message}",
+            )
+            if part
         )
-        return result_payload
+        return result
 
     @override
     def release_memory_occupation(self, tags: list[str] = None):

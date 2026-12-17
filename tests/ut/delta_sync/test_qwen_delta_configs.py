@@ -36,10 +36,65 @@ def _get(cfg: dict, path: str):
 def test_default_config_keeps_delta_disabled_in_mode_a():
     default = _load(DEFAULT)
     ds = _get(default, "transfer_mesh.delta_sync")
-    assert ds["enable"] is False
+    assert "enable" not in ds
     assert ds["mode"] == "A"
     assert "timeout" in ds and ds["timeout"] > 0
     assert "audit_freq" in ds and ds["audit_freq"] == 0
+    assert "dense_fallback_byte_ratio" in ds
+
+
+def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
+    import pytest
+
+    from coda.delta_sync.config import WeightSyncSettings, parse_delta_sync_config
+    from coda.transfer_mesh.protocol import PROTOCOL_VERSION, TransferMode
+
+    base = {
+        "rollout": {"use_fault_tolerance": False},
+        "transfer_mesh": {
+            "delta_sync": {
+                "mode": "C",
+                "timeout": 12.5,
+                "audit_freq": 3,
+                "dense_fallback_byte_ratio": 0.7,
+            }
+        },
+    }
+    parsed = parse_delta_sync_config(base)
+    assert parsed.mode is TransferMode.C
+    assert parsed.timeout_seconds == 12.5
+    assert parsed.audit_freq == 3
+    settings = WeightSyncSettings.from_config(
+        base, train_world_size=2, rollout_world_size=4, rollout_engine_count=2
+    )
+    assert settings.mode is TransferMode.C
+    assert settings.delta_capable and settings.delta_enabled
+    assert settings.protocol_version == PROTOCOL_VERSION
+    settings_a = WeightSyncSettings.from_config(
+        {**base, "transfer_mesh": {"delta_sync": {**base["transfer_mesh"]["delta_sync"], "mode": "A"}}},
+        train_world_size=2,
+        rollout_world_size=4,
+        rollout_engine_count=2,
+    )
+    assert settings_a.mode is TransferMode.A
+    assert not settings_a.delta_capable
+
+    bad_mode = {
+        "rollout": {"use_fault_tolerance": False},
+        "transfer_mesh": {
+            "delta_sync": {**base["transfer_mesh"]["delta_sync"], "mode": "D"}
+        },
+    }
+    with pytest.raises(ValueError, match="invalid transfer_mesh.delta_sync.mode"):
+        parse_delta_sync_config(bad_mode)
+    missing = {
+        "rollout": {"use_fault_tolerance": False},
+        "transfer_mesh": {
+            "delta_sync": {k: v for k, v in base["transfer_mesh"]["delta_sync"].items() if k != "timeout"}
+        },
+    }
+    with pytest.raises((KeyError, AttributeError)):
+        parse_delta_sync_config(missing)
 
 
 CASES = {
@@ -56,6 +111,7 @@ CASES = {
         "expected_engines": 2,
         "rollout_gpus": 4,
         "dp": 4,
+        "audit_freq": 1,
     },
     "conf/qwen3.8_27b/dapo_h20_1node_delta.yaml": {
         "train_gpus": 4,
@@ -70,6 +126,7 @@ CASES = {
         "expected_engines": 1,
         "rollout_gpus": 4,
         "dp": 1,
+        "audit_freq": 10,
     },
     "conf/qwen3_30b_a3b/dapo_h20_2node_delta.yaml": {
         "train_gpus": 8,
@@ -84,6 +141,7 @@ CASES = {
         "expected_engines": 2,
         "rollout_gpus": 8,
         "dp": 4,
+        "audit_freq": 10,
     },
 }
 
@@ -103,10 +161,11 @@ def test_qwen_delta_configs_match_plan_preconditions_and_topology():
         assert _get(cfg, "megatron.optimizer.optimizer_state_offload_fraction") == 1.0
         assert _get(cfg, "megatron.optimizer.optimizer_state_offload_chunk_size_mb") == 1024
         ds = _get(cfg, "transfer_mesh.delta_sync")
-        assert ds["enable"] is True
+        assert "enable" not in ds
         assert ds["mode"] == "C"
         assert ds["timeout"] > 0
-        assert "audit_freq" in ds
+        assert ds["audit_freq"] == expected["audit_freq"]
+        assert "enable" not in _get(raw, "transfer_mesh.delta_sync")
 
         # Topology: training.
         train_gpus = _get(cfg, "trainer.num_gpus_per_node") * _get(cfg, "trainer.num_nodes")

@@ -239,31 +239,36 @@ class RolloutManager:
             )
  
     def kill_engines(self, engine_ids) -> None:
-        """Kill the given rollout engines (global engine order) and confirm exit.
+        """Kill engines fail-closed and independently confirm they exited.
 
-        Uses the existing ``ReplicaGroup.kill_engine`` path: each engine's
-        ``shutdown()`` is awaited (killing its server process tree) and the Ray
-        actor is then killed; the slot is cleared so recovery only starts after
-        the old attempt is confirmed gone.
+        ``ReplicaGroup.terminate_engine`` does not swallow shutdown/ray.kill
+        errors; ``terminate_and_confirm`` additionally requires an explicit
+        exit confirmation before returning.  Any failure propagates and the
+        caller must stop rather than start recovery.
         """
-        wanted = {int(engine_id) for engine_id in engine_ids}
+        from coda.controller.weight_sync_commit import terminate_and_confirm
+
+        mapping = {}
         engine_id = 0
         for replica in self.replica_groups:
             engines = list(replica.engines)
             for local_index, _engine in enumerate(engines):
-                if engine_id in wanted:
-                    replica.kill_engine(local_index)
+                mapping[engine_id] = (replica, local_index)
                 engine_id += 1
-        # Replica.kill_engine clears the slot after awaiting shutdown + ray.kill.
-        engine_id = 0
-        for replica in self.replica_groups:
-            engines = list(replica.engines)
-            for local_index, engine in enumerate(engines):
-                if engine_id in wanted and engine is not None:
-                    raise RuntimeError(
-                        f"engine {engine_id} was not confirmed killed"
-                    )
-                engine_id += 1
+        wanted = sorted({int(engine_id) for engine_id in engine_ids})
+        for engine_id in wanted:
+            if engine_id not in mapping:
+                raise RuntimeError(f"unknown rollout engine id {engine_id}")
+
+        def kill_fn(engine_id: int):
+            replica, local_index = mapping[engine_id]
+            replica.terminate_engine(local_index)
+
+        def confirm_fn(engine_id: int) -> bool:
+            replica, local_index = mapping[engine_id]
+            return bool(replica.confirm_engine_exited(local_index))
+
+        terminate_and_confirm(wanted, kill_fn=kill_fn, confirm_fn=confirm_fn)
 
     def async_update_weights(self, meta: ChannelMeta, weight_version: int):
         """Async update weights for all rollout engines.

@@ -1,8 +1,16 @@
-"""T8 metric merge tests (Controller-side, model-agnostic labels)."""
+"""T8 metric merge tests (dataclass reports, explicit broadcast source)."""
 
 from __future__ import annotations
 
-from coda.delta_sync.integration import WeightSyncReport
+import pytest
+
+from coda.delta_sync.receiver_rules import ReceiverRules
+from coda.delta_sync.reports import (
+    EngineUpdateResult,
+    ReportAuditResult,
+    RolloutRankReport,
+    WeightSyncReport,
+)
 from coda.delta_sync.metrics import merge_weight_sync_metrics
 from coda.delta_sync.types import FullSendReason
 from coda.transfer_mesh.protocol import SyncMode
@@ -11,30 +19,37 @@ from coda.transfer_mesh.protocol import SyncMode
 def _report(**overrides):
     base = dict(
         rank=0,
+        is_broadcast_source=True,
         attempt_id=3,
         base_version=2,
         target_version=3,
         mode="C",
         sync_mode=SyncMode.DELTA,
         protocol_version=2,
+        train_success=True,
         success=True,
     )
     base.update(overrides)
     return WeightSyncReport(**base)
 
 
-def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
-    receiver_report = {
-        "rank": 2,
-        "attempt_id": 3,
-        "target_version": 3,
-        "success": True,
-        "sync_mode": "delta",
-        "receiver_rules": None,
-        "direct_stats": {},
-        "peak_memory_bytes": 2048,
-        "audit_result": {"ok": True, "mismatch": None},
-    }
+def _receiver(rank=2, **overrides):
+    base = dict(
+        rank=rank,
+        attempt_id=3,
+        target_version=3,
+        success=True,
+        sync_mode=SyncMode.DELTA,
+        receiver_rules=None,
+        peak_memory_bytes=2048,
+        audit_result=ReportAuditResult(ok=True),
+    )
+    base.update(overrides)
+    return RolloutRankReport(**base)
+
+
+def test_merged_metrics_uses_explicit_source_and_dataclass_reports():
+    rules = ReceiverRules(manifest_digest="d")
     source = _report(
         rank=0,
         planned_skip=3,
@@ -60,6 +75,7 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
                 "changed_count": 0,
             },
         },
+        full_send_reason=FullSendReason.RECEIVER_NON_DIRECT,
         full_reason_counts={"RECEIVER_NON_DIRECT": 1},
         payload_bytes_sent=1234,
         full_bytes_sent=500,
@@ -76,11 +92,11 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
             "sync_send": 0.5,
         },
         memory_peak_bytes=4096,
-        rollout_reports=[receiver_report],
+        rollout_reports=[_receiver(2, receiver_rules=rules)],
     )
-    # Main rank (rank 1) is NOT the broadcast source: it has no bytes/reports.
     non_source = _report(
         rank=1,
+        is_broadcast_source=False,
         planned_skip=3,
         planned_delta=2,
         planned_full=1,
@@ -91,8 +107,26 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
         bucket_only_payload_bytes=111,
     )
     rollout_results = [
-        {"engine_id": 0, "success": True, "recv_apply_seconds": 0.6},
-        {"engine_id": 1, "success": True, "recv_apply_seconds": 1.1},
+        EngineUpdateResult(
+            engine_id=0,
+            rank_base=0,
+            attempt_id=3,
+            target_version=3,
+            success=True,
+            update_success=True,
+            end_success=True,
+            recv_apply_seconds=0.6,
+        ),
+        EngineUpdateResult(
+            engine_id=1,
+            rank_base=2,
+            attempt_id=3,
+            target_version=3,
+            success=True,
+            update_success=True,
+            end_success=True,
+            recv_apply_seconds=1.1,
+        ),
     ]
     metrics = merge_weight_sync_metrics(
         [non_source, source], rollout_results, recovery_seconds=0.25
@@ -132,7 +166,7 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
     assert metrics["delta/changed_ratio"] == 0.05
     assert metrics["delta/changed_ratio/ColumnParallelMapping"] == 5 / 60
     assert metrics["delta/changed_ratio/GatedMLPMapping"] == 0.0
-    assert metrics["delta/payload_bytes"] == 1234.0  # taken from source rank, not main
+    assert metrics["delta/payload_bytes"] == 1234.0
     assert metrics["delta/full_bytes"] == 500.0
     assert metrics["delta/delta_bytes"] == 700.0
     assert metrics["delta/metadata_bytes"] == 30.0
@@ -141,7 +175,6 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
     assert metrics["delta/delta_tasks"] == 2.0
     assert metrics["delta/full_tasks"] == 1.0
     assert metrics["delta/bucket_only_bytes"] == 111.0
-    # overlapping segments are maxed, never summed
     assert metrics["timing/sync_send"] == 0.9
     assert metrics["timing/delta_hook"] == 0.08
     assert metrics["timing/sync_recv_apply"] == 1.1
@@ -151,18 +184,19 @@ def test_merged_metrics_fields_and_group_labels_are_model_agnostic():
     assert metrics["delta/audit_mismatch"] == 0.0
 
 
+def test_metrics_require_exactly_one_broadcast_source():
+    a = _report(rank=0, is_broadcast_source=False)
+    b = _report(rank=1, is_broadcast_source=False)
+    with pytest.raises(ValueError, match="exactly one"):
+        merge_weight_sync_metrics([a, b])
+    c = _report(rank=1, is_broadcast_source=True)
+    with pytest.raises(ValueError, match="exactly one"):
+        merge_weight_sync_metrics([_report(rank=0, is_broadcast_source=True), c])
+    metrics = merge_weight_sync_metrics([a, c])
+    assert "delta/payload_bytes" in metrics
+
+
 def test_skip_only_round_payload_zero_but_metadata_counted():
-    receiver_report = {
-        "rank": 2,
-        "attempt_id": 4,
-        "target_version": 4,
-        "success": True,
-        "sync_mode": "delta",
-        "receiver_rules": None,
-        "direct_stats": {},
-        "peak_memory_bytes": 0,
-        "audit_result": None,
-    }
     source = _report(
         rank=0,
         attempt_id=4,
@@ -176,10 +210,31 @@ def test_skip_only_round_payload_zero_but_metadata_counted():
         metadata_bytes=1,
         control_bytes=60,
         frames=1,
-        rollout_reports=[receiver_report],
-        sync_mode=SyncMode.DELTA,
+        rollout_reports=[
+            _receiver(
+                attempt_id=4,
+                target_version=4,
+                sync_mode=SyncMode.DELTA,
+                peak_memory_bytes=0,
+                audit_result=None,
+            )
+        ],
     )
-    metrics = merge_weight_sync_metrics([source], [{"recv_apply_seconds": 0.2}])
+    metrics = merge_weight_sync_metrics(
+        [source],
+        [
+            EngineUpdateResult(
+                engine_id=0,
+                rank_base=0,
+                attempt_id=4,
+                target_version=4,
+                success=True,
+                update_success=True,
+                end_success=True,
+                recv_apply_seconds=0.2,
+            )
+        ],
+    )
     assert metrics["delta/payload_bytes"] == 0.0
     assert metrics["delta/full_bytes"] == 0.0
     assert metrics["delta/delta_bytes"] == 0.0
@@ -192,24 +247,6 @@ def test_skip_only_round_payload_zero_but_metadata_counted():
 
 
 def test_full_round_reason_and_audit_mismatch_reported():
-    receiver_report = {
-        "rank": 2,
-        "attempt_id": 1,
-        "target_version": 1,
-        "success": True,
-        "sync_mode": "full",
-        "receiver_rules": {"manifest_digest": "d"},
-        "peak_memory_bytes": 10,
-        "audit_result": {
-            "ok": False,
-            "mismatch": {
-                "name": "col.weight",
-                "byte_offset": 4,
-                "expected_byte": 1,
-                "actual_byte": 2,
-            },
-        },
-    }
     source = _report(
         rank=0,
         attempt_id=1,
@@ -220,7 +257,15 @@ def test_full_round_reason_and_audit_mismatch_reported():
         planned_full=6,
         full_send_reason=FullSendReason.MANDATORY_RELOAD,
         payload_bytes_sent=100,
-        rollout_reports=[receiver_report],
+        rollout_reports=[
+            _receiver(
+                attempt_id=1,
+                target_version=1,
+                sync_mode=SyncMode.FULL,
+                receiver_rules=ReceiverRules(manifest_digest="d"),
+                audit_result=ReportAuditResult(ok=False),
+            )
+        ],
     )
     metrics = merge_weight_sync_metrics([source], [])
     assert metrics["delta/sync_mode"] == 0.0

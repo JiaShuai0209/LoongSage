@@ -34,7 +34,7 @@ def setup_module(module):
         "coda.backends.sglang.engine",
     ]:
         _ORIGINAL[name] = sys.modules.get(name)
-    _stub("requests", exceptions=types.SimpleNamespace(HTTPError=Exception))
+    _stub("requests", exceptions=types.SimpleNamespace(HTTPError=Exception), RequestException=Exception)
     _stub("omegaconf", DictConfig=object, ListConfig=object, OmegaConf=object)
     _stub("ray")
     _stub("sglang")
@@ -100,15 +100,15 @@ def test_engine_returns_structured_success_after_update_and_end():
         "update_weights_from_tensor",
         "end_weight_update",
     ]
-    assert result["success"] is True
-    assert result["update_success"] is True
-    assert result["end_success"] is True
-    assert result["attempt_id"] == 4
-    assert result["target_version"] == 9
-    assert result["engine_id"] == 0
-    assert result["rank_base"] == 0
-    assert isinstance(result["recv_apply_seconds"], float)
-    assert result["recv_apply_seconds"] >= 0.0
+    assert result.success is True
+    assert result.update_success is True
+    assert result.end_success is True
+    assert result.attempt_id == 4
+    assert result.target_version == 9
+    assert result.engine_id == 0
+    assert result.rank_base == 0
+    assert isinstance(result.recv_apply_seconds, float)
+    assert result.recv_apply_seconds >= 0.0
 
 
 @pytest.mark.parametrize(
@@ -129,10 +129,10 @@ def test_engine_reports_failure_when_either_response_fails(
         }
     )
     result = engine.update_weights_from_channel(_meta())
-    assert result["update_success"] is update_ok
-    assert result["end_success"] is end_ok
-    assert result["success"] is False
-    assert result["message"]
+    assert result.update_success is update_ok
+    assert result.end_success is end_ok
+    assert result.success is False
+    assert result.message
 
 
 def test_engine_end_weight_update_exception_is_not_swallowed():
@@ -162,6 +162,6 @@ def test_engine_update_exception_returns_failure_after_end():
     )
     result = engine.update_weights_from_channel(_meta())
     assert calls[-1] == "end_weight_update"
-    assert result["success"] is False
-    assert result["update_success"] is False
-    assert "lost" in result["update_message"]
+    assert result.success is False
+    assert result.update_success is False
+    assert "lost" in result.update_message

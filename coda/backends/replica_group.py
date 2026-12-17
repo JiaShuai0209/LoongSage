@@ -2,6 +2,7 @@
 
 import logging
 import threading
+import time
  
 import ray
 import requests
@@ -21,6 +22,20 @@ _BASE_PORT_BY_WORKER_TYPE = {
     "prefill": 4000,
     "decode": 6000,
 }
+
+
+def _confirm_actor_exited(actor, timeout: float = 10.0) -> bool:
+    """Probe a Ray actor until it raises RayActorError (dead) or timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            ray.get(actor.health_generate.remote(timeout=0.5), timeout=1.0)
+        except (ray.exceptions.RayActorError, ray.exceptions.RayTaskError):
+            return True
+        except (ray.exceptions.RayError, TimeoutError, OSError, RuntimeError):
+            pass
+        time.sleep(0.2)
+    return False
 
 
 class ReplicaGroup:
@@ -209,6 +224,64 @@ class ReplicaGroup:
                 else:
                     logger.info(f"Engine at index {i} is already None")
                 self.all_engines[i] = None
+
+    def terminate_engine(
+        self,
+        rollout_engine_id: int,
+        shutdown_timeout: float = 180.0,
+        *,
+        confirm_fn=None,
+    ) -> None:
+        """Kill an engine fail-closed and confirm both actor and process exit.
+
+        Unlike :meth:`kill_engine`, shutdown/kill errors are not swallowed and
+        a slot is cleared only after an independent exit confirmation.
+        """
+        slots = range(
+            rollout_engine_id * self._nodes_per_engine,
+            (rollout_engine_id + 1) * self._nodes_per_engine,
+        )
+        confirm = confirm_fn or _confirm_actor_exited
+        with self.lock:
+            errors: list[str] = []
+            for i in slots:
+                if self.worker_urls[i] is not None:
+                    self._remove_worker_from_router(self.worker_urls[i])
+            for i in slots:
+                engine = self.all_engines[i]
+                if engine is None:
+                    continue
+                shutdown_error = None
+                try:
+                    ray.get(engine.shutdown.remote(), timeout=shutdown_timeout)
+                except ray.exceptions.RayError as exc:
+                    shutdown_error = f"shutdown failed: {type(exc).__name__}: {exc}"
+                kill_error = None
+                try:
+                    ray.kill(engine)
+                except ray.exceptions.RayError as exc:
+                    kill_error = f"ray.kill failed: {type(exc).__name__}: {exc}"
+                if shutdown_error or kill_error:
+                    errors.append(
+                        f"slot {i}: " + "; ".join(x for x in (shutdown_error, kill_error) if x)
+                    )
+                    continue
+                if not confirm(engine):
+                    errors.append(f"slot {i}: actor/process still alive after kill")
+                    continue
+                self.all_engines[i] = None
+                self.worker_urls[i] = None
+            if errors:
+                raise RuntimeError(
+                    f"engine {rollout_engine_id} kill not confirmed: {errors}"
+                )
+
+    def confirm_engine_exited(self, rollout_engine_id: int) -> bool:
+        slots = range(
+            rollout_engine_id * self._nodes_per_engine,
+            (rollout_engine_id + 1) * self._nodes_per_engine,
+        )
+        return all(self.all_engines[i] is None for i in slots)
 
     def offload(self, tags: list[str] | None = None):
         """Fire release_memory_occupation on all engines (non-blocking).

@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import torch
@@ -59,6 +59,18 @@ from coda.delta_sync.receiver_rules import (
     apply_receiver_rules,
     receiver_rules_digest,
 )
+from coda.delta_sync.safetensors_header import (
+    CheckpointHeaderError,
+    MappingShapeUnavailable,
+)
+from coda.delta_sync.config import parse_delta_sync_config, required_config
+from coda.delta_sync.reports import (
+    RolloutRankReport,
+    RolloutReportValidation,
+    WeightSyncCapability,
+    WeightSyncReport,
+    validate_rollout_reports,
+)
 from coda.delta_sync.tracker import (
     BucketKey,
     DeltaBitmapTracker,
@@ -80,18 +92,6 @@ from coda.transfer_mesh.protocol import (
 # ---------------------------------------------------------------------------
 # Small config / attribute helpers
 # ---------------------------------------------------------------------------
-
-
-def _cfg_get(config: Any, path: str, default: Any = None) -> Any:
-    current = config
-    for part in path.split("."):
-        if current is None:
-            return default
-        if isinstance(current, Mapping):
-            current = current.get(part, default)
-        else:
-            current = getattr(current, part, default)
-    return current
 
 
 def _attr(obj: Any, name: str, default: Any = None) -> Any:
@@ -119,34 +119,157 @@ class TrackerEligibility:
     detail: str = ""
 
 
-def check_tracker_eligibility(config: Any) -> TrackerEligibility:
+def check_tracker_eligibility(
+    config: Any,
+    *,
+    mode: Optional[TransferMode] = None,
+) -> TrackerEligibility:
     """Return whether the configured optimizer can host the delta tracker.
 
-    Eligible only for the distributed optimizer with chunked optimizer-state
-    offload, GPU (non-CPU-offload) precision-aware optimizer, and without QAT.
-    Any other configuration runs the whole job in full-send mode.
+    Only mode C attaches hooks/bitmaps; A and B never do.  Mode C is further
+    limited to the distributed optimizer with chunked optimizer-state offload,
+    GPU (non-CPU-offload) precision-aware optimizer, and without QAT.
     """
-    if bool(_cfg_get(config, "trainer.qat", False)):
+    if mode is None:
+        mode = parse_delta_sync_config(config).mode
+    if mode is not TransferMode.C:
+        return TrackerEligibility(
+            False, FullSendReason.DELTA_DISABLED, f"mode {mode.value}"
+        )
+    if bool(required_config(config, "trainer.qat")):
         return TrackerEligibility(False, FullSendReason.TRACKER_UNAVAILABLE, "qat")
-    if bool(_cfg_get(config, "trainer.forward_only", False)):
+    if bool(required_config(config, "trainer.forward_only")):
         return TrackerEligibility(
             False, FullSendReason.TRACKER_UNAVAILABLE, "forward_only"
         )
-    if not bool(_cfg_get(config, "megatron.ddp_config.use_distributed_optimizer", False)):
+    if not bool(required_config(config, "megatron.ddp_config.use_distributed_optimizer")):
         return TrackerEligibility(
             False, FullSendReason.TRACKER_UNAVAILABLE, "not distributed optimizer"
         )
-    if bool(_cfg_get(config, "megatron.optimizer.optimizer_cpu_offload", False)):
+    if bool(required_config(config, "megatron.optimizer.optimizer_cpu_offload")):
         return TrackerEligibility(
             False, FullSendReason.TRACKER_UNAVAILABLE, "optimizer_cpu_offload"
         )
-    if not bool(_cfg_get(config, "megatron.optimizer.chunked_optimizer_state_offload", False)):
+    if not bool(
+        required_config(config, "megatron.optimizer.chunked_optimizer_state_offload")
+    ):
         return TrackerEligibility(
             False,
             FullSendReason.TRACKER_UNAVAILABLE,
             "chunked_optimizer_state_offload disabled",
         )
     return TrackerEligibility(True)
+
+
+@dataclass(frozen=True)
+class TrackerInitResult:
+    mode: TransferMode
+    tracker: Optional[DeltaBitmapTracker] = None
+    attached: Optional[AttachedDeltaTracker] = None
+    reason: Optional[FullSendReason] = None
+    detail: str = ""
+
+
+def initialize_delta_tracker(
+    config: Any,
+    optimizer: Any,
+    *,
+    attached_factory=None,
+) -> TrackerInitResult:
+    """Attach the tracker only for mode C; A/B register no hooks or bitmaps."""
+    mode = parse_delta_sync_config(config).mode
+    if mode is not TransferMode.C:
+        return TrackerInitResult(
+            mode=mode,
+            reason=FullSendReason.DELTA_DISABLED,
+            detail=f"mode {mode.value}",
+        )
+    eligibility = check_tracker_eligibility(config, mode=mode)
+    if not eligibility.eligible:
+        return TrackerInitResult(
+            mode=mode, reason=eligibility.reason, detail=eligibility.detail
+        )
+    factory = attached_factory or build_tracker_for_optimizer
+    try:
+        attached = factory(optimizer)
+    except (TrackerUnavailable, ValueError, TypeError) as exc:
+        return TrackerInitResult(
+            mode=mode,
+            reason=FullSendReason.TRACKER_UNAVAILABLE,
+            detail=str(exc),
+        )
+    return TrackerInitResult(
+        mode=mode, tracker=attached.tracker, attached=attached
+    )
+
+
+def delta_coords(parallel_state: Any, dist_module: Any) -> ParallelCoords:
+    """Build ParallelCoords from Megatron parallel state; never falls back."""
+    dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+    return ParallelCoords(
+        tp_rank=int(parallel_state.get_tensor_model_parallel_rank()),
+        pp_rank=int(parallel_state.get_pipeline_model_parallel_rank()),
+        dp_cp_rank=int(dist_module.get_rank(group=dp_cp_group)),
+        dp_cp_size=int(dist_module.get_world_size(group=dp_cp_group)),
+    )
+
+
+def select_weight_sync_capability(
+    config: Any,
+    tasks: Sequence[Any],
+    geometry: ModelGeometry,
+    checkpoint_header: Any,
+) -> WeightSyncCapability:
+    """Mode C capability: unknown-mapping header failure falls back to whole-run B."""
+    mode = parse_delta_sync_config(config).mode
+    if mode is not TransferMode.C:
+        return WeightSyncCapability(
+            mode=mode,
+            full_send_reason=FullSendReason.DELTA_DISABLED,
+            detail=f"mode {mode.value}",
+        )
+    try:
+        probe_unknown_mapping_outputs(tasks, geometry, checkpoint_header)
+    except (MappingShapeUnavailable, CheckpointHeaderError) as exc:
+        return WeightSyncCapability(
+            mode=TransferMode.B,
+            full_send_reason=FullSendReason.UNSUPPORTED_MAPPING,
+            detail=str(exc),
+        )
+    return WeightSyncCapability(mode=TransferMode.C)
+
+
+def resolve_global_weight_sync_mode(
+    configured_mode: TransferMode,
+    capabilities: Sequence[WeightSyncCapability],
+) -> WeightSyncCapability:
+    """All training ranks must agree; any mode-C rank falling back forces B."""
+    if not isinstance(configured_mode, TransferMode):
+        raise TypeError(f"configured_mode must be TransferMode, got {configured_mode!r}")
+    if configured_mode is not TransferMode.C:
+        return WeightSyncCapability(
+            mode=configured_mode,
+            full_send_reason=FullSendReason.DELTA_DISABLED,
+            detail=f"configured mode {configured_mode.value}",
+        )
+    if not capabilities:
+        raise ValueError("no worker capabilities supplied for mode C")
+    fallback = [cap for cap in capabilities if cap.mode is not TransferMode.C]
+    if fallback:
+        reason = next(
+            (
+                cap.full_send_reason
+                for cap in fallback
+                if cap.full_send_reason is not None
+            ),
+            FullSendReason.UNSUPPORTED_MAPPING,
+        )
+        return WeightSyncCapability(
+            mode=TransferMode.B,
+            full_send_reason=reason,
+            detail="; ".join(cap.detail for cap in fallback if cap.detail),
+        )
+    return WeightSyncCapability(mode=TransferMode.C)
 
 
 class TrackerUnavailable(RuntimeError):
@@ -432,10 +555,12 @@ def _mapping_kind(mapping: Any) -> str:
     return _MAPPING_KINDS.get(name, "unsupported")
 
 
-def _mapping_rank(mapping: Any, task: Any, name: str, default: int) -> int:
-    value = _first_not_none(
-        _attr(task, name, None), _attr(mapping, name, None), default
-    )
+def _mapping_rank(mapping: Any, task: Any, name: str) -> int:
+    value = _first_not_none(_attr(task, name, None), _attr(mapping, name, None))
+    if value is None:
+        raise AttributeError(
+            f"mapping {type(mapping).__name__} has no {name} attribute"
+        )
     return int(value)
 
 
@@ -499,49 +624,44 @@ def _static_outputs(
     local_shape: tuple[int, ...],
     dtype: torch.dtype,
     mapping_type: str,
+    checkpoint_header: Any,
 ) -> tuple[_OutputDesc, ...]:
-    explicit = _hf_output_specs(task)
-    if explicit is not None:
-        return tuple(
-            _OutputDesc(
-                task_index=task_index,
-                output_index=index,
-                hf_name=name,
-                shape=shape,
-                dtype=out_dtype or dtype,
-                mapping_type=mapping_type,
-                kind="static",
-                full_send_reason=reason,
-            )
-            for index, (name, shape, out_dtype) in enumerate(explicit)
-        )
-    hf_param = _attr(mapping, "hf_param", None)
+    del geometry, local_shape, dtype
+    hf_param = _attr(mapping, "hf_param", None) if mapping is not None else None
     if hf_param is None:
         hf_param = _attr(task, "hf_name", None)
-    names: list[str]
     if isinstance(hf_param, Mapping):
         names = [str(value) for value in hf_param.values()]
     elif hf_param is not None:
         names = [str(hf_param)]
     else:
         names = [str(_attr(task, "param_name", f"task_{task_index}"))]
-    hf_shape = _attr(task, "hf_shape", None)
-    if hf_shape is not None:
-        shapes = [tuple(int(d) for d in hf_shape)] * len(names)
-    else:
-        shapes = [local_shape] * len(names)
+    if checkpoint_header is None:
+        raise MappingShapeUnavailable(
+            f"checkpoint header required for static FULL output(s) {names}"
+        )
+    outputs = []
+    for name in names:
+        found = checkpoint_header.lookup(name)
+        if found is None:
+            raise MappingShapeUnavailable(
+                f"unknown mapping output {name!r} is not present in the HF "
+                "checkpoint safetensors header"
+            )
+        shape, out_dtype = found
+        outputs.append((name, tuple(int(d) for d in shape), out_dtype))
     return tuple(
         _OutputDesc(
             task_index=task_index,
             output_index=index,
             hf_name=name,
             shape=shape,
-            dtype=dtype,
+            dtype=out_dtype,
             mapping_type=mapping_type,
             kind="static",
             full_send_reason=reason,
         )
-        for index, (name, shape) in enumerate(zip(names, shapes))
+        for index, (name, shape, out_dtype) in enumerate(outputs)
     )
 
 
@@ -549,6 +669,8 @@ def describe_task_outputs(
     task: Any,
     geometry: ModelGeometry,
     task_index: int,
+    *,
+    checkpoint_header: Any = None,
 ) -> tuple[_OutputDesc, ...]:
     """Describe the final HF outputs produced by one Bridge conversion task.
 
@@ -557,6 +679,9 @@ def describe_task_outputs(
     from the mapping, the caller-provided ``task.hf_output_specs`` is used
     (or ``hf_shape`` for a single output).
     """
+    def static_outputs(**kwargs):
+        return _static_outputs(checkpoint_header=checkpoint_header, **kwargs)
+
     mapping = _attr(task, "mapping", None)
     mapping_type = type(mapping).__name__ if mapping is not None else "None"
     kind = _mapping_kind(mapping) if mapping is not None else "unsupported"
@@ -571,7 +696,7 @@ def describe_task_outputs(
         _attr(mapping, "permute_dims", None) is not None
         or bool(_attr(mapping, "transpose_on_export", False))
     ):
-        return _static_outputs(
+        return static_outputs(
             task=task,
             mapping=mapping,
             task_index=task_index,
@@ -582,7 +707,7 @@ def describe_task_outputs(
             mapping_type=mapping_type,
         )
     if mapping is None or kind == "unsupported":
-        return _static_outputs(
+        return static_outputs(
             task=task,
             mapping=mapping,
             task_index=task_index,
@@ -601,7 +726,7 @@ def describe_task_outputs(
     )
     if kind in ("direct", "replicated"):
         if not local_shape:
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -630,7 +755,7 @@ def describe_task_outputs(
         )
     if kind in ("column", "row"):
         if not local_shape or not isinstance(hf_param, str):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -640,8 +765,8 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
-        tp_size = _mapping_rank(mapping, task, "tp_size", 1)
-        tp_rank = _mapping_rank(mapping, task, "tp_rank", 0)
+        tp_size = _mapping_rank(mapping, task, "tp_size")
+        tp_rank = _mapping_rank(mapping, task, "tp_rank")
         if kind == "row" and len(local_shape) == 1:
             return (
                 _OutputDesc(
@@ -660,7 +785,7 @@ def describe_task_outputs(
                 ),
             )
         if tp_size <= 0:
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -672,7 +797,7 @@ def describe_task_outputs(
             )
         shard_dim = 0 if kind == "column" else 1
         if shard_dim >= len(local_shape):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -733,7 +858,7 @@ def describe_task_outputs(
         if not isinstance(hf_param, Mapping) or not all(
             key in hf_param for key in ("q", "k", "v")
         ):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -757,7 +882,7 @@ def describe_task_outputs(
                 is_bias=is_bias,
             )
         except (ValueError, ZeroDivisionError):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -767,8 +892,8 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
-        tp_rank = _mapping_rank(mapping, task, "tp_rank", 0)
-        tp_size = _mapping_rank(mapping, task, "tp_size", 1)
+        tp_rank = _mapping_rank(mapping, task, "tp_rank")
+        tp_size = _mapping_rank(mapping, task, "tp_size")
         params = {
             "tp_rank": tp_rank,
             "tp_size": tp_size,
@@ -803,7 +928,7 @@ def describe_task_outputs(
             or not local_shape
             or local_shape[0] % 2 != 0
         ):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -813,8 +938,8 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
-        tp_size = _mapping_rank(mapping, task, "tp_size", 1)
-        tp_rank = _mapping_rank(mapping, task, "tp_rank", 0)
+        tp_size = _mapping_rank(mapping, task, "tp_size")
+        tp_rank = _mapping_rank(mapping, task, "tp_rank")
         gate_shape = (local_shape[0] // 2 * tp_size, *local_shape[1:])
         params = {
             "gate_shape": gate_shape,
@@ -838,7 +963,7 @@ def describe_task_outputs(
         )
     if kind in ("fused_gated_expert", "fused_expert"):
         if not isinstance(hf_param, str):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -848,10 +973,10 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
-        ep_size = _mapping_rank(mapping, task, "ep_size", 1)
-        ep_rank = _mapping_rank(mapping, task, "ep_rank", 0)
-        etp_size = _mapping_rank(mapping, task, "etp_size", 1)
-        etp_rank = _mapping_rank(mapping, task, "etp_rank", 0)
+        ep_size = _mapping_rank(mapping, task, "ep_size")
+        ep_rank = _mapping_rank(mapping, task, "ep_rank")
+        etp_size = _mapping_rank(mapping, task, "etp_size")
+        etp_rank = _mapping_rank(mapping, task, "etp_rank")
         num_experts = int(
             _first_not_none(
                 _attr(task, "num_experts", None),
@@ -867,7 +992,7 @@ def describe_task_outputs(
             or not local_shape
             or expert_number is None
         ):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -889,7 +1014,7 @@ def describe_task_outputs(
         }
         if kind == "fused_gated_expert":
             if len(local_shape) < 2 or local_shape[0] % 2 != 0:
-                return _static_outputs(
+                return static_outputs(
                     task=task,
                     mapping=mapping,
                     task_index=task_index,
@@ -920,7 +1045,7 @@ def describe_task_outputs(
                     )
                 )
                 if not 0 <= shard_dim < len(local_shape):
-                    return _static_outputs(
+                    return static_outputs(
                         task=task,
                         mapping=mapping,
                         task_index=task_index,
@@ -962,15 +1087,15 @@ def describe_task_outputs(
             _attr(task, "org_vocab_size", None),
             _attr(mapping, "org_vocab_size", None),
         )
-        tp_size = _mapping_rank(mapping, task, "tp_size", 1)
-        tp_rank = _mapping_rank(mapping, task, "tp_rank", 0)
+        tp_size = _mapping_rank(mapping, task, "tp_size")
+        tp_rank = _mapping_rank(mapping, task, "tp_rank")
         if (
             not isinstance(hf_param, str)
             or org_vocab_size is None
             or len(local_shape) != 2
             or tp_size <= 0
         ):
-            return _static_outputs(
+            return static_outputs(
                 task=task,
                 mapping=mapping,
                 task_index=task_index,
@@ -1000,7 +1125,7 @@ def describe_task_outputs(
                 },
             ),
         )
-    return _static_outputs(
+    return static_outputs(
         task=task,
         mapping=mapping,
         task_index=task_index,
@@ -1135,6 +1260,8 @@ def build_local_task_contributions(
     coords: ParallelCoords,
     bindings_by_task: Mapping[int, LocalBitBinding],
     static_excluded: Sequence[str] = (),
+    checkpoint_header: Any = None,
+    static_full_reason: Optional[FullSendReason] = None,
 ) -> tuple[TaskOutputContribution, ...]:
     """Build one rank's contribution entries for every final HF output.
 
@@ -1148,7 +1275,9 @@ def build_local_task_contributions(
     grouped: dict[tuple[str, str], list[_OutputDesc]] = {}
     ungrouped: dict[tuple[int, int], _OutputDesc] = {}
     for task_index, task in enumerate(tasks):
-        for desc in describe_task_outputs(task, geometry, task_index):
+        for desc in describe_task_outputs(
+            task, geometry, task_index, checkpoint_header=checkpoint_header
+        ):
             if desc.hf_name in excluded:
                 continue
             if desc.grouped:
@@ -1195,6 +1324,15 @@ def build_local_task_contributions(
             _make_contribution((emission_task, 0), first, tuple(regions))
         )
     entries.sort(key=lambda item: item.position)
+    if static_full_reason is not None:
+        entries = [
+            replace(
+                entry,
+                full_send_reason=entry.full_send_reason or static_full_reason,
+                regions=(),
+            )
+            for entry in entries
+        ]
     return tuple(entries)
 
 
@@ -1345,6 +1483,8 @@ def build_table_collectively(
     local_valid_ranges: Sequence[tuple[int, int]],
     receiver_rules: Optional[ReceiverRules] = None,
     static_excluded: Sequence[str] = (),
+    checkpoint_header: Any = None,
+    static_full_reason: Optional[FullSendReason] = None,
 ) -> ContributionBuildResult:
     """Exchange per-rank contributions on ``group`` and build an identical table.
 
@@ -1358,6 +1498,8 @@ def build_table_collectively(
         coords=coords,
         bindings_by_task=bindings_by_task,
         static_excluded=static_excluded,
+        checkpoint_header=checkpoint_header,
+        static_full_reason=static_full_reason,
     )
     payload = RankContributionInput(
         rank=rank,
@@ -1395,6 +1537,100 @@ def build_table_collectively(
     )
 
 
+def probe_unknown_mapping_outputs(
+    tasks: Sequence[Any],
+    geometry: ModelGeometry,
+    checkpoint_header: Any,
+) -> None:
+    """Raise MappingShapeUnavailable if any static-FULL output lacks header metadata."""
+    for task_index, task in enumerate(tasks):
+        describe_task_outputs(
+            task, geometry, task_index, checkpoint_header=checkpoint_header
+        )
+
+
+def build_table_or_fallback(
+    tasks: Sequence[Any],
+    geometry: ModelGeometry,
+    *,
+    rank: int,
+    world_size: int,
+    group,
+    bindings_by_task: Mapping[int, LocalBitBinding],
+    coords: ParallelCoords,
+    local_bit_length: int,
+    local_valid_ranges: Sequence[tuple[int, int]],
+    receiver_rules: Optional[ReceiverRules] = None,
+    static_excluded: Sequence[str] = (),
+    checkpoint_header: Any = None,
+    static_full_reason: Optional[FullSendReason] = None,
+) -> tuple[Optional[ContributionBuildResult], Optional[str]]:
+    """Collective table build that turns unknown-mapping header failures into
+    a consistent fallback signal on every training rank."""
+    error: Optional[str] = None
+    payload: Optional[RankContributionInput] = None
+    try:
+        local_contributions = build_local_task_contributions(
+            tasks,
+            geometry,
+            rank=rank,
+            coords=coords,
+            bindings_by_task=bindings_by_task,
+            static_excluded=static_excluded,
+            checkpoint_header=checkpoint_header,
+            static_full_reason=static_full_reason,
+        )
+        payload = RankContributionInput(
+            rank=rank,
+            contributions=local_contributions,
+            local_bit_length=int(local_bit_length),
+            local_valid_ranges=tuple(
+                (int(start), int(end)) for start, end in local_valid_ranges
+            ),
+        )
+    except (MappingShapeUnavailable, CheckpointHeaderError) as exc:
+        error = str(exc)
+    if world_size <= 1:
+        gathered = [{"error": error, "payload": payload}]
+    else:
+        import torch.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError(
+                "collective contribution-table build requires initialized dist"
+            )
+        gathered = [None] * world_size
+        dist.all_gather_object(
+            gathered, {"error": error, "payload": payload}, group=group
+        )
+    errors = [
+        f"rank{index}: {item['error']}"
+        for index, item in enumerate(gathered)
+        if item is not None and item.get("error")
+    ]
+    if errors:
+        return None, "; ".join(errors)
+    by_rank: dict[int, Sequence[TaskOutputContribution]] = {}
+    bit_lengths: dict[int, int] = {}
+    valid_ranges: dict[int, tuple[tuple[int, int], ...]] = {}
+    for item in gathered:
+        if item is None or item.get("payload") is None:
+            return None, "missing contribution payload"
+        contribution = item["payload"]
+        by_rank[contribution.rank] = contribution.contributions
+        bit_lengths[contribution.rank] = contribution.local_bit_length
+        valid_ranges[contribution.rank] = contribution.local_valid_ranges
+    return (
+        combine_rank_contributions(
+            by_rank,
+            local_bit_lengths=bit_lengths,
+            local_valid_ranges=valid_ranges,
+            receiver_rules=receiver_rules,
+        ),
+        None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Report structures and round helpers
 # ---------------------------------------------------------------------------
@@ -1409,109 +1645,6 @@ def rules_force_full_reason(
     if new_digest != previous_digest and (previous_digest or new_digest):
         return base_reason or FullSendReason.RECEIVER_RULES_CHANGED
     return base_reason
-
-
-def validate_rollout_reports(
-    reports: Sequence[Any],
-    *,
-    expected_ranks: Sequence[int],
-    attempt_id: int,
-    target_version: int,
-    sync_mode: Any,
-    require_rules_for_full: bool = True,
-) -> Optional[str]:
-    """Validate collected :class:`RolloutRankReport` values; return error or None."""
-    expected = sorted(int(r) for r in expected_ranks)
-    if not reports:
-        return "missing rollout reports"
-    seen: dict[int, Any] = {}
-    for report in reports:
-        rank = _attr(report, "rank", None)
-        if rank is None:
-            return "rollout report missing rank"
-        rank = int(rank)
-        if rank in seen:
-            return f"duplicate rollout report rank {rank}"
-        seen[rank] = report
-    if sorted(seen) != expected:
-        missing = sorted(set(expected) - set(seen))
-        extra = sorted(set(seen) - set(expected))
-        return f"rollout report ranks mismatch: missing={missing} extra={extra}"
-    raw_mode = sync_mode
-    if isinstance(raw_mode, SyncMode):
-        mode_value = raw_mode.value
-    else:
-        mode_value = str(raw_mode).lower().split(".")[-1]
-    for rank in expected:
-        report = seen[rank]
-        if not bool(_attr(report, "success", False)):
-            error = str(_attr(report, "error", ""))
-            return f"rollout rank {rank} reported failure: {error}"
-        if str(_attr(report, "error", "")):
-            return f"rollout rank {rank} reported error: {_attr(report, 'error')}"
-        report_attempt = _attr(report, "attempt_id", None)
-        if report_attempt is None or int(report_attempt) != int(attempt_id):
-            return (
-                f"rollout rank {rank} report attempt {report_attempt} != "
-                f"{attempt_id}"
-            )
-        report_target = _attr(report, "target_version", None)
-        if report_target is None or int(report_target) != int(target_version):
-            return (
-                f"rollout rank {rank} report target {report_target} != "
-                f"{target_version}"
-            )
-        report_mode = _attr(report, "sync_mode", "")
-        if report_mode and str(report_mode).lower().split(".")[-1] != mode_value:
-            return (
-                f"rollout rank {rank} report sync_mode {report_mode} != "
-                f"{mode_value}"
-            )
-        if mode_value == "full" and require_rules_for_full:
-            rules = _attr(report, "receiver_rules", None)
-            if rules is None:
-                return f"rollout rank {rank} full report missing receiver_rules"
-    return None
-
-
-@dataclass
-class WeightSyncReport:
-    """Structured result of one training-side weight sync round."""
-
-    rank: int = 0
-    attempt_id: int = 0
-    base_version: int = 0
-    target_version: int = 0
-    table_epoch: int = 0
-    group_epoch: int = 0
-    mode: TransferMode = TransferMode.A
-    sync_mode: SyncMode = SyncMode.FULL
-    protocol_version: int = 1
-    success: bool = True
-    error: str = ""
-    full_send_reason: Optional[FullSendReason] = None
-    full_reason_counts: dict[str, int] = field(default_factory=dict)
-    planned_skip: int = 0
-    planned_delta: int = 0
-    planned_full: int = 0
-    changed_count: int = 0
-    total_elements: int = 0
-    group_stats: dict[str, dict[str, int]] = field(default_factory=dict)
-    payload_bytes_sent: int = 0
-    bucket_only_payload_bytes: int = 0
-    full_bytes_sent: int = 0
-    delta_bytes_sent: int = 0
-    metadata_bytes: int = 0
-    control_bytes: int = 0
-    frames: int = 0
-    segment_seconds: dict[str, float] = field(default_factory=dict)
-    memory_peak_bytes: int = 0
-    rollout_reports: list[dict] = field(default_factory=list)
-    receiver_rules_digest: str = ""
-
-    @property
-    def sent_payload_bytes(self) -> int:
-        return int(self.payload_bytes_sent)
 
 
 def _plan_counts(plan: Optional[Plan]) -> tuple[int, int, int]:
@@ -1696,6 +1829,7 @@ def build_round_control(
         plan=plan.encodings_bytes() if sync_mode is SyncMode.DELTA else b"",
         tensor_count=table.tensor_count,
         receiver_rules_digest=receiver_rules_digest,
+        audit=bool(_attr(meta, "audit", False)),
     )
 
 
@@ -1768,6 +1902,7 @@ def run_legacy_full_round(
     *,
     is_broadcast_source: bool,
     source_only: bool,
+    full_send_reason: Optional[FullSendReason] = None,
 ) -> tuple[WeightSyncReport, set[str]]:
     """Mode A legacy path or mode B source-only full round (legacy frames)."""
     timer = _SegmentTimer()
@@ -1775,8 +1910,10 @@ def run_legacy_full_round(
     if isinstance(raw_mode, TransferMode):
         mode_enum = raw_mode
     else:
-        mode_enum = TransferMode(str(raw_mode).upper().split(".")[-1])
+        mode_enum = TransferMode(str(raw_mode).upper())
     report = WeightSyncReport(
+        rank=int(_attr(meta, "rank", 0) or 0),
+        is_broadcast_source=bool(is_broadcast_source),
         mode=mode_enum,
         sync_mode=SyncMode.FULL,
         protocol_version=int(_attr(meta, "protocol_version", 1)),
@@ -1785,40 +1922,27 @@ def run_legacy_full_round(
         target_version=int(_attr(meta, "target_version", 0) or 0),
         table_epoch=int(_attr(meta, "table_epoch", 0) or 0),
         group_epoch=int(_attr(meta, "group_epoch", 0) or 0),
+        full_send_reason=full_send_reason or FullSendReason.DELTA_DISABLED,
     )
     _reset_peak_memory()
     names: set[str] = set()
-    try:
-        def send_all():
-            hf_weights = export_fn()
-            for name, tensor in hf_weights:
-                names.add(name)
-                if not source_only or is_broadcast_source:
-                    channel.send((name, tensor))
-            if not source_only or is_broadcast_source:
-                channel.send(None, flush=True)
 
-        timer.run("sync_send", send_all)
-        report.planned_full = len(names)
-        report.segment_seconds = dict(timer.segments)
-        report.segment_seconds.setdefault("delta_hook", 0.0)
-        _fill_channel_stats(
-            report, channel, is_broadcast_source=is_broadcast_source
-        )
-        report.memory_peak_bytes = _peak_memory_bytes()
-        return report, names
-    except Exception as exc:  # noqa: BLE001 - reported to controller
-        report.success = False
-        report.error = f"{type(exc).__name__}: {exc}"
-        report.segment_seconds = timer.segments
-        report.memory_peak_bytes = _peak_memory_bytes()
-        try:
-            _fill_channel_stats(
-                report, channel, is_broadcast_source=is_broadcast_source
-            )
-        except Exception:
-            pass
-        return report, names
+    def send_all():
+        hf_weights = export_fn()
+        for name, tensor in hf_weights:
+            names.add(name)
+            if not source_only or is_broadcast_source:
+                channel.send((name, tensor))
+        if not source_only or is_broadcast_source:
+            channel.send(None, flush=True)
+
+    timer.run("sync_send", send_all)
+    report.planned_full = len(names)
+    report.segment_seconds = dict(timer.segments)
+    report.segment_seconds.setdefault("delta_hook", 0.0)
+    _fill_channel_stats(report, channel, is_broadcast_source=is_broadcast_source)
+    report.memory_peak_bytes = _peak_memory_bytes()
+    return report, names
 
 
 def run_packed_round(
@@ -1844,6 +1968,7 @@ def run_packed_round(
     timer = _SegmentTimer()
     report = WeightSyncReport(
         rank=rank,
+        is_broadcast_source=bool(is_broadcast_source),
         mode=TransferMode.C,
         sync_mode=control.sync_mode,
         protocol_version=control.protocol_version,
@@ -1852,6 +1977,7 @@ def run_packed_round(
         target_version=control.target_version,
         table_epoch=control.table_epoch,
         group_epoch=control.group_epoch,
+        audit_round=bool(getattr(control, "audit", False)),
         receiver_rules_digest=control.receiver_rules_digest,
     )
     _reset_peak_memory()
@@ -1863,80 +1989,64 @@ def run_packed_round(
         if tracker is not None
         else torch.zeros(1, dtype=torch.uint8)
     )
-    try:
-        source = StreamingBitmapSource(
-            table,
-            plan,
-            local_bitmap,
-            rank=rank,
-            world_size=world_size,
-            reorder_rank=reorder_rank,
-            group=group,
-            window_bytes=window_bytes or DEFAULT_WINDOW_BYTES,
-            tile_bits=tile_bits or DEFAULT_TILE_BITS,
-        )
-        packer = StreamingWeightPacker(
-            table,
-            plan,
-            source,
-            channel,
-            broadcast_source=is_broadcast_source,
-            control=control,
-        )
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        local_bitmap,
+        rank=rank,
+        world_size=world_size,
+        reorder_rank=reorder_rank,
+        group=group,
+        window_bytes=window_bytes or DEFAULT_WINDOW_BYTES,
+        tile_bits=tile_bits or DEFAULT_TILE_BITS,
+    )
+    packer = StreamingWeightPacker(
+        table,
+        plan,
+        source,
+        channel,
+        broadcast_source=is_broadcast_source,
+        control=control,
+    )
 
-        def export_stream():
-            for name, tensor in export_fn():
-                names.add(name)
-                yield name, tensor
+    def export_stream():
+        for name, tensor in export_fn():
+            names.add(name)
+            yield name, tensor
 
-        def run_pack():
-            nonlocal stats
-            stats = packer.run(export_stream())
+    def run_pack():
+        nonlocal stats
+        stats = packer.run(export_stream())
 
-        timer.run("sync_send", run_pack)
-        report.segment_seconds.update(packer.segment_seconds)
-        if tracker is not None and hasattr(tracker, "consume_hook_seconds"):
-            report.segment_seconds["delta_hook"] = tracker.consume_hook_seconds()
-        else:
-            report.segment_seconds.setdefault("delta_hook", 0.0)
-        reports = []
-        if hasattr(channel, "exchange_rollout_reports"):
-            reports = channel.exchange_rollout_reports(None)
-        if is_broadcast_source:
-            report.rollout_reports = [
-                item.to_dict() if hasattr(item, "to_dict") else dict(item)
-                for item in reports
-            ]
-            channel_world = int(getattr(channel, "world_size", world_size))
-            error = validate_rollout_reports(
-                reports,
-                expected_ranks=range(world_size, channel_world),
-                attempt_id=control.attempt_id,
-                target_version=control.target_version,
-                sync_mode=control.sync_mode,
-                require_rules_for_full=True,
-            )
-            if error is not None:
-                report.success = False
-                report.error = error
-        report.planned_skip = stats.skip_tensors
-        report.planned_delta = stats.delta_tensors
-        report.planned_full = stats.full_tensors
-        _fill_channel_stats(
-            report, channel, is_broadcast_source=is_broadcast_source
+    timer.run("sync_send", run_pack)
+    report.segment_seconds.update(packer.segment_seconds)
+    if tracker is not None and hasattr(tracker, "consume_hook_seconds"):
+        report.segment_seconds["delta_hook"] = tracker.consume_hook_seconds()
+    else:
+        report.segment_seconds.setdefault("delta_hook", 0.0)
+    reports: list[RolloutRankReport] = []
+    if hasattr(channel, "exchange_rollout_reports"):
+        reports = channel.exchange_rollout_reports(None)
+    if is_broadcast_source:
+        report.rollout_reports = list(reports)
+        channel_world = int(getattr(channel, "world_size", world_size))
+        validation = validate_rollout_reports(
+            reports,
+            expected_ranks=range(world_size, channel_world),
+            attempt_id=control.attempt_id,
+            target_version=control.target_version,
+            sync_mode=control.sync_mode,
+            require_rules_for_full=(control.sync_mode is SyncMode.FULL),
+            require_audit=bool(getattr(control, "audit", False)),
         )
-        report.segment_seconds.update(timer.segments)
-        report.memory_peak_bytes = _peak_memory_bytes()
-        return report, stats, names
-    except Exception as exc:  # noqa: BLE001 - reported to controller
-        report.success = False
-        report.error = f"{type(exc).__name__}: {exc}"
-        report.segment_seconds.update(timer.segments)
-        report.memory_peak_bytes = _peak_memory_bytes()
-        try:
-            _fill_channel_stats(
-                report, channel, is_broadcast_source=is_broadcast_source
-            )
-        except Exception:
-            pass
-        return report, stats, names
+        if not validation.ok:
+            report.receiver_failure = validation.error
+            report.receiver_failed_ranks = validation.failed_ranks
+    report.planned_skip = stats.skip_tensors
+    report.planned_delta = stats.delta_tensors
+    report.planned_full = stats.full_tensors
+    _fill_channel_stats(report, channel, is_broadcast_source=is_broadcast_source)
+    report.segment_seconds.update(timer.segments)
+    report.memory_peak_bytes = _peak_memory_bytes()
+    report.success = bool(report.train_success and not report.receiver_failure)
+    return report, stats, names

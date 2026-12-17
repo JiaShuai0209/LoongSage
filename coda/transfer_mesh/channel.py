@@ -9,6 +9,8 @@ callers fill in) together with ``create_sender_channel`` /
 ``create_receiver_channel``, which manage one process-local channel instance.
 """
 
+from __future__ import annotations
+
 import datetime
 import logging
 import math
@@ -35,7 +37,6 @@ from .protocol import (
     MetaFrame,
     ProtocolError,
     ProtocolVersionError,
-    RolloutRankReport,
     RoundControl,
     StaleAttemptError,
     SyncMode,
@@ -964,6 +965,8 @@ class TransferMeshChannel:
         return an empty list.  The channel timeout is finite and bounds the
         collective.
         """
+        from coda.delta_sync.reports import RolloutRankReport
+
         if self._gloo_group is None:
             raise RuntimeError("Gloo group is not initialized")
         if not math.isfinite(float(self.timeout)) or float(self.timeout) <= 0:

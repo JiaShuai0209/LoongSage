@@ -1261,3 +1261,81 @@ def test_apply_local_scalar_reads_constant_across_target_count():
         )
     assert len(set(reads)) == 1
     assert reads[0] <= 1
+
+
+def test_audit_full_after_delta_detects_wrong_direct_write_and_passes_when_ok():
+    model, old_sources, recording = _record()
+    new_sources = clone_sources(old_sources)
+    new_map = sources_to_dict(new_sources)
+    new_map["col.weight"][0, 0] += 17.0
+    new_map["embed.weight"][0, 0] += 3.0
+    encodings = (
+        TensorEncoding.DELTA,
+        TensorEncoding.SKIP,
+        TensorEncoding.DELTA,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+    )
+    frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
+    control = _control_for(recording, encodings)
+    apply_stream(model, frames, recording, control=control, expected_device="cpu")
+
+    class _AuditChannel:
+        def __init__(self, control, frames):
+            self.control = control
+            self.frames = frames
+
+        def receive_round_control(self, **kwargs):
+            assert kwargs["expected_sync_mode"] is SyncMode.FULL
+            return self.control
+
+        def iter_frames(self, **kwargs):
+            yield from self.frames
+
+    manifest = list(MANIFEST_ENTRIES)
+    digest = manifest_digest(manifest)
+    full_control = RoundControl(
+        sync_mode=SyncMode.FULL,
+        protocol_version=PROTOCOL_VERSION,
+        table_epoch=recording.table_epoch,
+        attempt_id=7,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        manifest=manifest,
+        manifest_digest=digest,
+    )
+    full_meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=1,
+        train_world_size=1,
+        protocol_version=PROTOCOL_VERSION,
+        delta_enabled=True,
+        table_epoch=recording.table_epoch,
+        attempt_id=7,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        sync_mode=SyncMode.FULL,
+        audit=True,
+    )
+    full_frames = _full_frames(
+        new_sources, table_epoch=recording.table_epoch, attempt_id=7
+    )
+    # Clean audit passes bitwise.
+    good_result = channel_loader.load_full_round(
+        model, _AuditChannel(full_control, full_frames), full_meta
+    )
+    assert good_result.audit is not None and good_result.audit.ok is True
+
+    # Simulate a wrong direct write into the delta-applied model.
+    with torch.no_grad():
+        model.col.weight[0, 0] += 123.0
+    bad_result = channel_loader.load_full_round(
+        model, _AuditChannel(full_control, full_frames), full_meta
+    )
+    assert bad_result.audit is not None
+    assert bad_result.audit.ok is False
+    assert bad_result.audit.mismatch is not None
+    assert bad_result.audit.mismatch.name == "col.weight"

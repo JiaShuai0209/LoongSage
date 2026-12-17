@@ -153,6 +153,21 @@ class TrainManager:
             for w in self._actor_worker_handlers
         ]
 
+    def get_weight_sync_capability(self):
+        """Query each actor's delta-sync capability (mode C or B fallback)."""
+        return ray.get(
+            [w.weight_sync_capability.remote() for w in self._actor_worker_handlers]
+        )
+
+    def apply_weight_sync_mode(self, mode, full_send_reason=None):
+        """Propagate the Controller's global mode decision to all actors."""
+        return ray.get(
+            [
+                w.apply_weight_sync_mode.remote(mode, full_send_reason)
+                for w in self._actor_worker_handlers
+            ]
+        )
+
     def onload(self):
         """Onload for the next training step: move from CPU memory to GPU memory.
 

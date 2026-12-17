@@ -73,10 +73,9 @@ megatron:
 
 transfer_mesh:
   delta_sync:
-    enable: true
     mode: C
     timeout: 600.0
-    audit_freq: 0
+    audit_freq: 1
 
 algorithm:
   advantage_estimator: grpo

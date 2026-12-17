@@ -410,6 +410,7 @@ def _control_fingerprint(control: RoundControl) -> str:
         bytes(control.plan),
         control.tensor_count,
         getattr(control, "receiver_rules_digest", ""),
+        bool(getattr(control, "audit", False)),
         tuple(
             (entry.tensor_id, entry.hf_name, tuple(entry.shape), entry.dtype)
             for entry in control.manifest

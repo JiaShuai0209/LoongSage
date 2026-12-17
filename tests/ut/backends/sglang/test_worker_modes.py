@@ -583,7 +583,7 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
                 assert report.receiver_rules is not None
             else:
                 assert report.receiver_rules is None
-            reports.append(report.to_dict())
+            reports.append(report)
             reference = FakeSGLangModelV4(tp_rank=0, tp_size=2)
             reference.load_weights(_sources_for_round(round_index))
             received_state = _state_bytes(model)
@@ -737,15 +737,15 @@ def test_modes_a_b_c_rounds_match_full_reload():
     assert fields["memory_peak_bytes"] >= 0
     source_reports = sender0_c["rollout_reports"]
     assert len(source_reports) == 1
-    assert source_reports[0]["rank"] == 2
-    assert source_reports[0]["success"] is True
-    assert source_reports[0]["attempt_id"] == 3
-    assert source_reports[0]["receiver_rules"] is None
+    assert source_reports[0].rank == 2
+    assert source_reports[0].success is True
+    assert source_reports[0].attempt_id == 3
+    assert source_reports[0].receiver_rules is None
     assert sender1_c["rollout_reports"] == []
     receiver_reports = next(r for r in results_c if r["rank"] == 2)["reports"]
     assert len(receiver_reports) == 3
-    assert receiver_reports[0]["receiver_rules"] is not None
-    assert receiver_reports[1]["receiver_rules"] is None
+    assert receiver_reports[0].receiver_rules is not None
+    assert receiver_reports[1].receiver_rules is None
 
 
 def test_receiver_rules_recording_roundtrip_blocks_delta_and_forces_full():
@@ -904,5 +904,5 @@ def test_loader_failure_report_is_exchanged_before_reraising():
     assert report.rank == 2
     assert report.attempt_id == 9
     assert report.target_version == 9
-    assert report.sync_mode == "delta"
+    assert report.sync_mode is SyncMode.DELTA
     assert "before a full recording round" in report.error

@@ -6,6 +6,7 @@ Mapping references come from ``_bridge_reference.py`` (pinned Bridge
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -148,8 +149,8 @@ def _build_table(
     )
 
 
-def test_tracker_eligibility_reflects_all_preconditions():
-    base = {
+def _full_config(mode="C"):
+    return {
         "trainer": {"qat": False, "forward_only": False},
         "megatron": {
             "ddp_config": {"use_distributed_optimizer": True},
@@ -158,10 +159,30 @@ def test_tracker_eligibility_reflects_all_preconditions():
                 "chunked_optimizer_state_offload": True,
             },
         },
+        "rollout": {"use_fault_tolerance": False},
+        "transfer_mesh": {
+            "delta_sync": {
+                "mode": mode,
+                "timeout": 10.0,
+                "audit_freq": 0,
+                "dense_fallback_byte_ratio": 0.8,
+            }
+        },
     }
+
+
+def test_tracker_eligibility_reflects_all_preconditions_and_mode():
+    base = _full_config("C")
     assert check_tracker_eligibility(base).eligible
+    # Only mode C may attach a tracker; A/B never do.
+    for mode in ("A", "B"):
+        verdict = check_tracker_eligibility(_full_config(mode))
+        assert not verdict.eligible
+        assert verdict.reason is FullSendReason.DELTA_DISABLED
+        assert mode in verdict.detail
     for path, expected_detail in (
         ("trainer.qat", "qat"),
+        ("trainer.forward_only", "forward_only"),
         ("megatron.ddp_config.use_distributed_optimizer", "not distributed optimizer"),
         ("megatron.optimizer.optimizer_cpu_offload", "optimizer_cpu_offload"),
         (
@@ -169,13 +190,7 @@ def test_tracker_eligibility_reflects_all_preconditions():
             "chunked_optimizer_state_offload disabled",
         ),
     ):
-        cfg = {
-            "trainer": dict(base["trainer"]),
-            "megatron": {
-                "ddp_config": dict(base["megatron"]["ddp_config"]),
-                "optimizer": dict(base["megatron"]["optimizer"]),
-            },
-        }
+        cfg = _full_config("C")
         section, key = path.rsplit(".", 1)
         target = cfg
         for part in section.split("."):
@@ -185,6 +200,103 @@ def test_tracker_eligibility_reflects_all_preconditions():
         assert not verdict.eligible
         assert verdict.reason is FullSendReason.TRACKER_UNAVAILABLE
         assert expected_detail in verdict.detail
+
+
+def test_initialize_delta_tracker_only_for_mode_c():
+    from coda.delta_sync.integration import initialize_delta_tracker
+
+    calls = []
+
+    class _FakeOptimizer:
+        def __init__(self):
+            self.hook_registrations = 0
+
+    sentinel = object()
+
+    def factory(optimizer):
+        calls.append(optimizer)
+        return SimpleNamespace(tracker=sentinel, attached="attached")
+
+    for mode in ("A", "B"):
+        opt = _FakeOptimizer()
+        result = initialize_delta_tracker(
+            _full_config(mode), opt, attached_factory=factory
+        )
+        assert result.mode.value == mode
+        assert result.tracker is None
+        assert result.reason is FullSendReason.DELTA_DISABLED
+        assert calls == []
+        assert opt.hook_registrations == 0
+
+    opt_c = _FakeOptimizer()
+    result_c = initialize_delta_tracker(
+        _full_config("C"), opt_c, attached_factory=factory
+    )
+    assert result_c.tracker is sentinel
+    assert calls == [opt_c]
+
+    # mode C but ineligible optimizer config: no tracker/hooks either
+    cfg_qat = _full_config("C")
+    cfg_qat["trainer"]["qat"] = True
+    calls.clear()
+    result_qat = initialize_delta_tracker(
+        cfg_qat, _FakeOptimizer(), attached_factory=factory
+    )
+    assert result_qat.tracker is None
+    assert result_qat.reason is FullSendReason.TRACKER_UNAVAILABLE
+    assert calls == []
+
+
+def test_delta_coords_propagates_parallel_state_errors(monkeypatch):
+    from coda.delta_sync.integration import delta_coords
+
+    class _BrokenParallelState:
+        def get_data_parallel_group(self, with_context_parallel=False):
+            raise RuntimeError("dp group missing")
+
+    class _Dist:
+        @staticmethod
+        def get_rank(group=None):
+            return 0
+
+        @staticmethod
+        def get_world_size(group=None):
+            return 1
+
+    with pytest.raises(RuntimeError, match="dp group missing"):
+        delta_coords(_BrokenParallelState(), _Dist())
+
+    class _GoodParallelState:
+        def get_data_parallel_group(self, with_context_parallel=False):
+            return "dp_cp"
+
+        def get_tensor_model_parallel_rank(self):
+            return 1
+
+        def get_pipeline_model_parallel_rank(self):
+            return 2
+
+    class _GoodDist:
+        @staticmethod
+        def get_rank(group=None):
+            return 3
+
+        @staticmethod
+        def get_world_size(group=None):
+            return 4
+
+    coords = delta_coords(_GoodParallelState(), _GoodDist())
+    assert coords == ParallelCoords(
+        tp_rank=1, pp_rank=2, dp_cp_rank=3, dp_cp_size=4
+    )
+
+
+class _FakeHeader:
+    def __init__(self, entries):
+        self.entries = entries
+
+    def lookup(self, name):
+        return self.entries.get(name)
 
 
 def test_adapter_direct_mapping_with_nonzero_local_offset():
@@ -666,47 +778,255 @@ def test_adapter_truncated_vocab_excludes_padding_rows():
     assert torch.equal(assembled, torch.cat(expected_parts, dim=0).reshape(-1))
 
 
-def test_adapter_unknown_mapping_is_static_full_not_round_failure():
+def _contributions_with_header(tasks, geometry, header, rank=0):
+    return build_local_task_contributions(
+        tasks,
+        geometry,
+        rank=rank,
+        coords=ParallelCoords(),
+        bindings_by_task={
+            0: LocalBitBinding((0, 6), 0),
+        },
+        checkpoint_header=header,
+    )
+
+
+def test_adapter_unknown_mapping_uses_checkpoint_header_shape_and_dtype():
     geometry = ModelGeometry()
     unknown = _mapping("MysteryMapping", hf_param="mystery.weight")
-    task = _task(
-        unknown,
-        (3, 2),
-        hf_output_specs=[("mystery.weight", (3, 2), torch.bfloat16)],
-    )
-    coords = ParallelCoords()
-    result = _build_table(
-        {0: [task]},
+    task = _task(unknown, (3, 2))
+    header = _FakeHeader({"mystery.weight": ((5, 7), torch.bfloat16)})
+    contributions = build_local_task_contributions(
+        [task],
         geometry,
-        {0: coords},
-        bindings_by_rank={0: {0: LocalBitBinding((0, 6), 0)}},
+        rank=0,
+        coords=ParallelCoords(),
+        bindings_by_task={0: LocalBitBinding((0, 6), 0)},
+        checkpoint_header=header,
+    )
+    result = combine_rank_contributions(
+        {0: contributions},
+        local_bit_lengths={0: 6},
+        local_valid_ranges={0: ((0, 6),)},
     )
     spec = result.table.tensor(0)
+    assert spec.shape == (5, 7)
+    assert spec.dtype == torch.bfloat16
     assert spec.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
     assert result.table.regions_for(0) == ()
     assert result.mapping_types == ("MysteryMapping",)
     meta = SimpleNamespace(
-        table_epoch=1,
-        attempt_id=2,
-        base_version=0,
-        sync_mode="full",
+        table_epoch=1, attempt_id=2, base_version=0, sync_mode="full"
     )
     plan = build_full_plan(result.table, meta, reason=FullSendReason.MANDATORY_RELOAD)
     assert plan.encoding_for(0) is TensorEncoding.FULL
     assert plan.reason_for(0) is FullSendReason.UNSUPPORTED_MAPPING
 
 
-def test_adapter_permute_mapping_is_static_full():
+def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_b():
+    from coda.delta_sync.integration import select_weight_sync_capability
+    from coda.delta_sync.safetensors_header import MappingShapeUnavailable
+
     geometry = ModelGeometry()
-    mapping = _mapping("ColumnParallelMapping", hf_param="x.weight", permute_dims=(1, 0))
-    task = _task(
-        mapping,
-        (2, 3),
-        hf_output_specs=[("x.weight", (4, 2), torch.float32)],
+    task = _task(_mapping("MysteryMapping", hf_param="mystery.weight"), (3, 2))
+    empty_header = _FakeHeader({})
+    with pytest.raises(MappingShapeUnavailable):
+        build_local_task_contributions(
+            [task],
+            geometry,
+            rank=0,
+            coords=ParallelCoords(),
+            bindings_by_task={0: LocalBitBinding((0, 6), 0)},
+            checkpoint_header=empty_header,
+        )
+    cap = select_weight_sync_capability(
+        _full_config("C"), [task], geometry, empty_header
     )
-    descs = describe_task_outputs(task, geometry, 0)
+    assert cap.mode.value == "B"
+    assert cap.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+
+    known_header = _FakeHeader({"mystery.weight": ((3, 2), torch.float32)})
+    cap_ok = select_weight_sync_capability(
+        _full_config("C"), [task], geometry, known_header
+    )
+    assert cap_ok.mode.value == "C"
+    assert cap_ok.full_send_reason is None
+
+    # Mode A/B never needs the header.
+    cap_a = select_weight_sync_capability(
+        _full_config("A"), [task], geometry, None
+    )
+    assert cap_a.mode.value == "A"
+    assert cap_a.full_send_reason is FullSendReason.DELTA_DISABLED
+
+    from coda.delta_sync.integration import resolve_global_weight_sync_mode
+    from coda.delta_sync.reports import WeightSyncCapability
+    from coda.transfer_mesh.protocol import TransferMode
+
+    ok_caps = [
+        WeightSyncCapability(mode=TransferMode.C),
+        WeightSyncCapability(mode=TransferMode.C),
+    ]
+    global_ok = resolve_global_weight_sync_mode(TransferMode.C, ok_caps)
+    assert global_ok.mode is TransferMode.C
+    mixed = [
+        WeightSyncCapability(mode=TransferMode.C),
+        WeightSyncCapability(
+            mode=TransferMode.B,
+            full_send_reason=FullSendReason.UNSUPPORTED_MAPPING,
+            detail="missing",
+        ),
+    ]
+    global_b = resolve_global_weight_sync_mode(TransferMode.C, mixed)
+    assert global_b.mode is TransferMode.B
+    assert global_b.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+    assert resolve_global_weight_sync_mode(TransferMode.A, []).mode is TransferMode.A
+
+
+def test_adapter_permute_mapping_is_static_full_from_header():
+    geometry = ModelGeometry()
+    mapping = _mapping(
+        "ColumnParallelMapping", hf_param="x.weight", permute_dims=(1, 0)
+    )
+    task = _task(mapping, (2, 3))
+    header = _FakeHeader({"x.weight": ((4, 2), torch.float32)})
+    descs = describe_task_outputs(task, geometry, 0, checkpoint_header=header)
     assert len(descs) == 1
+    assert descs[0].shape == (4, 2)
+    assert descs[0].dtype == torch.float32
     assert descs[0].full_send_reason is FullSendReason.PERMUTE_TRANSFORM
+
+
+def test_safetensors_header_index_reads_only_header():
+    import json
+    import struct
+    import tempfile
+
+    from coda.delta_sync.safetensors_header import SafetensorsHeaderIndex
+
+    def write_shard(path, tensors):
+        header = {
+            name: {"dtype": dtype, "shape": list(shape), "data_offsets": [0, 0]}
+            for name, (dtype, shape) in tensors.items()
+        }
+        raw = json.dumps(header).encode()
+        path.write_bytes(struct.pack("<Q", len(raw)) + raw)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_shard(
+            root / "a.safetensors",
+            {
+                "a.weight": ("BF16", (4, 3)),
+                "b.weight": ("F32", (2,)),
+            },
+        )
+        index = SafetensorsHeaderIndex(root)
+        assert index.lookup("a.weight") == ((4, 3), torch.bfloat16)
+        assert index.lookup("b.weight") == ((2,), torch.float32)
+        assert index.lookup("missing.weight") is None
+
+        single = SafetensorsHeaderIndex(root / "a.safetensors")
+        assert single.lookup("a.weight") == ((4, 3), torch.bfloat16)
+
+        # index.json path
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x.weight": "a.safetensors"}})
+        )
+        indexed = SafetensorsHeaderIndex(root)
+        assert indexed.lookup("a.weight") is None
+        assert indexed.lookup("x.weight") is None
+        write_shard(root / "b.safetensors", {"x.weight": ("F16", (5, 5))})
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"weight_map": {"x.weight": "b.safetensors", "a.weight": "a.safetensors"}}
+            )
+        )
+        indexed2 = SafetensorsHeaderIndex(root)
+        assert indexed2.lookup("x.weight") == ((5, 5), torch.float16)
+        assert indexed2.lookup("a.weight") == ((4, 3), torch.bfloat16)
+
+
+def test_unknown_mapping_header_shape_full_send_captures_bitwise():
+    from coda.delta_sync.integration import run_packed_round
+    from coda.delta_sync.types import FullSendReason
+    from coda.transfer_mesh.protocol import SyncMode
+
+    geometry = ModelGeometry()
+    task = _task(_mapping("MysteryMapping", hf_param="mystery.weight"), (3, 2))
+    header = _FakeHeader({"mystery.weight": ((2, 2), torch.float32)})
+    contributions = build_local_task_contributions(
+        [task],
+        geometry,
+        rank=0,
+        coords=ParallelCoords(),
+        bindings_by_task={0: LocalBitBinding((0, 6), 0)},
+        checkpoint_header=header,
+    )
+    built = combine_rank_contributions(
+        {0: contributions},
+        local_bit_lengths={0: 6},
+        local_valid_ranges={0: ((0, 6),)},
+    )
+    meta = SimpleNamespace(
+        table_epoch=1,
+        attempt_id=2,
+        base_version=0,
+        target_version=1,
+        sync_mode="full",
+        protocol_version=2,
+        delta_enabled=True,
+        audit=False,
+        mode="C",
+    )
+    plan = build_full_plan(built.table, meta, reason=FullSendReason.MANDATORY_RELOAD)
+    from coda.delta_sync.integration import build_round_control
+
+    control = build_round_control(built.table, plan, meta)
+
+    class _FakeChannel:
+        def __init__(self):
+            self.full = []
+
+        def broadcast_round_control(self, control):
+            self.control = control
+
+        def send_full(self, *, tensor_id, name, tensor):
+            self.full.append((tensor_id, name, tensor.clone()))
+
+        def send_end(self):
+            pass
+
+        def get_byte_stats(self):
+            from coda.transfer_mesh.channel import ByteStats
+
+            stats = ByteStats()
+            for _, _, tensor in self.full:
+                stats.logical_payload_bytes[TensorEncoding.FULL] += (
+                    tensor.numel() * tensor.element_size()
+                )
+            return stats
+
+    value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    channel = _FakeChannel()
+    report, stats, names = run_packed_round(
+        lambda: iter([("mystery.weight", value.clone())]),
+        built.table,
+        plan,
+        None,
+        channel,
+        control,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        group=None,
+        is_broadcast_source=True,
+        mapping_types=built.mapping_types,
+    )
+    assert report.success, report.error
+    assert stats.full_tensors == 1
+    assert names == {"mystery.weight"}
+    assert channel.full[0][2].view(torch.int32).tolist() == value.view(torch.int32).tolist()
 
 
 def test_adapter_requires_and_enforces_local_valid_ranges():
@@ -827,3 +1147,139 @@ def test_adapter_receiver_rules_mark_non_direct_static_and_force_full():
         plan_mod.all_reduce_decision_inputs = original
     assert built.encoding_for(0) is TensorEncoding.FULL
     assert built.encoding_for(1) is TensorEncoding.FULL
+
+
+def test_tracker_unavailable_table_marks_all_outputs_static_full():
+    from coda.delta_sync.integration import build_table_or_fallback
+
+    geometry = ModelGeometry()
+    mapping = _mapping(
+        "ColumnParallelMapping",
+        hf_param="linear.weight",
+        tp_rank=0,
+        tp_size=1,
+        ep_rank=0,
+        ep_size=1,
+        etp_rank=0,
+        etp_size=1,
+    )
+    task = _task(mapping, (2, 3))
+    result, error = build_table_or_fallback(
+        [task],
+        geometry,
+        rank=0,
+        world_size=1,
+        group=None,
+        bindings_by_task={},
+        coords=ParallelCoords(tp_rank=0),
+        local_bit_length=0,
+        local_valid_ranges=(),
+        static_full_reason=FullSendReason.TRACKER_UNAVAILABLE,
+    )
+    assert error is None and result is not None
+    spec = result.table.tensor(0)
+    assert spec.full_send_reason is FullSendReason.TRACKER_UNAVAILABLE
+    assert result.table.regions_for(0) == ()
+    meta = SimpleNamespace(
+        table_epoch=1, attempt_id=2, base_version=0, sync_mode="delta"
+    )
+    plan = build_full_plan(result.table, meta)
+    assert plan.encoding_for(0) is TensorEncoding.FULL
+    assert plan.reason_for(0) is FullSendReason.TRACKER_UNAVAILABLE
+
+
+def test_broad_exception_handlers_restricted_to_report_and_wait_boundaries():
+    import ast
+
+    root = Path(__file__).resolve().parents[3]
+    allowed = {
+        "coda/delta_sync/integration.py": set(),
+        "coda/delta_sync/metrics.py": set(),
+        "coda/delta_sync/reports.py": set(),
+        "coda/delta_sync/config.py": set(),
+        "coda/delta_sync/safetensors_header.py": set(),
+        "coda/controller/weight_sync_commit.py": {"collect_with_timeout"},
+        "coda/backends/megatron/megatron_actor_worker.py": {"update_weights"},
+        "coda/backends/sglang/engine.py": {"_flush_cache"},
+        "coda/backends/sglang/channel_loader.py": set(),
+    }
+    for relative, expected in allowed.items():
+        tree = ast.parse((root / relative).read_text())
+        parents: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        def enclosing_function(node):
+            current = node
+            while current in parents:
+                current = parents[current]
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return current.name
+            return "<module>"
+
+        found = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            exc_type = node.type
+            is_broad = isinstance(exc_type, ast.Name) and exc_type.id == "Exception"
+            if is_broad:
+                found.add(enclosing_function(node))
+        assert found == expected, (relative, found, expected)
+
+
+def test_mode_c_attaches_optimizer_hooks_and_bitmap_ab_does_not():
+    from coda.delta_sync.integration import initialize_delta_tracker
+
+    class _Range:
+        def __init__(self, start, end):
+            self.start = start
+            self.end = end
+
+    def make_dist_opt():
+        shard = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+        inner = torch.optim.SGD([shard], lr=0.1)
+        model_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+        bucket = SimpleNamespace(grad_data=torch.zeros(4))
+        buffer = SimpleNamespace(
+            data_parallel_group=SimpleNamespace(size=lambda: 1),
+            buckets=[bucket],
+        )
+        return SimpleNamespace(
+            optimizer=inner,
+            model_fp32_groups=[[model_param]],
+            shard_fp32_groups=[[shard]],
+            model_param_gbuf_map={model_param: (0, "fp32", 0)},
+            gbuf_ranges=[
+                {
+                    "fp32": [
+                        {
+                            "param_map": {
+                                model_param: {
+                                    "param": _Range(0, 4),
+                                    "gbuf_local": _Range(0, 4),
+                                }
+                            }
+                        }
+                    ]
+                }
+            ],
+            buffers=[buffer],
+        )
+
+    for mode in ("A", "B"):
+        dist_opt = make_dist_opt()
+        result = initialize_delta_tracker(_full_config(mode), dist_opt)
+        assert result.tracker is None
+        assert result.reason is FullSendReason.DELTA_DISABLED
+        assert len(dist_opt.optimizer._optimizer_step_pre_hooks) == 0
+        assert len(dist_opt.optimizer._optimizer_step_post_hooks) == 0
+
+    dist_opt_c = make_dist_opt()
+    result_c = initialize_delta_tracker(_full_config("C"), dist_opt_c)
+    assert result_c.tracker is not None
+    assert len(dist_opt_c.optimizer._optimizer_step_pre_hooks) == 1
+    assert len(dist_opt_c.optimizer._optimizer_step_post_hooks) == 1
+    assert result_c.tracker.rank_bit_length == 4
+    assert result_c.tracker.rank_bitmap.numel() >= 1
