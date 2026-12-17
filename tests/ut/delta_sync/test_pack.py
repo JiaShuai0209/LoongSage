@@ -499,3 +499,27 @@ def test_packer_abort_cleanup_failure_preserves_error_and_marks_dirty(caplog):
     assert sender.end_called == 0
     assert sender.dirty_reasons and "abort transport failed" in sender.dirty_reasons[0]
     assert "failed to send abort frame" in caplog.text
+
+
+def test_bf16_sender_compaction_preserves_raw_bit_patterns():
+    import coda.delta_sync.pack as pack_mod
+
+    patterns = torch.tensor(
+        [0, -32768, 1, -1, 32705, 32706, 32641, -63, 16256, -16384],
+        dtype=torch.int16,
+    )
+    tensor = patterns.view(torch.bfloat16)
+    masks = [
+        torch.ones(patterns.numel(), dtype=torch.bool),
+        torch.tensor([False, True, False, True, True, False, True, True, False, True]),
+        torch.zeros(patterns.numel(), dtype=torch.bool),
+    ]
+    for mask in masks:
+        packed = bitmap.pack_bools(mask)
+        k = int(mask.sum().item())
+        for tile_bits in (1, 3, 16):
+            out = pack_mod._select_changed_values(
+                tensor, packed, patterns.numel(), k, tile_bits=tile_bits
+            )
+            assert out.dtype == torch.bfloat16
+            assert torch.equal(out.view(torch.int16), patterns[mask])

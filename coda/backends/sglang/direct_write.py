@@ -1180,6 +1180,21 @@ def _map_changed_indices(target: SliceTarget, indices: torch.Tensor):
     return dst_offsets, valid
 
 
+_BIT_VIEW_DTYPE = {
+    torch.bfloat16: torch.int16,
+    torch.float16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def _bit_view_dtype(dtype: torch.dtype) -> torch.dtype:
+    try:
+        return _BIT_VIEW_DTYPE[dtype]
+    except KeyError as exc:
+        raise ValueError(f"unsupported dtype for bit-preserving write: {dtype}") from exc
+
+
 def _write_fixed_capacity(
     flat: torch.Tensor,
     dst_offsets: torch.Tensor,
@@ -1197,19 +1212,24 @@ def _write_fixed_capacity(
     k = dst_offsets.numel()
     if k == 0:
         return torch.zeros((), dtype=torch.int64, device=device)
+    raw_dtype = _bit_view_dtype(flat.dtype)
+    flat_raw = flat.view(raw_dtype)
     dst_offsets = dst_offsets.to(device=device, dtype=torch.int64)
     valid = valid.to(device=device, dtype=torch.bool)
-    vals = values.to(device=device, dtype=flat.dtype)
-    buf_idx = torch.zeros(k + 1, dtype=torch.int64, device=device)
-    buf_val = torch.zeros(k + 1, dtype=flat.dtype, device=device)
-    buf_val[0] = flat[0]
+    vals_raw = values.reshape(-1).view(raw_dtype).to(device=device)
     valid_long = valid.to(torch.int64)
+    count = valid_long.sum()
+    if int(count.item()) == 0:
+        # All-invalid slice must not touch the destination at all.
+        return count
+    buf_idx = torch.zeros(k + 1, dtype=torch.int64, device=device)
+    buf_val = torch.empty(k + 1, dtype=raw_dtype, device=device)
+    buf_val[0] = flat_raw[0]
     prefix = torch.cumsum(valid_long, dim=0) - 1
     dummy = torch.full_like(prefix, k)
     dest = torch.where(valid, prefix, dummy)
     buf_idx.scatter_(0, dest, dst_offsets)
-    buf_val.scatter_(0, dest, vals)
-    count = valid_long.sum()
+    buf_val.scatter_(0, dest, vals_raw)
     positions = torch.arange(k, dtype=torch.int64, device=device)
     filled = positions < count
     final_idx = torch.where(
@@ -1218,7 +1238,7 @@ def _write_fixed_capacity(
     final_val = torch.where(
         filled, buf_val[:k], buf_val[0].expand(k)
     )
-    flat.index_copy_(0, final_idx, final_val)
+    flat_raw.index_copy_(0, final_idx, final_val)
     return count
 
 

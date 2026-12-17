@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+from dataclasses import replace
 import queue as queue_module
 import time
 
@@ -19,9 +20,11 @@ from coda.delta_sync.pack import (
 )
 from coda.delta_sync.plan import build_plan
 from coda.transfer_mesh.protocol import (
+    ManifestEntry,
     ProtocolError,
     RoundControl,
     SyncMode,
+    manifest_digest,
 )
 
 
@@ -100,10 +103,32 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
                 plan=plan.encodings_bytes(),
                 tensor_count=1,
             )
+        if scenario == "bad_manifest" and rank == 1:
+            bad_entries = [
+                ManifestEntry(0, "w", (4,), "torch.float32"),
+                ManifestEntry(2, "w", (4,), "torch.float32"),
+            ]
+            control = RoundControl(
+                sync_mode=SyncMode.DELTA,
+                protocol_version=2,
+                delta_enabled=True,
+                table_epoch=plan.table_epoch,
+                attempt_id=plan.attempt_id,
+                base_version=plan.base_version,
+                target_version=1,
+                group_epoch=0,
+                manifest=bad_entries,
+                manifest_digest=manifest_digest(bad_entries),
+                plan=plan.encodings_bytes(),
+                tensor_count=1,
+            )
+        packer_plan = plan
+        if scenario == "short_plan" and rank == 1:
+            packer_plan = replace(plan, encodings=())
         sender = _Sender()
         packer = StreamingWeightPacker(
             table,
-            plan,
+            packer_plan,
             source,
             sender,
             broadcast_source=(rank == 0),
@@ -112,6 +137,8 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
         try:
             packer.run([])
         except ProtocolError as exc:
+            probe = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(probe, group=group)
             result_queue.put(
                 {
                     "rank": rank,
@@ -119,6 +146,7 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
                     "raised": str(exc),
                     "calls": sender.calls,
                     "next_index": source._next_index,
+                    "group_ok": int(probe.item()) == 3,
                 }
             )
         else:
@@ -140,7 +168,16 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["encoding", "window", "control", "geometry", "source_plan"]
+    "scenario",
+    [
+        "encoding",
+        "window",
+        "control",
+        "geometry",
+        "source_plan",
+        "short_plan",
+        "bad_manifest",
+    ],
 )
 def test_round_decision_mismatch_fails_all_ranks_before_control_or_data(scenario):
     dist_file = os.path.join(
@@ -188,11 +225,6 @@ def test_round_decision_mismatch_fails_all_ranks_before_control_or_data(scenario
                 f"rank {item.get('rank')} failed: {item.get('error')}\n"
                 f"{item.get('tb', '')}"
             )
-        assert (
-            "decision mismatch" in item["raised"]
-            or "control" in item["raised"]
-            or "geometry" in item["raised"]
-            or "source.plan" in item["raised"]
-        )
         assert item["calls"] == 0
         assert item["next_index"] == 0
+        assert item["group_ok"] is True

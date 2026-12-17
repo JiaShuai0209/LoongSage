@@ -300,6 +300,19 @@ class StreamingBitmapSource:
 
 
 _PACK_TILE_BITS = 1 << 20
+_BIT_VIEW_DTYPE = {
+    torch.bfloat16: torch.int16,
+    torch.float16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def _bit_view_dtype(dtype: torch.dtype) -> torch.dtype:
+    try:
+        return _BIT_VIEW_DTYPE[dtype]
+    except KeyError as exc:
+        raise ValueError(f"unsupported dtype for bit-preserving packing: {dtype}") from exc
 
 
 def _select_changed_values(
@@ -320,9 +333,10 @@ def _select_changed_values(
         tile_bits = _PACK_TILE_BITS
     if tile_bits <= 0:
         raise ValueError("tile_bits must be positive")
-    flat = tensor.reshape(-1)
+    raw_dtype = _bit_view_dtype(tensor.dtype)
+    flat = tensor.reshape(-1).view(raw_dtype)
     if value_count == 0:
-        return flat[:0].clone()
+        return flat[:0].view(tensor.dtype)
     ranges = []
     position = 0
     while position < bit_length:
@@ -338,7 +352,9 @@ def _select_changed_values(
         ]
     )
     offsets = torch.cumsum(counts, dim=0) - counts
-    output = flat.new_empty(value_count + 1)
+    output = torch.empty(
+        value_count + 1, dtype=raw_dtype, device=flat.device
+    )
     dummy = value_count
     for (pos, chunk), offset in zip(ranges, offsets):
         tile = bitmap.extract_bits(packed_bitmap, pos, chunk)
@@ -350,7 +366,7 @@ def _select_changed_values(
             mask, prefix + offset, torch.full_like(prefix, dummy)
         )
         output.scatter_(0, dest, flat[pos : pos + chunk])
-    return output[:value_count]
+    return output[:value_count].view(tensor.dtype)
 
 
 def _table_manifest_entries(table: ContributionTable) -> tuple[ManifestEntry, ...]:
@@ -417,6 +433,33 @@ class RoundDecision:
     control_present: bool
     control_digest: str
     local_error: str = ""
+
+    @classmethod
+    def failure(cls, rank: int, error: str) -> "RoundDecision":
+        """Failure vote carrying rank/error and an empty decision."""
+        return cls(
+            rank=rank,
+            reorder_rank=0,
+            broadcast_source=False,
+            window_bytes=0,
+            tile_bits=0,
+            table_tensor_count=0,
+            table_digest="",
+            table_geometry_digest="",
+            plan_encodings=(),
+            changed_counts=(),
+            plan_table_epoch=0,
+            plan_attempt_id=0,
+            plan_base_version=0,
+            table_epoch=0,
+            attempt_id=0,
+            base_version=0,
+            target_version=0,
+            group_epoch=0,
+            control_present=False,
+            control_digest="",
+            local_error=error,
+        )
 
     def canonical(self) -> tuple:
         return (
@@ -526,6 +569,15 @@ def agree_round_decision(
     dist.all_gather_object(gathered, decision, group=group)
     if any(item is None for item in gathered):
         raise ProtocolError("round decision agreement missing rank")
+    errors = [
+        (item.rank, item.local_error)
+        for item in gathered
+        if item.local_error
+    ]
+    if errors:
+        raise ProtocolError(
+            f"round validation failed before consensus on ranks: {errors}"
+        )
     base = gathered[0].canonical()
     for item in gathered[1:]:
         if item.canonical() != base:
@@ -534,10 +586,6 @@ def agree_round_decision(
                 f"(rank {decision.rank} disagreed on plan, window, control, "
                 "table geometry or local validation)"
             )
-    if gathered[0].local_error:
-        raise ProtocolError(
-            f"round local validation failed on all ranks: {gathered[0].local_error}"
-        )
     sources = [item for item in gathered if item.broadcast_source]
     if len(sources) != 1:
         raise ProtocolError(
@@ -741,24 +789,33 @@ class StreamingWeightPacker:
         self._name_to_id = {spec.hf_name: spec.tensor_id for spec in table.tensors}
 
     def _admit_round(self) -> RoundDecision:
-        local_decision = build_round_decision(
-            self.table,
-            self.plan,
-            rank=self.source.rank,
-            reorder_rank=self.source.reorder_rank,
-            broadcast_source=self.broadcast_source,
-            window_bytes=self.source.window_bytes,
-            tile_bits=self.source.tile_bits,
-            control=self.control,
-        )
-        local_error = local_round_decision_error(
-            local_decision,
-            table=self.table,
-            plan=self.plan,
-            source=self.source,
-            control=self.control,
-        )
-        vote = replace(local_decision, local_error=local_error)
+        try:
+            local_decision = build_round_decision(
+                self.table,
+                self.plan,
+                rank=self.source.rank,
+                reorder_rank=self.source.reorder_rank,
+                broadcast_source=self.broadcast_source,
+                window_bytes=self.source.window_bytes,
+                tile_bits=self.source.tile_bits,
+                control=self.control,
+            )
+            local_error = local_round_decision_error(
+                local_decision,
+                table=self.table,
+                plan=self.plan,
+                source=self.source,
+                control=self.control,
+            )
+            vote = replace(local_decision, local_error=local_error)
+        except Exception as exc:
+            logger.exception(
+                "failed to build/validate local round decision; participating "
+                "in consensus with an error vote"
+            )
+            vote = RoundDecision.failure(
+                self.source.rank, f"{type(exc).__name__}: {exc}"
+            )
         agreed = agree_round_decision(
             vote,
             group=self.source.group,

@@ -14,6 +14,19 @@ import torch
 _POPCOUNT_TABLE = torch.tensor(
     [bin(i).count("1") for i in range(256)], dtype=torch.int16
 )
+_POPCOUNT_TABLE_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _popcount_table_for(device: torch.device) -> torch.Tensor:
+    """Return the int64 popcount table cached per explicit device/index."""
+    key = torch.device(device)
+    if key.type == "cuda" and key.index is None:
+        key = torch.device("cuda", torch.cuda.current_device())
+    cached = _POPCOUNT_TABLE_CACHE.get(key)
+    if cached is None:
+        cached = _POPCOUNT_TABLE.to(device=key, dtype=torch.int64)
+        _POPCOUNT_TABLE_CACHE[key] = cached
+    return cached
 
 
 def packed_bytes(bit_length: int) -> int:
@@ -192,7 +205,7 @@ def popcount_device(packed: torch.Tensor, bit_length: int) -> torch.Tensor:
         )
     buf = packed[:bytes_needed].clone()
     _mask_tail_bits(buf, bit_length)
-    table = _POPCOUNT_TABLE.to(packed.device).to(torch.int64)
+    table = _popcount_table_for(packed.device)
     return table[buf.long()].sum(dtype=torch.int64)
 
 
@@ -337,7 +350,7 @@ def popcount_ranges(
     if packed.numel() == 0:
         return counts
 
-    table = _POPCOUNT_TABLE.to(device=device)
+    table = _popcount_table_for(device)
     safe_starts = torch.where(nonempty, starts, torch.zeros_like(starts))
     safe_ends = torch.where(nonempty, ends, safe_starts + 1)
     first_byte_index = safe_starts >> 3

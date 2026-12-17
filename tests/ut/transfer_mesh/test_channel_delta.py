@@ -241,6 +241,17 @@ def _receiver_worker(port, queue, scenario, expected_epoch, expected_digest, don
         queue.put({"ok": False, "error": str(exc), "tb": traceback.format_exc()})
 
 
+def _wait_port(port: int, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.05)
+    raise RuntimeError(f"port {port} did not open in {timeout}s")
+
+
 def _run_both(scenario, expected_epoch=5, expected_digest="", timeout=30):
     port = _free_port()
     ctx = mp.get_context("spawn")
@@ -255,8 +266,14 @@ def _run_both(scenario, expected_epoch=5, expected_digest="", timeout=30):
         daemon=True,
     )
     sender.start()
-    # Give the sender process a head start to bind the TCPStore master port.
-    time.sleep(0.15)
+    # Wait until the sender's channel TCPStore master listens before starting
+    # the receiver, avoiding connect-before-bind races.
+    try:
+        _wait_port(port, timeout=15.0)
+    except RuntimeError as exc:
+        sender.kill()
+        sender.join(timeout=5)
+        pytest.fail(str(exc))
     receiver.start()
     results = []
     deadline = time.monotonic() + timeout
@@ -800,4 +817,3 @@ def test_factory_explicit_mode_independent_of_delta_enabled(monkeypatch):
     assert channel_c is not channel_a
     assert channel_c.mode is TransferMode.C
     assert channel_c.reuse_buffer is True
-

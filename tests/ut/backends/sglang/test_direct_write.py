@@ -1134,3 +1134,49 @@ def test_popcount_ranges_host_reads_constant_across_chunks(monkeypatch):
         results.append((counter.local_scalar, counter.nonzero))
     assert len(set(results)) == 1
 
+
+def test_receiver_fixed_write_preserves_raw_bf16_bits_and_skips_all_invalid():
+    target_raw = torch.tensor(
+        [32705, 32706, 32641, -63, 16256, 0, -32768, 1], dtype=torch.int16
+    )
+    target = torch.nn.Parameter(target_raw.view(torch.bfloat16).clone())
+    values_raw = torch.tensor(
+        [-32768, 0, 32705, 32641, -63, 32706, 16256, 1], dtype=torch.int16
+    )
+    values = values_raw.view(torch.bfloat16)
+    flat = target.data.view(-1)
+    # All invalid: destination must stay bit-identical.
+    before = flat.view(torch.int16).clone()
+    count = direct_write._write_fixed_capacity(
+        flat,
+        torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int64),
+        torch.zeros(8, dtype=torch.bool),
+        values,
+    )
+    assert int(count.item()) == 0
+    assert torch.equal(flat.view(torch.int16), before)
+    # Partial valid with first target position never hit.
+    dst = torch.tensor([1, 3, 5, 7, 2, 4, 6, 0], dtype=torch.int64)
+    valid = torch.tensor(
+        [False, True, False, True, True, False, True, False], dtype=torch.bool
+    )
+    count = direct_write._write_fixed_capacity(flat, dst, valid, values)
+    assert int(count.item()) == 4
+    after = flat.view(torch.int16)
+    expected = before.clone()
+    for position, dest in enumerate(dst.tolist()):
+        if bool(valid[position]):
+            expected[dest] = values_raw[position]
+    assert torch.equal(after, expected)
+    # Reversed full mapping covers all slots and preserves every bit pattern.
+    count = direct_write._write_fixed_capacity(
+        flat,
+        torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.int64),
+        torch.ones(8, dtype=torch.bool),
+        values,
+    )
+    assert int(count.item()) == 8
+    assert torch.equal(
+        flat.view(torch.int16),
+        values_raw.flip(0),
+    )

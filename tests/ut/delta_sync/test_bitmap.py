@@ -242,3 +242,37 @@ def test_popcount_ranges_chunked_matches_scalar_across_chunk_boundaries(
         dtype=torch.int64,
     )
     assert torch.equal(got, expected)
+
+
+def test_popcount_table_cached_per_device_after_cold_start(monkeypatch):
+    import coda.delta_sync.bitmap as bm
+
+    class _Proxy:
+        def __init__(self, real):
+            self.real = real
+            self.to_calls = 0
+
+        def to(self, *args, **kwargs):
+            self.to_calls += 1
+            return self.real.to(*args, **kwargs)
+
+    proxy = _Proxy(bm._POPCOUNT_TABLE)
+    monkeypatch.setattr(bm, "_POPCOUNT_TABLE", proxy)
+    bm._POPCOUNT_TABLE_CACHE.clear()
+    gen = torch.Generator().manual_seed(41)
+    packed = torch.randint(0, 256, (128,), generator=gen, dtype=torch.uint8)
+    bit_length = packed.numel() * 8
+    # Cold start initializes the cached int64 table once.
+    bm.popcount_device(packed, bit_length)
+    cold_calls = proxy.to_calls
+    assert cold_calls == 1
+    starts = torch.tensor([0, 17, 300], dtype=torch.int64)
+    lengths = torch.tensor([bit_length, 200, 500], dtype=torch.int64)
+    for chunk_bytes in (1, 4, 16, 64):
+        monkeypatch.setattr(bm, "_POPCOUNT_CHUNK_BYTES", chunk_bytes)
+        bm.popcount_and_tail_ok(packed, bit_length)
+        bm.popcount_ranges(
+            packed, torch.tensor([5]), torch.tensor([bit_length - 10])
+        )
+        bm.popcount_ranges(packed, starts, lengths)
+    assert proxy.to_calls == cold_calls
