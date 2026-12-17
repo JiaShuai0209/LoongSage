@@ -87,9 +87,10 @@ def merge_weight_sync_metrics(
     )
 
     receiver_reports = list(source.rollout_reports)
-    metrics["mem/delta_peak_rollout"] = float(
-        max((int(report.peak_memory_bytes) for report in receiver_reports), default=0)
-    )
+    if receiver_reports:
+        metrics["mem/delta_peak_rollout"] = float(
+            max(int(report.peak_memory_bytes) for report in receiver_reports)
+        )
 
     segment_max: dict[str, float] = {
         "delta_hook": 0.0,
@@ -107,7 +108,8 @@ def merge_weight_sync_metrics(
     metrics["mem/delta_peak_train"] = float(
         max((int(value.memory_peak_bytes) for value in reports), default=0)
     )
-    metrics["timing/sync_recv_apply"] = float(
-        max((float(value.recv_apply_seconds) for value in engine_values), default=0.0)
-    )
+    if engine_values:
+        metrics["timing/sync_recv_apply"] = float(
+            max(float(value.recv_apply_seconds) for value in engine_values)
+        )
     return metrics

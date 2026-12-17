@@ -265,3 +265,22 @@ def test_full_round_reason_reported():
     assert metrics["delta/sync_mode"] == 0.0
     assert metrics["delta/fallback_full"] == 1.0
     assert metrics["delta/full_reason/MANDATORY_RELOAD"] == 1.0
+
+
+def test_missing_rollout_metrics_are_absent_not_zero_and_true_zero_kept():
+    source = _report(rollout_reports=[])
+    metrics = merge_weight_sync_metrics([source], [])
+    assert "mem/delta_peak_rollout" not in metrics
+    assert "timing/sync_recv_apply" not in metrics
+    source_zero = _report(rollout_reports=[_receiver(peak_memory_bytes=0)])
+    metrics_zero = merge_weight_sync_metrics([source_zero], [])
+    assert metrics_zero["mem/delta_peak_rollout"] == 0.0
+    source_multi = _report(
+        rollout_reports=[
+            _receiver(rank=2, peak_memory_bytes=1024),
+            _receiver(rank=3, peak_memory_bytes=4096),
+        ]
+    )
+    assert merge_weight_sync_metrics([source_multi], [])[
+        "mem/delta_peak_rollout"
+    ] == 4096.0

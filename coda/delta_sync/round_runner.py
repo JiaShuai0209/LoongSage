@@ -282,24 +282,54 @@ def _peak_memory_bytes() -> int:
     return 0
 
 
+def _channel_stats_snapshot(channel):
+    """Capture cumulative channel counters before a round when available."""
+    getter = getattr(channel, "get_byte_stats", None)
+    if not callable(getter):
+        return None
+    return getter()
+
+
+def _diff_stats(current, before, attr: str) -> int:
+    value = int(getattr(current, attr, 0))
+    if before is None:
+        return value
+    return value - int(getattr(before, attr, 0))
+
+
 def _fill_channel_stats(
     report: WeightSyncReport,
     channel,
     *,
     is_broadcast_source: bool,
+    before=None,
 ) -> None:
     stats = channel.get_byte_stats()
-    report.full_bytes_sent = int(stats.full_bytes)
-    report.delta_bytes_sent = int(stats.delta_bytes)
-    report.metadata_bytes = int(stats.metadata_bytes)
-    report.control_bytes = int(stats.control_bytes)
-    report.frames = int(stats.frames)
+    if before is not None:
+        full_bytes = _diff_stats(stats, before, "full_bytes")
+        delta_bytes = _diff_stats(stats, before, "delta_bytes")
+        metadata_bytes = _diff_stats(stats, before, "metadata_bytes")
+        control_bytes = _diff_stats(stats, before, "control_bytes")
+        frames = _diff_stats(stats, before, "frames")
+        total_payload = _diff_stats(stats, before, "total_payload_bytes")
+    else:
+        full_bytes = int(stats.full_bytes)
+        delta_bytes = int(stats.delta_bytes)
+        metadata_bytes = int(stats.metadata_bytes)
+        control_bytes = int(stats.control_bytes)
+        frames = int(stats.frames)
+        total_payload = int(stats.total_payload_bytes)
+    report.full_bytes_sent = full_bytes
+    report.delta_bytes_sent = delta_bytes
+    report.metadata_bytes = metadata_bytes
+    report.control_bytes = control_bytes
+    report.frames = frames
     if is_broadcast_source:
-        report.payload_bytes_sent = int(stats.total_payload_bytes)
+        report.payload_bytes_sent = total_payload
         report.bucket_only_payload_bytes = 0
     else:
         report.payload_bytes_sent = 0
-        report.bucket_only_payload_bytes = int(stats.total_payload_bytes)
+        report.bucket_only_payload_bytes = total_payload
         report.full_bytes_sent = 0
         report.delta_bytes_sent = 0
 
@@ -364,6 +394,7 @@ def run_legacy_full_round(
         full_send_reason=full_send_reason or FullSendReason.DELTA_DISABLED,
     )
     _reset_peak_memory()
+    stats_before = _channel_stats_snapshot(channel)
     names: set[str] = set()
 
     def send_all():
@@ -377,7 +408,12 @@ def run_legacy_full_round(
     report.planned_full = len(names)
     report.segment_seconds = dict(timer.segments)
     report.segment_seconds.setdefault("delta_hook", 0.0)
-    _fill_channel_stats(report, channel, is_broadcast_source=is_broadcast_source)
+    _fill_channel_stats(
+        report,
+        channel,
+        is_broadcast_source=is_broadcast_source,
+        before=stats_before,
+    )
     report.memory_peak_bytes = _peak_memory_bytes()
     return report, names
 
@@ -417,6 +453,7 @@ def run_packed_round(
         receiver_rules_digest=control.receiver_rules_digest,
     )
     _reset_peak_memory()
+    stats_before = _channel_stats_snapshot(channel)
     _populate_table_report(report, table, plan, mapping_types)
     stats = PackStats()
     names: set[str] = set()
@@ -480,7 +517,12 @@ def run_packed_round(
     report.planned_skip = stats.skip_tensors
     report.planned_delta = stats.delta_tensors
     report.planned_full = stats.full_tensors
-    _fill_channel_stats(report, channel, is_broadcast_source=is_broadcast_source)
+    _fill_channel_stats(
+        report,
+        channel,
+        is_broadcast_source=is_broadcast_source,
+        before=stats_before,
+    )
     report.segment_seconds.update(timer.segments)
     report.memory_peak_bytes = _peak_memory_bytes()
     report.success = bool(report.train_success and not report.receiver_failure)

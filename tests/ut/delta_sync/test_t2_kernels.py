@@ -248,3 +248,62 @@ def test_gpu_triton_paths_match_reference():
         tensor.cpu(), packed.cpu(), 257, k, ref_dest
     )
     assert torch.equal(dest.cpu(), ref_dest)
+
+
+def test_channel_stats_are_per_round_diff_and_reset_after_rebuild():
+    from coda.delta_sync.round_runner import (
+        _channel_stats_snapshot,
+        _fill_channel_stats,
+    )
+    from coda.delta_sync.reports import WeightSyncReport
+    from coda.delta_sync.types import TensorEncoding
+    from coda.transfer_mesh.channel import ByteStats
+
+    class _Channel:
+        def __init__(self):
+            self.stats = ByteStats()
+
+        def get_byte_stats(self):
+            return self.stats.copy()
+
+    ch = _Channel()
+    report = WeightSyncReport(rank=0, is_broadcast_source=True)
+    before = _channel_stats_snapshot(ch)
+    ch.stats.logical_payload_bytes[TensorEncoding.FULL] += 100
+    ch.stats.metadata_bytes += 5
+    ch.stats.control_bytes += 7
+    ch.stats.frames += 1
+    _fill_channel_stats(report, ch, is_broadcast_source=True, before=before)
+    assert report.full_bytes_sent == 100
+    assert report.payload_bytes_sent == 100
+    assert report.metadata_bytes == 5 and report.frames == 1
+
+    # Next round on the same channel: only the new delta is reported.
+    before = _channel_stats_snapshot(ch)
+    ch.stats.logical_payload_bytes[TensorEncoding.DELTA] += 40
+    ch.stats.frames += 1
+    report2 = WeightSyncReport(rank=0, is_broadcast_source=True)
+    _fill_channel_stats(report2, ch, is_broadcast_source=True, before=before)
+    assert report2.full_bytes_sent == 0
+    assert report2.delta_bytes_sent == 40
+    assert report2.payload_bytes_sent == 40
+    assert report2.metadata_bytes == 0 and report2.frames == 1
+
+    # All-SKIP round still reports metadata/control/frames but zero payload.
+    before = _channel_stats_snapshot(ch)
+    ch.stats.metadata_bytes += 3
+    ch.stats.control_bytes += 2
+    ch.stats.frames += 1
+    report3 = WeightSyncReport(rank=0, is_broadcast_source=True)
+    _fill_channel_stats(report3, ch, is_broadcast_source=True, before=before)
+    assert report3.payload_bytes_sent == 0
+    assert report3.metadata_bytes == 3 and report3.control_bytes == 2
+    assert report3.frames == 1
+
+    # Channel rebuild starts counters from zero, not from the old instance.
+    rebuilt = _Channel()
+    before = _channel_stats_snapshot(rebuilt)
+    rebuilt.stats.logical_payload_bytes[TensorEncoding.FULL] += 9
+    report4 = WeightSyncReport(rank=0, is_broadcast_source=True)
+    _fill_channel_stats(report4, rebuilt, is_broadcast_source=True, before=before)
+    assert report4.payload_bytes_sent == 9
