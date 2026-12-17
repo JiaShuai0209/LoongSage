@@ -298,6 +298,19 @@ def test_shard_with_4_bit_length_roundtrips():
     assert int(tracker.local_bitmap(0)[0]) == 0b1001
 
 
+def test_shard_with_2_bit_length_roundtrips():
+    p = torch.nn.Parameter(_bf16([0.0, 0.0]))
+    opt = _MutatingOptimizer([p])
+    tracker = DeltaBitmapTracker(opt, [_entry(0, p, 0, 0)], {0: 2}).attach()
+    tracker.begin_step()
+    opt.updates[id(p)] = _bf16([0.0, 1.0])
+    opt.step()
+    tracker.end_step(True)
+    assert _bits(tracker.local_bitmap(0), 2) == [False, True]
+    assert int(tracker.local_bitmap(0)[0]) == 0b10
+    assert bitmap.tail_is_zero(tracker.local_bitmap(0), 2)
+
+
 def test_chunk_swap_and_bypass_paths_hit_hooks():
     p0 = torch.nn.Parameter(_bf16([1.0, 2.0]))
     p1 = torch.nn.Parameter(_bf16([3.0, 4.0]))

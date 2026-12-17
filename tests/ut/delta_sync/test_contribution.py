@@ -601,3 +601,51 @@ def test_region_table_tensor_id_must_be_aligned():
     spec = OutputTensorSpec(tensor_id=1, hf_name="x", shape=(1,), dtype=torch.bfloat16)
     with pytest.raises(ContributionError, match="tensor_id"):
         ContributionTable(tensors=(spec,), regions=((),)).validate()
+
+def test_gated_mlp_expert_hf_tensors_use_global_expert_ids_per_ep_rank():
+    gen = torch.Generator().manual_seed(35)
+    ep = 2
+    num_experts, intermediate, hidden = 2, 2, 3
+    # One HF tensor per (global expert, gate/up) name.
+    refs = {}
+    for expert_id in range(num_experts):
+        for part in ("gate", "up"):
+            refs[(expert_id, part)] = _rand_bools(intermediate, hidden, generator=gen)
+    builder = ContributionTableBuilder()
+    tids = {}
+    for expert_id in range(num_experts):
+        for part in ("gate", "up"):
+            name = f"model.layers.0.mlp.experts.{expert_id}.{part}_proj.weight"
+            tids[(expert_id, part)] = builder.add_tensor(name, (intermediate, hidden), torch.bfloat16)
+    local_experts = num_experts // ep
+    rank_bools = {}
+    for ep_rank in range(ep):
+        pieces = []
+        base = 0
+        for local_expert_id in range(local_experts):
+            global_id = ep_rank * local_experts + local_expert_id
+            gate = refs[(global_id, "gate")]
+            up = refs[(global_id, "up")]
+            local_fused = torch.cat([gate, up], dim=0).reshape(-1)
+            gate_regions, up_regions = gated_mlp_regions(
+                rank=ep_rank,
+                local_bit_offset=base,
+                gate_shape=(intermediate, hidden),
+                up_shape=(intermediate, hidden),
+                tp_rank=0,
+                tp_size=1,
+            )
+            builder.add_regions(tids[(global_id, "gate")], gate_regions)
+            builder.add_regions(tids[(global_id, "up")], up_regions)
+            pieces.append(local_fused)
+            base += local_fused.numel()
+        rank_bools[ep_rank] = torch.cat(pieces)
+    table = builder.build()
+    for expert_id in range(num_experts):
+        for part in ("gate", "up"):
+            tid = tids[(expert_id, part)]
+            assert torch.equal(
+                _assemble_bools(table, tid, rank_bools),
+                refs[(expert_id, part)].reshape(-1),
+            )
+

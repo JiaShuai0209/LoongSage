@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass, field
-from typing import Iterable, Iterator, Mapping, Optional, Sequence
+from dataclasses import dataclass
+from typing import Iterable, Iterator, Optional, Sequence
 
 import torch
 
@@ -176,18 +176,20 @@ class ContributionTable:
 
 
 def _element_size(dtype: torch.dtype) -> int:
-    if dtype == torch.bfloat16 or dtype == torch.float16:
-        return 2
-    if dtype == torch.float32:
-        return 4
-    if dtype == torch.int64:
-        return 8
-    if dtype == torch.int32:
-        return 4
-    if dtype == torch.int16 or dtype == torch.float8_e4m3fn:
-        return 1 if dtype == torch.float8_e4m3fn else 2
-    if dtype == torch.uint8 or dtype == torch.int8 or dtype == torch.bool:
-        return 1
+    fixed = {
+        torch.bool: 1,
+        torch.uint8: 1,
+        torch.int8: 1,
+        torch.float8_e4m3fn: 1,
+        torch.int16: 2,
+        torch.float16: 2,
+        torch.bfloat16: 2,
+        torch.int32: 4,
+        torch.float32: 4,
+        torch.int64: 8,
+    }
+    if dtype in fixed:
+        return fixed[dtype]
     return torch.empty((), dtype=dtype).element_size()
 
 
