@@ -11,12 +11,13 @@ callers fill in) together with ``create_sender_channel`` /
 
 import datetime
 import logging
+import math
 import os
 import pickle
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -34,6 +35,7 @@ from .protocol import (
     MetaFrame,
     ProtocolError,
     ProtocolVersionError,
+    RolloutRankReport,
     RoundControl,
     StaleAttemptError,
     SyncMode,
@@ -948,6 +950,51 @@ class TransferMeshChannel:
         self._receive_active = True
         self._byte_stats.control_bytes += len(raw)
         return control
+
+    def exchange_rollout_reports(
+        self,
+        local_report: Optional[RolloutRankReport] = None,
+    ) -> list[RolloutRankReport]:
+        """Exchange per-rank inference reports on the existing all-rank Gloo group.
+
+        Every rank in the channel world calls this once per v2 round: training
+        ranks after ``send_end`` (with ``None``), receivers after finishing the
+        round (with their :class:`RolloutRankReport`).  Only the training
+        broadcast source returns the sorted receiver reports; all other ranks
+        return an empty list.  The channel timeout is finite and bounds the
+        collective.
+        """
+        if self._gloo_group is None:
+            raise RuntimeError("Gloo group is not initialized")
+        if not math.isfinite(float(self.timeout)) or float(self.timeout) <= 0:
+            raise ProtocolError(
+                f"rollout report exchange requires a finite timeout, got {self.timeout}"
+            )
+        if self.role == Role.SENDER:
+            if local_report is not None:
+                raise ProtocolError("sender ranks must not send a rollout report")
+        elif not isinstance(local_report, RolloutRankReport):
+            raise ProtocolError(
+                "receiver must send a RolloutRankReport to exchange_rollout_reports"
+            )
+        gathered: list[object] = [None] * self.world_size
+        dist.all_gather_object(gathered, local_report, group=self._gloo_group)
+        reports: list[RolloutRankReport] = []
+        seen: set[int] = set()
+        for item in gathered:
+            if item is None:
+                continue
+            if not isinstance(item, RolloutRankReport):
+                raise ProtocolError(
+                    f"unexpected rollout report type {type(item)!r}"
+                )
+            if item.rank in seen:
+                raise ProtocolError(f"duplicate rollout report rank {item.rank}")
+            seen.add(item.rank)
+            reports.append(item)
+        if self.role == Role.SENDER and self.rank == self.src_rank:
+            return sorted(reports, key=lambda report: report.rank)
+        return []
 
     def _iter_received_frames(self) -> Iterator[tuple[torch.Tensor, MetaFrame]]:
         if self.role != Role.RECEIVER:

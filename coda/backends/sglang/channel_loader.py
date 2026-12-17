@@ -28,10 +28,13 @@ from collections.abc import Iterable
 import torch
 
 from coda.delta_sync.types import TensorEncoding
+from dataclasses import dataclass
+
 from coda.transfer_mesh.protocol import (
     PROTOCOL_VERSION,
     ProtocolError,
     ProtocolVersionError,
+    RolloutRankReport,
     SyncMode,
     TransferMode,
     str_to_dtype,
@@ -41,6 +44,42 @@ logger = logging.getLogger(__name__)
 
 LOADER_FQN = "coda.backends.sglang.channel_loader.load_from_channel"
 META_TENSOR_NAME = "__coda_channel_meta__"
+
+
+@dataclass
+class FullLoadResult:
+    recording: object = None
+    audit: object = None
+
+
+def _audit_to_dict(audit) -> dict | None:
+    if audit is None:
+        return None
+    mismatch = None
+    if audit.mismatch is not None:
+        mismatch = {
+            "name": audit.mismatch.name,
+            "byte_offset": int(audit.mismatch.byte_offset),
+            "expected_byte": int(audit.mismatch.expected_byte),
+            "actual_byte": int(audit.mismatch.actual_byte),
+        }
+    return {
+        "ok": bool(audit.ok),
+        "mismatch": mismatch,
+        "checked_tensors": int(audit.checked_tensors),
+        "checked_bytes": int(audit.checked_bytes),
+    }
+
+
+def _peak_memory_bytes() -> int:
+    if torch.cuda.is_available():
+        return int(torch.cuda.max_memory_allocated())
+    return 0
+
+
+def _reset_peak_memory() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
 
 
 def encode_channel_meta(meta_dict: dict, tp_size: int) -> list[str]:
@@ -98,9 +137,9 @@ def _full_tensors_from_frames(channel, meta, control, state: dict):
     state["exhausted"] = True
 
 
-def load_full_round(model: torch.nn.Module, channel, meta) -> None:
+def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | None:
     """Full round: baseline raw path or v2 control+recording+validated stream."""
-    from coda.backends.sglang.direct_write import record_full_load
+    from coda.backends.sglang.direct_write import audit_model, record_full_load
 
     if (
         not getattr(meta, "delta_enabled", False)
@@ -108,7 +147,7 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> None:
     ):
         # A/B baseline path: legacy full load only; no recording and no control frame.
         model.load_weights(channel.get_iterator())
-        return
+        return None
     if meta.protocol_version < PROTOCOL_VERSION:
         raise ProtocolVersionError(
             f"delta_enabled full round requires protocol_version "
@@ -130,9 +169,17 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> None:
             f"request {meta.protocol_version}"
         )
     state = {"end_seen": False, "exhausted": False}
+    saved_tensors = [] if getattr(meta, "audit", False) else None
+
+    def tensor_stream():
+        for item in _full_tensors_from_frames(channel, meta, control, state):
+            if saved_tensors is not None:
+                saved_tensors.append(item)
+            yield item
+
     recording = record_full_load(
         model,
-        _full_tensors_from_frames(channel, meta, control, state),
+        tensor_stream(),
         manifest=control.manifest,
         table_epoch=control.table_epoch,
         static_excluded=getattr(model, "_coda_static_excluded", ()),
@@ -155,6 +202,15 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> None:
     recording.target_version = control.target_version
     recording.group_epoch = control.group_epoch
     model._coda_delta_recording = recording
+    audit_result = None
+    if saved_tensors is not None:
+        # Audit round: replay the same materialized full stream against the
+        # post-load snapshot and report the first differing byte.
+        audit_result = audit_model(
+            model,
+            lambda m: m.load_weights(iter(saved_tensors)),
+        )
+    return FullLoadResult(recording=recording, audit=audit_result)
 
 
 def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
@@ -227,6 +283,94 @@ def load_delta_round(model: torch.nn.Module, channel, meta) -> None:
     return result
 
 
+def receive_round_with_report(model: torch.nn.Module, channel, meta):
+    """Run one loader round and exchange its :class:`RolloutRankReport`.
+
+    Legacy A/B rounds return ``(None, None)`` without a collective.  For v2
+    rounds every receiver rank participates in the channel Gloo report
+    exchange after loading (including a failure report, before re-raising the
+    original error).  Returns ``(load_result, report)``.
+    """
+    if (
+        not getattr(meta, "delta_enabled", False)
+        or getattr(meta, "mode", TransferMode.A) is TransferMode.B
+    ):
+        model.load_weights(channel.get_iterator())
+        return None, None
+    sync_mode = meta.sync_mode
+    sync_mode_value = sync_mode.value if isinstance(sync_mode, SyncMode) else str(sync_mode)
+    rank = int(getattr(channel, "rank", 0))
+    _reset_peak_memory()
+    try:
+        if sync_mode_value == SyncMode.DELTA.value:
+            result = load_delta_round(model, channel, meta)
+            report = RolloutRankReport(
+                rank=rank,
+                attempt_id=int(meta.attempt_id),
+                target_version=int(meta.target_version),
+                success=True,
+                sync_mode=sync_mode_value,
+                receiver_rules=None,
+                direct_stats={
+                    "direct_ops": int(result.direct_ops),
+                    "direct_elements": int(result.direct_elements),
+                    "loader_tensors": int(result.loader_tensors),
+                    "skipped_tensors": int(result.skipped_tensors),
+                    "post_load_weights_calls": int(result.post_load_weights_calls),
+                },
+                peak_memory_bytes=_peak_memory_bytes(),
+                audit_result=_audit_to_dict(result.audit),
+            )
+        else:
+            load_result = load_full_round(model, channel, meta)
+            recording = getattr(model, "_coda_delta_recording", None)
+            rules = (
+                recording.receiver_rules()
+                if recording is not None and hasattr(recording, "receiver_rules")
+                else None
+            )
+            report = RolloutRankReport(
+                rank=rank,
+                attempt_id=int(meta.attempt_id),
+                target_version=int(meta.target_version),
+                success=True,
+                sync_mode=sync_mode_value,
+                receiver_rules=rules.to_dict() if rules is not None else None,
+                direct_stats={
+                    "recording_targets": int(len(recording.slice_targets))
+                    if recording is not None
+                    else 0,
+                    "static_excluded": int(len(recording.static_excluded))
+                    if recording is not None
+                    else 0,
+                },
+                peak_memory_bytes=_peak_memory_bytes(),
+                audit_result=_audit_to_dict(
+                    load_result.audit if load_result is not None else None
+                ),
+            )
+            result = load_result
+    except BaseException as exc:
+        report = RolloutRankReport(
+            rank=rank,
+            attempt_id=int(meta.attempt_id),
+            target_version=int(meta.target_version),
+            success=False,
+            error=f"{type(exc).__name__}: {exc}",
+            sync_mode=sync_mode_value,
+            receiver_rules=None,
+            direct_stats={},
+            peak_memory_bytes=_peak_memory_bytes(),
+        )
+        try:
+            channel.exchange_rollout_reports(report)
+        except Exception:
+            logger.exception("failed to exchange rollout failure report")
+        raise
+    channel.exchange_rollout_reports(report)
+    return result, report
+
+
 def load_from_channel(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]):
     """Receive one full or delta weight version from the TransferMesh channel."""
     from sglang.srt.utils.network import get_local_ip_auto
@@ -237,14 +381,8 @@ def load_from_channel(model: torch.nn.Module, named_tensors: Iterable[tuple[str,
     meta = dataclasses.replace(meta, local_ip=get_local_ip_auto())
     try:
         channel = create_receiver_channel(meta)
-        if not meta.delta_enabled or meta.mode is TransferMode.B:
-            # A/B baseline path is byte-for-byte the legacy loader.
-            model.load_weights(channel.get_iterator())
-            return None
-        if meta.sync_mode is SyncMode.DELTA:
-            return load_delta_round(model, channel, meta)
-        load_full_round(model, channel, meta)
-        return None
+        result, _report = receive_round_with_report(model, channel, meta)
+        return result
     except BaseException:
         # SGLang does not catch loader errors: this rank's scheduler exits after the log.
         logger.exception("Failed to load weights from TransferMesh channel (meta=%s)", meta)

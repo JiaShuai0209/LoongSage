@@ -146,6 +146,13 @@ class TrainManager:
         """Push the actor's weights to the rollout engines."""
         return [w.update_weights.remote(channel_meta) for w in self._actor_worker_handlers]
 
+    def async_commit_weight_version(self, target_version: int, attempt_id: int):
+        """Commit barrier: clear each actor's tracker bitmap for this round only."""
+        return [
+            w.commit_weight_version.remote(int(target_version), int(attempt_id))
+            for w in self._actor_worker_handlers
+        ]
+
     def onload(self):
         """Onload for the next training step: move from CPU memory to GPU memory.
 

@@ -305,8 +305,13 @@ class MegatronActorWorker(MegatronTrainWorker):
         yield from hf_weights
 
     def _finish_weight_sync(self, report: WeightSyncReport) -> WeightSyncReport:
-        if not report.success and self._delta_tracker is not None:
-            self._delta_tracker.mark_invalidated()
+        if self._delta_tracker is not None and report.mode is TransferMode.C:
+            if report.success:
+                self._delta_tracker.prepare_round(
+                    report.target_version, report.attempt_id
+                )
+            else:
+                self._delta_tracker.mark_invalidated()
         if self.offloaded:
             self._offload_model(move_params=True, move_grads=False)
             self.params_offloaded = True
@@ -325,8 +330,8 @@ class MegatronActorWorker(MegatronTrainWorker):
             "rank": self.rank,
             "attempt_id": int(attempt_id),
             "target_version": int(target_version),
-            "success": True,
-            "committed": committed,
+            "success": bool(committed),
+            "committed": bool(committed),
         }
 
     @override

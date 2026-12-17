@@ -22,6 +22,7 @@ from coda.backends.sglang.direct_write import apply_stream
 from coda.backends.sglang.channel_loader import (
     load_delta_round,
     load_full_round,
+    receive_round_with_report,
 )
 from coda.delta_sync.contribution import ParallelCoords
 from coda.delta_sync.integration import (
@@ -415,6 +416,7 @@ def _training_worker(rank, mode_name, dist_file, channel_port, queue):
                 "payload_sent": report.payload_bytes_sent,
                 "bucket_only": report.bucket_only_payload_bytes,
                 "planned_delta": report.planned_delta,
+                "rollout_reports": report.rollout_reports,
             }
         channel.close()
         dist.destroy_process_group()
@@ -545,6 +547,7 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
             return
 
         model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
+        reports = []
         for round_index in range(3):
             sync_mode = SyncMode.FULL if round_index == 0 else SyncMode.DELTA
             meta = _meta(
@@ -554,10 +557,17 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
                 base=round_index,
                 target=round_index + 1,
             )
+            _result, report = receive_round_with_report(model, channel, meta)
+            assert report is not None
+            assert report.success, report.error
+            assert report.rank == rank
+            assert report.attempt_id == round_index + 1
+            assert report.target_version == round_index + 1
             if sync_mode is SyncMode.FULL:
-                load_full_round(model, channel, meta)
+                assert report.receiver_rules is not None
             else:
-                load_delta_round(model, channel, meta)
+                assert report.receiver_rules is None
+            reports.append(report.to_dict())
             reference = FakeSGLangModelV4(tp_rank=0, tp_size=2)
             reference.load_weights(_sources_for_round(round_index))
             received_state = _state_bytes(model)
@@ -566,7 +576,7 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
                 assert torch.equal(received_state[name], raw), f"mismatch {name} round {round_index}"
         channel.close()
         dist.destroy_process_group()
-        queue.put({"rank": rank, "ok": True})
+        queue.put({"rank": rank, "ok": True, "reports": reports})
     except Exception as exc:  # pragma: no cover
         import traceback
 
@@ -684,6 +694,17 @@ def test_modes_a_b_c_rounds_match_full_reload():
     assert sender0_c["delta_tensors"][2] > 0
     assert sender1_c["bucket_only"] == 0
     assert sender1_c["payload_sent"] == 0
+    source_reports = sender0_c["rollout_reports"]
+    assert len(source_reports) == 1
+    assert source_reports[0]["rank"] == 2
+    assert source_reports[0]["success"] is True
+    assert source_reports[0]["attempt_id"] == 3
+    assert source_reports[0]["receiver_rules"] is None
+    assert sender1_c["rollout_reports"] == []
+    receiver_reports = next(r for r in results_c if r["rank"] == 2)["reports"]
+    assert len(receiver_reports) == 3
+    assert receiver_reports[0]["receiver_rules"] is not None
+    assert receiver_reports[1]["receiver_rules"] is None
 
 
 def test_receiver_rules_recording_roundtrip_blocks_delta_and_forces_full():
@@ -810,3 +831,37 @@ def test_receiver_rules_recording_roundtrip_blocks_delta_and_forces_full():
         assert (
             changed_plan.reason_for(tid) is FullSendReason.RECEIVER_RULES_CHANGED
         )
+
+
+def test_loader_failure_report_is_exchanged_before_reraising():
+    from coda.backends.sglang.channel_loader import receive_round_with_report
+
+    class _Channel:
+        rank = 2
+
+        def __init__(self):
+            self.exchanged = []
+
+        def exchange_rollout_reports(self, report):
+            self.exchanged.append(report)
+            return []
+
+    model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
+    channel = _Channel()
+    meta = _meta(
+        TransferMode.C,
+        sync_mode=SyncMode.DELTA,
+        attempt=9,
+        base=8,
+        target=9,
+    )
+    with pytest.raises(RuntimeError, match="before a full recording round"):
+        receive_round_with_report(model, channel, meta)
+    assert len(channel.exchanged) == 1
+    report = channel.exchanged[0]
+    assert report.success is False
+    assert report.rank == 2
+    assert report.attempt_id == 9
+    assert report.target_version == 9
+    assert report.sync_mode == "delta"
+    assert "before a full recording round" in report.error

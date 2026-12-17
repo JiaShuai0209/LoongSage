@@ -57,6 +57,7 @@ from coda.delta_sync.plan import (
 from coda.delta_sync.receiver_rules import (
     ReceiverRules,
     apply_receiver_rules,
+    receiver_rules_digest,
 )
 from coda.delta_sync.tracker import (
     BucketKey,
@@ -1399,20 +1400,6 @@ def build_table_collectively(
 # ---------------------------------------------------------------------------
 
 
-def receiver_rules_digest(rules: Optional[ReceiverRules]) -> str:
-    if rules is None:
-        return ""
-    import hashlib
-
-    canonical = (
-        rules.manifest_digest,
-        tuple(rules.non_direct_tensor_ids),
-        tuple(tuple(group) for group in rules.dependency_groups),
-        tuple(rules.unconsumed_tensor_ids),
-    )
-    return hashlib.sha256(repr(canonical).encode("utf-8")).hexdigest()
-
-
 def rules_force_full_reason(
     previous_digest: str,
     new_digest: str,
@@ -1422,6 +1409,69 @@ def rules_force_full_reason(
     if new_digest != previous_digest and (previous_digest or new_digest):
         return base_reason or FullSendReason.RECEIVER_RULES_CHANGED
     return base_reason
+
+
+def validate_rollout_reports(
+    reports: Sequence[Any],
+    *,
+    expected_ranks: Sequence[int],
+    attempt_id: int,
+    target_version: int,
+    sync_mode: Any,
+    require_rules_for_full: bool = True,
+) -> Optional[str]:
+    """Validate collected :class:`RolloutRankReport` values; return error or None."""
+    expected = sorted(int(r) for r in expected_ranks)
+    if not reports:
+        return "missing rollout reports"
+    seen: dict[int, Any] = {}
+    for report in reports:
+        rank = _attr(report, "rank", None)
+        if rank is None:
+            return "rollout report missing rank"
+        rank = int(rank)
+        if rank in seen:
+            return f"duplicate rollout report rank {rank}"
+        seen[rank] = report
+    if sorted(seen) != expected:
+        missing = sorted(set(expected) - set(seen))
+        extra = sorted(set(seen) - set(expected))
+        return f"rollout report ranks mismatch: missing={missing} extra={extra}"
+    raw_mode = sync_mode
+    if isinstance(raw_mode, SyncMode):
+        mode_value = raw_mode.value
+    else:
+        mode_value = str(raw_mode).lower().split(".")[-1]
+    for rank in expected:
+        report = seen[rank]
+        if not bool(_attr(report, "success", False)):
+            error = str(_attr(report, "error", ""))
+            return f"rollout rank {rank} reported failure: {error}"
+        if str(_attr(report, "error", "")):
+            return f"rollout rank {rank} reported error: {_attr(report, 'error')}"
+        report_attempt = _attr(report, "attempt_id", None)
+        if report_attempt is None or int(report_attempt) != int(attempt_id):
+            return (
+                f"rollout rank {rank} report attempt {report_attempt} != "
+                f"{attempt_id}"
+            )
+        report_target = _attr(report, "target_version", None)
+        if report_target is None or int(report_target) != int(target_version):
+            return (
+                f"rollout rank {rank} report target {report_target} != "
+                f"{target_version}"
+            )
+        report_mode = _attr(report, "sync_mode", "")
+        if report_mode and str(report_mode).lower().split(".")[-1] != mode_value:
+            return (
+                f"rollout rank {rank} report sync_mode {report_mode} != "
+                f"{mode_value}"
+            )
+        if mode_value == "full" and require_rules_for_full:
+            rules = _attr(report, "receiver_rules", None)
+            if rules is None:
+                return f"rollout rank {rank} full report missing receiver_rules"
+    return None
 
 
 @dataclass
@@ -1843,6 +1893,26 @@ def run_packed_round(
             stats = packer.run(export_stream())
 
         timer.run("sync_send", run_pack)
+        reports = []
+        if hasattr(channel, "exchange_rollout_reports"):
+            reports = channel.exchange_rollout_reports(None)
+        if is_broadcast_source:
+            report.rollout_reports = [
+                item.to_dict() if hasattr(item, "to_dict") else dict(item)
+                for item in reports
+            ]
+            channel_world = int(getattr(channel, "world_size", world_size))
+            error = validate_rollout_reports(
+                reports,
+                expected_ranks=range(world_size, channel_world),
+                attempt_id=control.attempt_id,
+                target_version=control.target_version,
+                sync_mode=control.sync_mode,
+                require_rules_for_full=True,
+            )
+            if error is not None:
+                report.success = False
+                report.error = error
         report.planned_skip = stats.skip_tensors
         report.planned_delta = stats.delta_tensors
         report.planned_full = stats.full_tensors

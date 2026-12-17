@@ -12,6 +12,7 @@ import pickle
 import struct
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Optional
 
 import torch
 
@@ -163,6 +164,51 @@ class RoundControl:
             )
         result.sync_mode = _coerce_sync_mode(result.sync_mode)
         return result
+
+
+@dataclass
+class RolloutRankReport:
+    """Per inference-rank report exchanged on the channel Gloo group (C1)."""
+
+    rank: int
+    attempt_id: int
+    target_version: int
+    success: bool = True
+    error: str = ""
+    sync_mode: str = ""
+    receiver_rules: Optional[dict] = None
+    direct_stats: dict = field(default_factory=dict)
+    peak_memory_bytes: int = 0
+    audit_result: Optional[dict] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "rank": int(self.rank),
+            "attempt_id": int(self.attempt_id),
+            "target_version": int(self.target_version),
+            "success": bool(self.success),
+            "error": str(self.error),
+            "sync_mode": str(self.sync_mode),
+            "receiver_rules": self.receiver_rules,
+            "direct_stats": dict(self.direct_stats),
+            "peak_memory_bytes": int(self.peak_memory_bytes),
+            "audit_result": self.audit_result,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RolloutRankReport":
+        return cls(
+            rank=int(data["rank"]),
+            attempt_id=int(data["attempt_id"]),
+            target_version=int(data["target_version"]),
+            success=bool(data.get("success", True)),
+            error=str(data.get("error", "")),
+            sync_mode=str(data.get("sync_mode", "")),
+            receiver_rules=data.get("receiver_rules"),
+            direct_stats=dict(data.get("direct_stats", {})),
+            peak_memory_bytes=int(data.get("peak_memory_bytes", 0)),
+            audit_result=data.get("audit_result"),
+        )
 
 
 @dataclass

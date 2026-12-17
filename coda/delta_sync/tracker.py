@@ -164,6 +164,8 @@ class DeltaBitmapTracker:
 
         self.round_invalidated = False
         self.fallback_shard_ids: set[int] = set()
+        self._pending_commit: Optional[tuple[int, int]] = None
+        self._ever_bound_commit = False
 
     # ------------------------------------------------------------------
     # Validation and hook registration
@@ -366,14 +368,50 @@ class DeltaBitmapTracker:
     def mark_invalidated(self) -> None:
         self.round_invalidated = True
         self._pending = []
+        self._pending_commit = None
 
-    def commit_round(self) -> None:
-        """Clear accumulated bitmaps and sticky per-round state after commit."""
+    @property
+    def pending_commit(self) -> Optional[tuple[int, int]]:
+        """The (target_version, attempt_id) pair this round expects to commit."""
+        return self._pending_commit
+
+    def prepare_round(self, target_version: int, attempt_id: int) -> None:
+        """Bind the bitmap to the round identity that may clear it."""
+        self._pending_commit = (int(target_version), int(attempt_id))
+        self._ever_bound_commit = True
+
+    def commit_round(
+        self,
+        target_version: Optional[int] = None,
+        attempt_id: Optional[int] = None,
+    ) -> bool:
+        """Clear bitmaps only for the exact pending (target, attempt) round.
+
+        Production commit barriers pass both identifiers.  When a round was
+        prepared, any stale or repeated commit (including one without ids)
+        leaves the bitmap and pending identity untouched.  Calling without
+        identifiers is the legacy helper path used before round binding.
+        """
+        if target_version is None and attempt_id is None:
+            if self._pending_commit is not None or self._ever_bound_commit:
+                return False
+            self._clear_round_state()
+            return True
+        if target_version is None or attempt_id is None:
+            return False
+        wanted = (int(target_version), int(attempt_id))
+        if self._pending_commit != wanted:
+            return False
+        self._clear_round_state()
+        return True
+
+    def _clear_round_state(self) -> None:
         self._rank_bitmap.zero_()
         self._step_covered_mask = [False] * len(self.entries)
         self._pending = []
         self.round_invalidated = False
         self.fallback_shard_ids.clear()
+        self._pending_commit = None
 
     # ------------------------------------------------------------------
     # Read-side accessors

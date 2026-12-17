@@ -25,7 +25,14 @@ from coda.controller.train_manager import TrainManager
 from coda.controller.rollout_manager import RolloutManager
 from coda.controller.teacher_manager import TeacherManager
 from coda.controller.sft_sampler import SFTSampler, validate_config
-from coda.transfer_mesh import ChannelMeta
+from coda.controller.weight_sync_commit import (
+    WeightSyncCommitStateMachine,
+    WeightSyncSettings,
+    collect_with_timeout,
+)
+from coda.delta_sync.receiver_rules import ReceiverRules, merge_receiver_rules
+from coda.transfer_mesh import ChannelMeta, SyncMode, TransferMode
+from coda.transfer_mesh.protocol import PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION
 from coda.utils.checkpoint_utils import get_tracker_file, resolve_dist_ckpt_dir, should_save
 from coda.utils.tracking import configure_tracking, time_marker, TimeMarkerAcc, track
 from coda.utils import logging_utils
@@ -127,11 +134,16 @@ class Trainer:
         self.rollout_manager = None
         self.rollout_sampler = None
         self.sft_sampler = SFTSampler(self.config, self.datasources) if self.is_sft else None
+        self._weight_sync_state: WeightSyncCommitStateMachine | None = None
+        self._merged_receiver_rules: dict | None = None
+        self._last_weight_sync_train_values: list = []
+        self._last_weight_sync_rollout_values: list = []
         if Mode(self.config.run_mode) not in (Mode.TRAIN_ONLY, Mode.SFT):
             self.rollout_manager = RolloutManager(self.config, self.scheduler)
             self.rollout_sampler = RolloutSampler(self.config, self.datasources, agent_flow)
             self.channel_master_addr, self.channel_gloo_port = self.scheduler.get_gloo_master_address()
             self.rollout_manager.clear_num_new_engines()
+            self._init_weight_sync_state()
 
     def _validate_config(self) -> None:
         if self.config.run_mode == Mode.ROLLOUT_ONLY:
@@ -233,58 +245,185 @@ class Trainer:
         """
         configure_tracking(self.config)
 
-    def _init_channel_meta(self) -> ChannelMeta:
-        """Initialize channel metadata for weight synchronization.
+    def _weight_sync_settings(self) -> WeightSyncSettings:
+        delta_cfg = None
+        try:
+            delta_cfg = self.config.transfer_mesh.delta_sync
+        except Exception:
+            delta_cfg = None
+        enable = bool(getattr(delta_cfg, "enable", False)) if delta_cfg is not None else False
+        mode = str(getattr(delta_cfg, "mode", "A") if delta_cfg is not None else "A").upper()
+        if enable and mode == "A":
+            mode = "C"
+        elif mode not in ("A", "B", "C"):
+            mode = "A"
+        if mode == "C" and not enable:
+            mode = "A"
+        timeout = float(getattr(delta_cfg, "timeout", 600.0)) if delta_cfg is not None else 600.0
+        audit_freq = int(getattr(delta_cfg, "audit_freq", 0)) if delta_cfg is not None else 0
+        dense_ratio = (
+            float(getattr(delta_cfg, "dense_fallback_byte_ratio", 0.8))
+            if delta_cfg is not None
+            else 0.8
+        )
+        train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
+        rollout_world_size = replica_utils.rollout_num_gpus(self.config.rollout)
+        num_gpus_per_node = self.config.rollout.num_gpus_per_node
+        rollout_engine_count = sum(
+            replica_utils.num_engines(replica_cfg, num_gpus_per_node)
+            for _name, replica_cfg in self.config.rollout.sglang_replicas.items()
+        )
+        return WeightSyncSettings(
+            train_world_size=train_world_size,
+            rollout_world_size=rollout_world_size,
+            rollout_engine_count=max(rollout_engine_count, 1),
+            mode=mode,
+            delta_enabled=(mode == "C"),
+            protocol_version=PROTOCOL_VERSION if mode == "C" else LEGACY_PROTOCOL_VERSION,
+            timeout_seconds=timeout,
+            audit_freq=audit_freq,
+            use_fault_tolerance=bool(self.config.rollout.use_fault_tolerance),
+            dense_fallback_byte_ratio=dense_ratio,
+        )
 
-        Returns:
-            The ChannelMeta for this weight-sync round.
-        """
-        # this world_size is for gloo ring; it spans the trainer and rollout processes
+    def _init_weight_sync_state(self) -> None:
+        self._weight_sync_state = WeightSyncCommitStateMachine(self._weight_sync_settings())
+        self._merged_receiver_rules = None
+
+    @staticmethod
+    def _ray_wait(refs, timeout):
+        ready, pending = ray.wait(refs, num_returns=len(refs), timeout=timeout)
+        return ready, pending
+
+    def _build_channel_meta_for_plan(self, plan) -> ChannelMeta:
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
         rollout_world_size = replica_utils.rollout_num_gpus(self.config.rollout)
         world_size = train_world_size + rollout_world_size
-        logger.info("[channel_meta] train_world_size=%d rollout_world_size=%d world_size=%d",
-                    train_world_size, rollout_world_size, world_size)
-
-        if self.config.rollout.use_fault_tolerance:
-            logger.info("[channel_meta] recovering faulty engines ...")
-            self.rollout_manager.recover_faulty_engines()
-
-        recreate = self.rollout_manager.num_new_engines > 0
+        recreate = bool(plan.recreate or self.rollout_manager.num_new_engines > 0)
         if recreate:
-            logger.info("[channel_meta] new engines detected, refreshing gloo master address ...")
-            self.channel_master_addr, self.channel_gloo_port \
-            = self.scheduler.get_gloo_master_address()
-            self.rollout_manager.clear_num_new_engines()
-
-        meta = ChannelMeta(
-                world_size=world_size,
-                master_addr=self.channel_master_addr,
-                gloo_port=self.channel_gloo_port,
-                train_world_size=train_world_size,
-                recreate=recreate,
+            logger.info(
+                "[channel_meta] refreshing gloo master address (recreate=%s, new_engines=%d)",
+                plan.recreate,
+                self.rollout_manager.num_new_engines,
             )
+            self.channel_master_addr, self.channel_gloo_port = (
+                self.scheduler.get_gloo_master_address()
+            )
+            self.rollout_manager.clear_num_new_engines()
+        meta = ChannelMeta(
+            world_size=world_size,
+            master_addr=self.channel_master_addr,
+            gloo_port=self.channel_gloo_port,
+            train_world_size=train_world_size,
+            recreate=recreate,
+            protocol_version=plan.protocol_version,
+            sync_mode=SyncMode(plan.sync_mode),
+            delta_enabled=plan.delta_enabled,
+            mode=TransferMode(plan.mode),
+            table_epoch=plan.table_epoch,
+            attempt_id=plan.attempt_id,
+            base_version=plan.base_version,
+            target_version=plan.target_version,
+            group_epoch=plan.group_epoch,
+            receiver_rules=plan.receiver_rules,
+            audit=plan.audit_round,
+        )
         logger.info("[channel_meta] ChannelMeta: %s", meta)
         return meta
 
+    def _execute_weight_sync_recovery(self, recovery) -> None:
+        logger.warning(
+            "[weight_sync] recovering target=%d table_epoch=%d engines=%s",
+            recovery.target_version,
+            recovery.table_epoch,
+            recovery.failed_engine_ids,
+        )
+        self.rollout_manager.kill_engines(recovery.failed_engine_ids)
+        if not self.config.rollout.use_fault_tolerance:
+            raise RuntimeError("inference failure with use_fault_tolerance=false")
+        self.rollout_manager.recover_faulty_engines()
 
-    def _update_weights(self, meta: ChannelMeta, weight_version: int) -> None:
-        """Update weights for both train and rollout managers concurrently.
+    def _update_merged_receiver_rules(self, train_values) -> None:
+        rules_list = []
+        for value in train_values:
+            reports = getattr(value, "rollout_reports", None)
+            if reports is None and isinstance(value, dict):
+                reports = value.get("rollout_reports", None)
+            if not reports:
+                continue
+            for report in reports:
+                if isinstance(report, dict):
+                    rules = report.get("receiver_rules")
+                else:
+                    rules = getattr(report, "receiver_rules", None)
+                if rules:
+                    rules_list.append(ReceiverRules.from_dict(rules))
+        if not rules_list:
+            return
+        merged = merge_receiver_rules(rules_list)
+        if merged.manifest_digest:
+            self._merged_receiver_rules = merged.to_dict()
 
-        This method fires both update requests and waits for all of them to complete.
-
-        Args:
-            meta: ChannelMeta for 'train' and 'rollout' manager
-            weight_version: Rollout-visible model version label.
-        """
-        if not isinstance(weight_version, int) or weight_version < 0:
-            raise ValueError("weight_version must be a non-negative int")
-
-        train_update_ref = self.train_manager.async_update_weights(meta)
-        rollout_update_ref = self.rollout_manager.async_update_weights(meta, weight_version=weight_version)
-
-        ray.get(train_update_ref + rollout_update_ref)
-
+    def _sync_weights_to_version(self, target_version: int, step: int | None = None) -> int:
+        state = self._weight_sync_state
+        if state is None:
+            raise RuntimeError("weight sync state is not initialized")
+        last_outcome = None
+        while True:
+            if (
+                self.config.rollout.use_fault_tolerance
+                and not state.awaiting_recovery
+            ):
+                logger.info("[channel_meta] recovering faulty engines ...")
+                self.rollout_manager.recover_faulty_engines()
+            new_engines = self.rollout_manager.num_new_engines > 0
+            plan = state.begin_round(
+                target_version=target_version if not state.awaiting_recovery else None,
+                new_engines=new_engines,
+                receiver_rules=self._merged_receiver_rules,
+            )
+            meta = self._build_channel_meta_for_plan(plan)
+            train_refs = self.train_manager.async_update_weights(meta)
+            rollout_refs = self.rollout_manager.async_update_weights(
+                meta, weight_version=plan.target_version
+            )
+            results, timed_out = collect_with_timeout(
+                [("train", train_refs), ("rollout", rollout_refs)],
+                wait_fn=self._ray_wait,
+                get_fn=ray.get,
+                timeout_seconds=state.settings.timeout_seconds,
+            )
+            train_items = results.get("train", [])
+            rollout_items = results.get("rollout", [])
+            outcome = state.evaluate_round(
+                plan,
+                train_results=train_items,
+                rollout_results=rollout_items,
+                timed_out=timed_out,
+            )
+            if not outcome.success:
+                recovery = state.fail_round(plan, outcome)
+                with time_marker(
+                    "sync_recovery", step=step if step is not None else plan.round_number
+                ):
+                    self._execute_weight_sync_recovery(recovery)
+                continue
+            commit_refs = self.train_manager.async_commit_weight_version(
+                plan.target_version, plan.attempt_id
+            )
+            commit_results, _commit_timed_out = collect_with_timeout(
+                [("commit", commit_refs)],
+                wait_fn=self._ray_wait,
+                get_fn=ray.get,
+                timeout_seconds=state.settings.timeout_seconds,
+            )
+            state.commit_round(plan, commit_results.get("commit", []))
+            train_values = [item.value for item in train_items if item.value is not None]
+            rollout_values = [item.value for item in rollout_items if item.value is not None]
+            self._last_weight_sync_train_values = train_values
+            self._last_weight_sync_rollout_values = rollout_values
+            self._update_merged_receiver_rules(train_values)
+            return plan.target_version
 
     async def train_loop(self) -> None:
         """training loop: shared setup, then dispatch to the mode-specific loop."""
@@ -414,10 +553,9 @@ class Trainer:
     def _sync_weights_after_train(self, step: int, current_weight_version: int) -> int:
         """Bump the weight version and push the new weights to the rollout engines."""
         with time_marker("update_weights", step=step):
-            channel_meta = self._init_channel_meta()
-            current_weight_version += 1
-            self._update_weights(channel_meta, weight_version=current_weight_version)
-        return current_weight_version
+            target_version = current_weight_version + 1
+            self._sync_weights_to_version(target_version, step=step)
+        return target_version
 
     def _compute_teacher(self, splited_batch_refs: list, step: int) -> list:
         """Run teacher inference, onloading/offloading the teacher when colocated."""
@@ -439,8 +577,7 @@ class Trainer:
         self.rollout_manager._health_monitoring_pause()
         if self.is_colocated:
             self.rollout_manager.offload_kv()
-        channel_meta = self._init_channel_meta()
-        self._update_weights(channel_meta, weight_version=current_weight_version)
+        self._sync_weights_to_version(current_weight_version)
         if self.is_colocated:
             self.rollout_manager.onload_kv()
         self.rollout_manager.health_monitoring_resume()

@@ -238,6 +238,33 @@ class RolloutManager:
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
  
+    def kill_engines(self, engine_ids) -> None:
+        """Kill the given rollout engines (global engine order) and confirm exit.
+
+        Uses the existing ``ReplicaGroup.kill_engine`` path: each engine's
+        ``shutdown()`` is awaited (killing its server process tree) and the Ray
+        actor is then killed; the slot is cleared so recovery only starts after
+        the old attempt is confirmed gone.
+        """
+        wanted = {int(engine_id) for engine_id in engine_ids}
+        engine_id = 0
+        for replica in self.replica_groups:
+            engines = list(replica.engines)
+            for local_index, _engine in enumerate(engines):
+                if engine_id in wanted:
+                    replica.kill_engine(local_index)
+                engine_id += 1
+        # Replica.kill_engine clears the slot after awaiting shutdown + ray.kill.
+        engine_id = 0
+        for replica in self.replica_groups:
+            engines = list(replica.engines)
+            for local_index, engine in enumerate(engines):
+                if engine_id in wanted and engine is not None:
+                    raise RuntimeError(
+                        f"engine {engine_id} was not confirmed killed"
+                    )
+                engine_id += 1
+
     def async_update_weights(self, meta: ChannelMeta, weight_version: int):
         """Async update weights for all rollout engines.
 

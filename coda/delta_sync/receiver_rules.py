@@ -19,6 +19,21 @@ from coda.delta_sync.types import FullSendReason
 from coda.transfer_mesh.protocol import ManifestEntry, ProtocolError, manifest_digest
 
 
+def receiver_rules_digest(rules: "ReceiverRules | None") -> str:
+    """Deterministic digest of merged receiver rules (empty if none)."""
+    if rules is None:
+        return ""
+    import hashlib
+
+    canonical = (
+        rules.manifest_digest,
+        tuple(rules.non_direct_tensor_ids),
+        tuple(tuple(group) for group in rules.dependency_groups),
+        tuple(rules.unconsumed_tensor_ids),
+    )
+    return hashlib.sha256(repr(canonical).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ReceiverRules:
     manifest_digest: str
