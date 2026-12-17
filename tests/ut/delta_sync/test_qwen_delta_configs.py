@@ -241,10 +241,10 @@ def test_delta_sync_topology_gates_reject_colocate_bc_and_fully_async_c():
         }
 
     assert parse_delta_sync_config(make("A", colocate=True, fully_async=True)).mode.value == "A"
-    for mode in ("B", "C"):
-        with pytest.raises(ValueError, match="colocate=false"):
-            parse_delta_sync_config(make(mode, colocate=True, fully_async=False))
+    with pytest.raises(ValueError, match="colocate=false"):
+        parse_delta_sync_config(make("C", colocate=True, fully_async=False))
     with pytest.raises(ValueError, match="fully_async"):
         parse_delta_sync_config(make("C", colocate=False, fully_async=True))
-    # B (non-delta) may run fully_async; only C rejects it.
-    assert parse_delta_sync_config(make("B", colocate=False, fully_async=True)).mode.value == "B"
+    assert parse_delta_sync_config(make("C", colocate=False, fully_async=False)).mode.value == "C"
+    with pytest.raises(ValueError, match="expected A or C"):
+        parse_delta_sync_config(make("B", colocate=False, fully_async=False))

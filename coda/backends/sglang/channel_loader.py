@@ -41,7 +41,6 @@ from coda.transfer_mesh.protocol import (
     ProtocolError,
     ProtocolVersionError,
     SyncMode,
-    TransferMode,
     str_to_dtype,
 )
 
@@ -146,10 +145,7 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
     """Full round: baseline raw path or v2 control+recording+validated stream."""
     from coda.backends.sglang.direct_write import audit_model, record_full_load
 
-    if (
-        not getattr(meta, "delta_enabled", False)
-        or getattr(meta, "mode", TransferMode.A) is TransferMode.B
-    ):
+    if not getattr(meta, "delta_enabled", False):
         # A/B baseline path: legacy full load only; no recording and no control frame.
         model.load_weights(channel.get_iterator())
         return None
@@ -304,10 +300,7 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
     exchange after loading (including a failure report, before re-raising the
     original error).  Returns ``(load_result, report)``.
     """
-    if (
-        not getattr(meta, "delta_enabled", False)
-        or getattr(meta, "mode", TransferMode.A) is TransferMode.B
-    ):
+    if not getattr(meta, "delta_enabled", False):
         model.load_weights(channel.get_iterator())
         return None, None
     sync_mode = meta.sync_mode

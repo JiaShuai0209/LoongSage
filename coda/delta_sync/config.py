@@ -42,7 +42,7 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
         mode = TransferMode(str(raw_mode).upper())
     except ValueError as exc:
         raise ValueError(
-            f"invalid transfer_mesh.delta_sync.mode {raw_mode!r}; expected A, B or C"
+            f"invalid transfer_mesh.delta_sync.mode {raw_mode!r}; expected A or C"
         ) from exc
     timeout = float(required_config(config, "transfer_mesh.delta_sync.timeout"))
     if not math.isfinite(timeout) or timeout <= 0:
@@ -64,7 +64,7 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
         )
     colocate = bool(required_config(config, "colocate"))
     fully_async = bool(required_config(config, "fully_async.enable"))
-    if mode in (TransferMode.B, TransferMode.C) and colocate:
+    if mode is TransferMode.C and colocate:
         raise ValueError(
             f"transfer_mesh.delta_sync.mode={mode.value} requires colocate=false "
             "(separated training/rollout deployment)"

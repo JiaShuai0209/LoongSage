@@ -30,6 +30,7 @@ from coda.delta_sync.integration import (
 )
 from coda.delta_sync.receiver_rules import ReceiverRules
 from coda.delta_sync.types import FullSendReason, TensorEncoding
+from coda.transfer_mesh.protocol import TransferMode
 from tests.ut.delta_sync import _bridge_reference as bridge_ref
 
 
@@ -176,12 +177,13 @@ def _full_config(mode="C"):
 def test_tracker_eligibility_reflects_all_preconditions_and_mode():
     base = _full_config("C")
     assert check_tracker_eligibility(base).eligible
-    # Only mode C may attach a tracker; A/B never do.
-    for mode in ("A", "B"):
-        verdict = check_tracker_eligibility(_full_config(mode))
-        assert not verdict.eligible
-        assert verdict.reason is FullSendReason.DELTA_DISABLED
-        assert mode in verdict.detail
+    # Only mode C may attach a tracker; A never does.
+    verdict = check_tracker_eligibility(_full_config("A"))
+    assert not verdict.eligible
+    assert verdict.reason is FullSendReason.DELTA_DISABLED
+    assert "A" in verdict.detail
+    with pytest.raises(ValueError, match="expected A or C"):
+        check_tracker_eligibility(_full_config("B"))
     for path, expected_detail in (
         ("trainer.qat", "qat"),
         ("trainer.forward_only", "forward_only"),
@@ -219,16 +221,15 @@ def test_initialize_delta_tracker_only_for_mode_c():
         calls.append(optimizer)
         return SimpleNamespace(tracker=sentinel, attached="attached")
 
-    for mode in ("A", "B"):
-        opt = _FakeOptimizer()
-        result = initialize_delta_tracker(
-            _full_config(mode), opt, attached_factory=factory
-        )
-        assert result.mode.value == mode
-        assert result.tracker is None
-        assert result.reason is FullSendReason.DELTA_DISABLED
-        assert calls == []
-        assert opt.hook_registrations == 0
+    opt = _FakeOptimizer()
+    result = initialize_delta_tracker(
+        _full_config("A"), opt, attached_factory=factory
+    )
+    assert result.mode.value == "A"
+    assert result.tracker is None
+    assert result.reason is FullSendReason.DELTA_DISABLED
+    assert calls == []
+    assert opt.hook_registrations == 0
 
     opt_c = _FakeOptimizer()
     result_c = initialize_delta_tracker(
@@ -825,7 +826,7 @@ def test_adapter_unknown_mapping_uses_checkpoint_header_shape_and_dtype():
     assert plan.reason_for(0) is FullSendReason.UNSUPPORTED_MAPPING
 
 
-def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_b():
+def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_a():
     from coda.delta_sync.integration import select_weight_sync_capability
     from coda.delta_sync.safetensors_header import MappingShapeUnavailable
 
@@ -844,7 +845,7 @@ def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_b(
     cap = select_weight_sync_capability(
         _full_config("C"), [task], geometry, empty_header
     )
-    assert cap.mode.value == "B"
+    assert cap.mode is TransferMode.A
     assert cap.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
 
     known_header = _FakeHeader({"mystery.weight": ((3, 2), torch.float32)})
@@ -863,7 +864,6 @@ def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_b(
 
     from coda.delta_sync.integration import resolve_global_weight_sync_mode
     from coda.delta_sync.reports import WeightSyncCapability
-    from coda.transfer_mesh.protocol import TransferMode
 
     ok_caps = [
         WeightSyncCapability(mode=TransferMode.C),
@@ -874,14 +874,14 @@ def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_b(
     mixed = [
         WeightSyncCapability(mode=TransferMode.C),
         WeightSyncCapability(
-            mode=TransferMode.B,
+            mode=TransferMode.A,
             full_send_reason=FullSendReason.UNSUPPORTED_MAPPING,
             detail="missing",
         ),
     ]
-    global_b = resolve_global_weight_sync_mode(TransferMode.C, mixed)
-    assert global_b.mode is TransferMode.B
-    assert global_b.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+    global_a = resolve_global_weight_sync_mode(TransferMode.C, mixed)
+    assert global_a.mode is TransferMode.A
+    assert global_a.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
     assert resolve_global_weight_sync_mode(TransferMode.A, []).mode is TransferMode.A
 
 
@@ -1270,13 +1270,12 @@ def test_mode_c_attaches_optimizer_hooks_and_bitmap_ab_does_not():
             buffers=[buffer],
         )
 
-    for mode in ("A", "B"):
-        dist_opt = make_dist_opt()
-        result = initialize_delta_tracker(_full_config(mode), dist_opt)
-        assert result.tracker is None
-        assert result.reason is FullSendReason.DELTA_DISABLED
-        assert len(dist_opt.optimizer._optimizer_step_pre_hooks) == 0
-        assert len(dist_opt.optimizer._optimizer_step_post_hooks) == 0
+    dist_opt_a = make_dist_opt()
+    result_a = initialize_delta_tracker(_full_config("A"), dist_opt_a)
+    assert result_a.tracker is None
+    assert result_a.reason is FullSendReason.DELTA_DISABLED
+    assert len(dist_opt_a.optimizer._optimizer_step_pre_hooks) == 0
+    assert len(dist_opt_a.optimizer._optimizer_step_post_hooks) == 0
 
     dist_opt_c = make_dist_opt()
     result_c = initialize_delta_tracker(_full_config("C"), dist_opt_c)

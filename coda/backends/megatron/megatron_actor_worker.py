@@ -258,7 +258,7 @@ class MegatronActorWorker(MegatronTrainWorker):
         mode: TransferMode,
         full_send_reason: FullSendReason | None = None,
     ) -> WeightSyncCapability:
-        """Controller-driven mode decision (e.g. one-rank header fallback to B)."""
+        """Controller-driven mode decision (e.g. one-rank header fallback to A)."""
         if not isinstance(mode, TransferMode):
             raise TypeError(f"mode must be TransferMode, got {mode!r}")
         if full_send_reason is not None and not isinstance(
@@ -700,9 +700,8 @@ class MegatronActorWorker(MegatronTrainWorker):
     def update_weights(self, channel_meta: ChannelMeta) -> WeightSyncReport:
         """Export the current weights as HF tensors and send them over ``channel_meta``.
 
-        Mode A keeps the legacy path and frame stream; mode B sends the same
-        legacy frames but only the broadcast source packs (reusing its bucket);
-        mode C runs the delta protocol (decision -> streaming reorder -> packer).
+        Mode A keeps the legacy path and frame stream; mode C runs the delta
+        protocol (decision -> streaming reorder -> packer).
         """
         if self.params_offloaded:
             self._onload_model(move_params=True, move_grads=False)
@@ -725,18 +724,13 @@ class MegatronActorWorker(MegatronTrainWorker):
         try:
             send_channel = create_sender_channel(channel_meta)
             is_source = send_channel.rank == send_channel.src_rank
-            if mode in (TransferMode.A, TransferMode.B):
+            if mode is TransferMode.A:
                 report, names = run_legacy_full_round(
                     self._export_hf_weights_for_delta,
                     send_channel,
                     channel_meta,
                     is_broadcast_source=is_source,
-                    source_only=(mode is TransferMode.B),
-                    full_send_reason=(
-                        self._delta_fallback_reason
-                        if mode is TransferMode.B
-                        else None
-                    ),
+                    full_send_reason=self._delta_fallback_reason,
                 )
                 report.rank = self.rank
                 if report.success:

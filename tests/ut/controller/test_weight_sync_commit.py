@@ -599,10 +599,6 @@ def test_non_delta_config_always_full():
     plan = state.begin_round()
     assert plan.sync_mode is SyncMode.FULL
     assert plan.force_full_reason is FullSendReason.DELTA_DISABLED
-    state_b = WeightSyncCommitStateMachine(
-        _settings(mode=TransferMode.B, protocol_version=1)
-    )
-    assert state_b.begin_round().force_full_reason is FullSendReason.DELTA_DISABLED
 
 
 def test_collect_with_timeout_separates_pending_errors_and_values():

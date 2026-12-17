@@ -40,10 +40,9 @@ class SyncMode(str, Enum):
 
 
 class TransferMode(str, Enum):
-    """Transport/bucket mode: A legacy baseline, B full optimization, C delta."""
+    """Transport/bucket mode: A legacy baseline, C delta."""
 
     A = "A"
-    B = "B"
     C = "C"
 
 

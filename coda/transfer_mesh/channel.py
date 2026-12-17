@@ -189,12 +189,11 @@ class TransferMeshChannel:
             timeout: Operation timeout in seconds
             gloo_port: TCP port for the Gloo TCPStore rendezvous.
             device: Optional torch device (CPU is supported for local tests).
-            reuse_buffer: Optional explicit override.  Normally derived from
-                ``mode``.
+            reuse_buffer: Optional explicit bucket reuse override; defaults to
+                True for mode C and False for mode A.
             mode: Explicit transfer mode: ``A`` legacy baseline (discard and
-                unconditional ipc_collect), ``B`` broadcast-source-only full
-                path with non-IPC bucket reuse, ``C`` delta path with reuse.
-                Independent from ``ChannelMeta.delta_enabled``.
+                unconditional ipc_collect), ``C`` delta path with source-side
+                bucket reuse.  Independent from ``ChannelMeta.delta_enabled``.
         """
         self.master_addr: str = master_addr
         self.addr: str = addr
@@ -242,7 +241,7 @@ class TransferMeshChannel:
         self._pending_specs: list[TensorSpec] = []
 
         if mode is None:
-            self.mode = TransferMode.B if reuse_buffer else TransferMode.A
+            self.mode = TransferMode.C if reuse_buffer else TransferMode.A
         else:
             self.mode = (
                 mode if isinstance(mode, TransferMode)
@@ -251,7 +250,7 @@ class TransferMeshChannel:
         self.reuse_buffer: bool = (
             bool(reuse_buffer)
             if reuse_buffer is not None
-            else self.mode in (TransferMode.B, TransferMode.C)
+            else self.mode is TransferMode.C
         )
         self._buffer_is_temporary: bool = False
         # Delta-sync protocol state and byte counters
@@ -1338,7 +1337,7 @@ class ChannelMeta:
         Explicit delta-sync feature switch.  Defaults to ``False`` so A/B
         baseline full rounds skip recording and control frames entirely.
     mode : TransferMode or str
-        Explicit transport mode A/B/C, independent from ``delta_enabled``.
+        Explicit transport mode A/C, independent from ``delta_enabled``.
         ``A`` keeps legacy bucket allocation/discard/ipc_collect semantics;
         ``B`` reuses buckets without delta recording; ``C`` is the delta path.
     table_epoch / attempt_id / base_version / target_version / group_epoch : int
@@ -1547,6 +1546,7 @@ def _get_or_recreate_channel(meta: ChannelMeta, role: Role) -> TransferMeshChann
             timeout=meta.timeout,
             gloo_port=meta.gloo_port,
             mode=meta.mode,
+            reuse_buffer=meta.mode is TransferMode.C,
         )
         logger.info(
             "Channel created (rank=%s, world_size=%s, rank_base=%s, role=%s, engine_id=%s, gpu_id=%s).",

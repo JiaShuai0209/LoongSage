@@ -98,13 +98,13 @@ def validate_mode_topology(
     mode: TransferMode | str,
     ipc_assignments: dict[int, list[int]],
 ) -> None:
-    """Reject co-located IPC topology for separated-deployment modes B and C.
+    """Reject co-located IPC topology for separated-deployment mode C.
 
     Every rank derives ``ipc_assignments`` from the same all-gathered RankInfo,
     so raising here rejects the whole group before any data group is created.
     """
     resolved = mode if isinstance(mode, TransferMode) else TransferMode(str(mode).upper())
-    if resolved in (TransferMode.B, TransferMode.C) and any(
+    if resolved is TransferMode.C and any(
         receivers for receivers in ipc_assignments.values()
     ):
         raise ProtocolError(

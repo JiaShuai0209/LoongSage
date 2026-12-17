@@ -126,7 +126,7 @@ def check_tracker_eligibility(
 ) -> TrackerEligibility:
     """Return whether the configured optimizer can host the delta tracker.
 
-    Only mode C attaches hooks/bitmaps; A and B never do.  Mode C is further
+    Only mode C attaches hooks/bitmaps; A never does.  Mode C is further
     limited to the distributed optimizer with chunked optimizer-state offload,
     GPU (non-CPU-offload) precision-aware optimizer, and without QAT.
     """
@@ -176,7 +176,7 @@ def initialize_delta_tracker(
     *,
     attached_factory=None,
 ) -> TrackerInitResult:
-    """Attach the tracker only for mode C; A/B register no hooks or bitmaps."""
+    """Attach the tracker only for mode C; A registers no hooks or bitmaps."""
     mode = parse_delta_sync_config(config).mode
     if mode is not TransferMode.C:
         return TrackerInitResult(
@@ -220,7 +220,7 @@ def select_weight_sync_capability(
     geometry: ModelGeometry,
     checkpoint_header: Any,
 ) -> WeightSyncCapability:
-    """Mode C capability: unknown-mapping header failure falls back to whole-run B."""
+    """Mode C capability: unknown-mapping header failure falls back to whole-run A."""
     mode = parse_delta_sync_config(config).mode
     if mode is not TransferMode.C:
         return WeightSyncCapability(
@@ -232,7 +232,7 @@ def select_weight_sync_capability(
         probe_unknown_mapping_outputs(tasks, geometry, checkpoint_header)
     except (MappingShapeUnavailable, CheckpointHeaderError) as exc:
         return WeightSyncCapability(
-            mode=TransferMode.B,
+            mode=TransferMode.A,
             full_send_reason=FullSendReason.UNSUPPORTED_MAPPING,
             detail=str(exc),
         )
@@ -243,7 +243,7 @@ def resolve_global_weight_sync_mode(
     configured_mode: TransferMode,
     capabilities: Sequence[WeightSyncCapability],
 ) -> WeightSyncCapability:
-    """All training ranks must agree; any mode-C rank falling back forces B."""
+    """All training ranks must agree; any mode-C rank falling back forces A."""
     if not isinstance(configured_mode, TransferMode):
         raise TypeError(f"configured_mode must be TransferMode, got {configured_mode!r}")
     if configured_mode is not TransferMode.C:
@@ -265,7 +265,7 @@ def resolve_global_weight_sync_mode(
             FullSendReason.UNSUPPORTED_MAPPING,
         )
         return WeightSyncCapability(
-            mode=TransferMode.B,
+            mode=TransferMode.A,
             full_send_reason=reason,
             detail="; ".join(cap.detail for cap in fallback if cap.detail),
         )
@@ -1901,10 +1901,9 @@ def run_legacy_full_round(
     meta,
     *,
     is_broadcast_source: bool,
-    source_only: bool,
     full_send_reason: Optional[FullSendReason] = None,
 ) -> tuple[WeightSyncReport, set[str]]:
-    """Mode A legacy path or mode B source-only full round (legacy frames)."""
+    """Mode A legacy full round (legacy frames)."""
     timer = _SegmentTimer()
     raw_mode = _attr(meta, "mode", TransferMode.A)
     if isinstance(raw_mode, TransferMode):
@@ -1931,10 +1930,8 @@ def run_legacy_full_round(
         hf_weights = export_fn()
         for name, tensor in hf_weights:
             names.add(name)
-            if not source_only or is_broadcast_source:
-                channel.send((name, tensor))
-        if not source_only or is_broadcast_source:
-            channel.send(None, flush=True)
+            channel.send((name, tensor))
+        channel.send(None, flush=True)
 
     timer.run("sync_send", send_all)
     report.planned_full = len(names)

@@ -310,7 +310,7 @@ def _training_worker(rank, mode_name, dist_file, channel_port, queue):
         dist.barrier()
         training_group = dist.new_group(ranks=[0, 1])
         dist.barrier(group=training_group)
-        if mode in (TransferMode.A, TransferMode.B):
+        if mode is TransferMode.A:
             for round_index in range(3):
                 meta = _meta(
                     mode,
@@ -325,7 +325,6 @@ def _training_worker(rank, mode_name, dist_file, channel_port, queue):
                     channel,
                     meta,
                     is_broadcast_source=(rank == 0),
-                    source_only=(mode is TransferMode.B),
                 )
                 assert report.success, report.error
                 assert len(names) == len(MANIFEST_ENTRIES)
@@ -524,7 +523,7 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
             dist.destroy_process_group()
             queue.put({"rank": rank, "ok": True, "frames": frames})
             return
-        if mode in (TransferMode.A, TransferMode.B):
+        if mode is TransferMode.A:
             frames = []
             for round_index in range(3):
                 model = FakeSGLangModelV4(tp_rank=0, tp_size=2)
@@ -682,7 +681,7 @@ def _run_scenario(mode_name: str, *, reference_legacy: bool = False):
     return results
 
 
-def test_modes_a_b_c_rounds_match_full_reload():
+def test_modes_a_c_rounds_match_full_reload():
     results_a = _run_scenario("A")
     sender0_a = next(r for r in results_a if r["rank"] == 0)
     sender1_a = next(r for r in results_a if r["rank"] == 1)
@@ -694,13 +693,6 @@ def test_modes_a_b_c_rounds_match_full_reload():
     frames_a = next(r for r in results_a if r["rank"] == 2)["frames"]
     frames_ref = next(r for r in reference if r["rank"] == 2)["frames"]
     assert frames_a[0] == frames_ref
-
-    results_b = _run_scenario("B")
-    sender0_b = next(r for r in results_b if r["rank"] == 0)
-    sender1_b = next(r for r in results_b if r["rank"] == 1)
-    assert sender0_b["payload_sent"] > 0
-    assert sender1_b["bucket_only"] == 0
-    assert sender1_b["payload_sent"] == 0
 
     results_c = _run_scenario("C")
     sender0_c = next(r for r in results_c if r["rank"] == 0)

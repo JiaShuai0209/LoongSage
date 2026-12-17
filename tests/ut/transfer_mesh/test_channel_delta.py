@@ -780,18 +780,6 @@ def test_factory_explicit_mode_independent_of_delta_enabled(monkeypatch):
     monkeypatch.setattr(channel_mod, "_compute_rank", lambda *a, **k: 0)
     monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
 
-    meta_b = channel_mod.ChannelMeta(
-        master_addr="127.0.0.1",
-        world_size=2,
-        train_world_size=1,
-        mode=TransferMode.B,
-        delta_enabled=False,
-        protocol_version=1,
-    )
-    channel_b = channel_mod.create_sender_channel(meta_b)
-    assert channel_b.mode is TransferMode.B
-    assert channel_b.reuse_buffer is True
-
     meta_a = channel_mod.ChannelMeta(
         master_addr="127.0.0.1",
         world_size=2,
@@ -801,7 +789,6 @@ def test_factory_explicit_mode_independent_of_delta_enabled(monkeypatch):
         protocol_version=1,
     )
     channel_a = channel_mod.create_sender_channel(meta_a)
-    assert channel_a is not channel_b
     assert channel_a.mode is TransferMode.A
     assert channel_a.reuse_buffer is False
 
@@ -817,3 +804,7 @@ def test_factory_explicit_mode_independent_of_delta_enabled(monkeypatch):
     assert channel_c is not channel_a
     assert channel_c.mode is TransferMode.C
     assert channel_c.reuse_buffer is True
+    channel_a2 = channel_mod.create_sender_channel(meta_a)
+    assert channel_a2 is not channel_c
+    assert channel_a2.mode is TransferMode.A
+    assert channel_a2.reuse_buffer is False
