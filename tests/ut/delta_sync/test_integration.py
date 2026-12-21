@@ -882,6 +882,181 @@ def test_adapter_unknown_mapping_missing_header_name_raises_and_falls_back_to_a(
     assert resolve_global_weight_sync_mode(TransferMode.A, []).mode is TransferMode.A
 
 
+def _AutoMappingStub(megatron_param, hf_param, detected):
+    """Mimics Bridge AutoMapping before its lazy delegate is materialized."""
+    return _AutoMappingImpl(megatron_param, hf_param, detected)
+
+
+class _AutoMappingImpl:
+    def __init__(self, megatron_param, hf_param, detected):
+        self.megatron_param = megatron_param
+        self.hf_param = hf_param
+        self._mapping = None
+        self._detected_type = None
+        self.permute_dims = None
+        self._detected = detected
+        self.tp_rank = 0
+        self.tp_size = 1
+        self.pp_size = 1
+        self._detect_calls = 0
+
+    def _detect_parallelism_type(self, module):
+        self._detect_calls += 1
+        result = self._detected(type(module).__name__, self.megatron_param)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def _get_or_create_mapping(self, parallelism_type):
+        raise AssertionError("must not materialize a delegate mapping")
+
+
+_AutoMappingImpl.__name__ = "AutoMapping"
+
+
+def _auto_module(name):
+    return type(name, (), {"__init__": lambda self: None})()
+
+
+def test_adapter_automapping_detects_kind_from_module_without_mutating_mapping():
+    geometry = ModelGeometry()
+    table = {
+        "RowParallelLinear": "row",
+        "TENorm": "replicated",
+        "TELayerNormColumnParallelLinear": "column",
+    }
+
+    def detect(module_type, megatron_param):
+        if module_type == "MysteryLinear":
+            return ValueError("unknown module")
+        if module_type == "TELayerNormColumnParallelLinear":
+            # Bridge's fused-module rule: layer_norm weights replicated, rest column
+            if megatron_param.endswith(("layer_norm_weight", "layer_norm_bias")):
+                return "replicated"
+            return "column"
+        return table[module_type]
+
+    # column / row / replicated through the pure detect helper
+    for module_type, hf_param, local_shape, expected_kind, expected_shape in (
+        ("RowParallelLinear", "o.weight", (3, 2), "row", (3, 2)),
+        ("TENorm", "norm.weight", (4,), "replicated", (4,)),
+        (
+            "TELayerNormColumnParallelLinear",
+            "fc.weight",
+            (2, 3),
+            "column",
+            (2, 3),
+        ),
+    ):
+        mapping = _AutoMappingStub("p.weight", hf_param, detect)
+        task = _task(mapping, local_shape, megatron_module=_auto_module(module_type))
+        descs = describe_task_outputs(task, geometry, 0)
+        assert len(descs) == 1
+        assert descs[0].kind == expected_kind
+        assert descs[0].shape == expected_shape
+        assert descs[0].full_send_reason is None
+        assert mapping._mapping is None and mapping._detected_type is None
+        assert mapping._detect_calls == 1
+
+    # fused layer-norm linear: layer_norm_weight -> replicated, weight -> column
+    fused_ln = _AutoMappingStub("p.layer_norm_weight", "ln.weight", detect)
+    ln_task = _task(
+        fused_ln, (4,), megatron_module=_auto_module("TELayerNormColumnParallelLinear")
+    )
+    assert describe_task_outputs(ln_task, geometry, 0)[0].kind == "replicated"
+    fused_w = _AutoMappingStub("p.weight", "fc.weight", detect)
+    w_task = _task(
+        fused_w, (2, 3), megatron_module=_auto_module("TELayerNormColumnParallelLinear")
+    )
+    assert describe_task_outputs(w_task, geometry, 0)[0].kind == "column"
+
+    # unknown module or ValueError from detection stays static FULL
+    unknown = _AutoMappingStub("p.weight", "x.weight", detect)
+    unknown_task = _task(
+        unknown, (2, 3), megatron_module=_auto_module("MysteryLinear")
+    )
+    header = _FakeHeader({"x.weight": ((2, 3), torch.float32)})
+    desc = describe_task_outputs(
+        unknown_task, geometry, 0, checkpoint_header=header
+    )[0]
+    assert desc.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+    assert desc.shape == (2, 3)
+
+    # missing module or PP > 1 stays static FULL (ranks cannot disagree)
+    no_module = _AutoMappingStub("p.weight", "x.weight", detect)
+    no_module_task = _task(no_module, (2, 3), megatron_module=None)
+    assert (
+        describe_task_outputs(
+            no_module_task, geometry, 0, checkpoint_header=header
+        )[0].full_send_reason
+        is FullSendReason.UNSUPPORTED_MAPPING
+    )
+    pp_mapping = _AutoMappingStub("p.weight", "x.weight", detect)
+    pp_mapping.pp_size = 2
+    pp_task = _task(
+        pp_mapping, (2, 3), megatron_module=_auto_module("RowParallelLinear")
+    )
+    assert (
+        describe_task_outputs(pp_task, geometry, 0, checkpoint_header=header)[0]
+        .full_send_reason
+        is FullSendReason.UNSUPPORTED_MAPPING
+    )
+    assert pp_mapping._detect_calls == 0
+
+
+def test_adapter_automapping_detect_attribute_or_type_error_is_static_full():
+    geometry = ModelGeometry()
+    header = _FakeHeader({"x.weight": ((2, 3), torch.float32)})
+    for exc in (AttributeError("no parallel_mode"), TypeError("bad module")):
+        mapping = _AutoMappingStub("p.weight", "x.weight", lambda _t, _p, e=exc: e)
+        task = _task(
+            mapping, (2, 3), megatron_module=_auto_module("TELinear")
+        )
+        desc = describe_task_outputs(task, geometry, 0, checkpoint_header=header)[0]
+        assert desc.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+
+
+def test_model_geometry_prefers_nested_text_config():
+    nested = SimpleNamespace(
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        head_dim=256,
+        hidden_size=5120,
+        vocab_size=248320,
+        dtype=torch.bfloat16,
+    )
+    outer = SimpleNamespace(
+        text_config=nested,
+        vocab_size=None,
+        tie_word_embeddings=False,
+    )
+    geometry = ModelGeometry.from_config(outer)
+    assert geometry.num_heads == 24
+    assert geometry.num_query_groups == 4
+    assert geometry.head_size == 256
+    assert geometry.hidden_size == 5120
+    assert geometry.vocab_size == 248320
+    assert geometry.default_dtype is torch.bfloat16
+    # flat configs keep working unchanged
+    flat = ModelGeometry.from_config(
+        SimpleNamespace(num_attention_heads=32, num_key_value_heads=8, hidden_size=2560, vocab_size=151936)
+    )
+    assert (flat.num_heads, flat.num_query_groups, flat.head_size, flat.vocab_size) == (
+        32, 8, 80, 151936,
+    )
+
+
+def test_adapter_automapping_materialized_delegate_keeps_legacy_path():
+    geometry = ModelGeometry()
+    mapping = _AutoMappingStub("p.weight", "o.weight", lambda _t, _p: "row")
+    mapping._mapping = _mapping("RowParallelMapping", hf_param="o.weight", tp_rank=0, tp_size=1)
+    mapping._detected_type = "RowParallelMapping"
+    task = _task(mapping, (3, 2))
+    desc = describe_task_outputs(task, geometry, 0)[0]
+    assert desc.kind == "row"
+    assert mapping._detect_calls == 0
+
+
 def test_adapter_permute_mapping_is_static_full_from_header():
     geometry = ModelGeometry()
     mapping = _mapping(

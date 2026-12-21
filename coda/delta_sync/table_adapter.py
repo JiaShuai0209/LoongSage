@@ -121,6 +121,9 @@ class ModelGeometry:
 
     @classmethod
     def from_config(cls, config: Any, *, default_dtype: torch.dtype = torch.bfloat16) -> "ModelGeometry":
+        nested = _attr(config, "text_config", None)
+        if nested is not None and not isinstance(nested, Mapping):
+            config = nested
         num_heads = int(
             _first_not_none(
                 _attr(config, "num_attention_heads", None),
@@ -188,7 +191,14 @@ _MAPPING_KINDS = {
 _GROUPED_KINDS = frozenset({"fused_gated_expert", "fused_expert"})
 
 
-def _mapping_kind(mapping: Any) -> str:
+_AUTO_DETECTED_KINDS = {
+    "column": "column",
+    "row": "row",
+    "replicated": "replicated",
+}
+
+
+def _mapping_kind(mapping: Any, task: Any = None) -> str:
     override = _attr(mapping, "mapping_kind", None)
     if override:
         return str(override)
@@ -203,10 +213,28 @@ def _mapping_kind(mapping: Any) -> str:
             _attr(mapping, "_detected_type", None),
         )
         if inner is None:
-            return "unsupported"
+            # AutoMapping detects lazily on first export; before that, ask the
+            # mapping's pure detection helper about this rank's module.  Do not
+            # write the result back onto the mapping (Bridge owns its state).
+            # With PP > 1 only the owning stage has a module, so ranks could
+            # disagree; keep the whole output static FULL instead.
+            pp_size = _attr(mapping, "pp_size", None)
+            if isinstance(pp_size, int) and pp_size > 1:
+                return "unsupported"
+            module = _attr(task, "megatron_module", None)
+            detect = _attr(mapping, "_detect_parallelism_type", None)
+            if module is None or not callable(detect):
+                return "unsupported"
+            try:
+                detected = detect(module)
+            except (ValueError, AttributeError, TypeError):
+                return "unsupported"
+            return _AUTO_DETECTED_KINDS.get(detected, "unsupported")
         name = inner if isinstance(inner, str) else type(inner).__name__
         if name.endswith("Reference"):
             name = name[: -len("Reference")]
+        if name in _AUTO_DETECTED_KINDS:
+            return _AUTO_DETECTED_KINDS[name]
     return _MAPPING_KINDS.get(name, "unsupported")
 
 
@@ -339,7 +367,7 @@ def describe_task_outputs(
 
     mapping = _attr(task, "mapping", None)
     mapping_type = type(mapping).__name__ if mapping is not None else "None"
-    kind = _mapping_kind(mapping) if mapping is not None else "unsupported"
+    kind = _mapping_kind(mapping, task) if mapping is not None else "unsupported"
     param = _attr(task, "param_weight", None)
     local_shape = (
         tuple(int(d) for d in param.shape)
