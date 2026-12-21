@@ -76,6 +76,8 @@ class WeightSyncReport:
     bucket_only_payload_bytes: int = 0
     full_bytes_sent: int = 0
     delta_bytes_sent: int = 0
+    delta_index_tensors: int = 0
+    delta_index_bytes: int = 0
     metadata_bytes: int = 0
     control_bytes: int = 0
     frames: int = 0

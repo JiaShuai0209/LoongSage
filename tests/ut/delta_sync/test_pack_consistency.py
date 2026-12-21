@@ -91,7 +91,7 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
         if scenario == "control" and rank == 0:
             control = RoundControl(
                 sync_mode=SyncMode.DELTA,
-                protocol_version=2,
+                protocol_version=3,
                 delta_enabled=True,
                 table_epoch=plan.table_epoch,
                 attempt_id=plan.attempt_id,
@@ -110,7 +110,7 @@ def _worker(rank: int, dist_file: str, scenario: str, result_queue):
             ]
             control = RoundControl(
                 sync_mode=SyncMode.DELTA,
-                protocol_version=2,
+                protocol_version=3,
                 delta_enabled=True,
                 table_epoch=plan.table_epoch,
                 attempt_id=plan.attempt_id,

@@ -18,6 +18,7 @@ class DeltaSyncConfig:
     mode: TransferMode
     timeout_seconds: float
     dense_fallback_byte_ratio: float
+    index_encoding: bool
 
 
 def required_config(obj: Any, path: str) -> Any:
@@ -56,6 +57,9 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
             "transfer_mesh.delta_sync.dense_fallback_byte_ratio must be non-negative, "
             f"got {dense_ratio}"
         )
+    index_encoding = bool(
+        required_config(config, "transfer_mesh.delta_sync.index_encoding")
+    )
     colocate = bool(required_config(config, "colocate"))
     fully_async = bool(required_config(config, "fully_async.enable"))
     if mode is TransferMode.C and colocate:
@@ -71,6 +75,7 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
         mode=mode,
         timeout_seconds=timeout,
         dense_fallback_byte_ratio=dense_ratio,
+        index_encoding=index_encoding,
     )
 
 
@@ -84,6 +89,7 @@ class WeightSyncSettings:
     timeout_seconds: float
     use_fault_tolerance: bool
     dense_fallback_byte_ratio: float
+    index_encoding: bool
 
     @property
     def delta_enabled(self) -> bool:
@@ -120,4 +126,5 @@ class WeightSyncSettings:
                 required_config(config, "rollout.use_fault_tolerance")
             ),
             dense_fallback_byte_ratio=parsed.dense_fallback_byte_ratio,
+            index_encoding=parsed.index_encoding,
         )

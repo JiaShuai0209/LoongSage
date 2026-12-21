@@ -15,12 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
 
-from coda.delta_sync import bitmap
+from coda.delta_sync import bitmap, kernels
 from coda.delta_sync.contribution import ContributionTableBuilder, direct_regions
 from coda.delta_sync.pack import (
     StreamingBitmapSink,
     _select_changed_values,
 )
+from coda.delta_sync.plan import choose_delta_encoding
 from coda.delta_sync.tracker import DeltaBitmapTracker, ShardEntry
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
@@ -209,7 +210,7 @@ def bench_send_delta(numel: int, dtype: torch.dtype, ratio: float, profile: bool
     entry = ManifestEntry(0, "w", (numel,), str(dtype))
     control = RoundControl(
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=0,
         attempt_id=0,
@@ -247,6 +248,39 @@ def bench_send_delta(numel: int, dtype: torch.dtype, ratio: float, profile: bool
     return seconds, peak, launches
 
 
+def bench_index_encoding(numel: int, ratios=(0.0005, 0.01, 0.08)):
+    device = _device()
+    for ratio in ratios:
+        packed = _make_bitmap(numel, ratio, device)
+        k = int(bitmap.unpack_bools(packed, numel).sum().item())
+        elem_bytes = 2
+        bitmap_bytes = packed.numel()
+        index_bytes = k * 4
+        enc = choose_delta_encoding(numel, k)
+        tensor = torch.randn(numel, dtype=torch.bfloat16, device=device)
+        out = torch.zeros(index_bytes, dtype=torch.uint8, device=device)
+
+        def run_bitmap():
+            view = torch.empty(bitmap_bytes + k * elem_bytes, dtype=torch.uint8, device=device)
+            view[:bitmap_bytes].copy_(packed)
+            kernels.select_changed_into(tensor, packed, numel, k, view[bitmap_bytes:])
+
+        def run_index():
+            view = torch.empty(index_bytes + k * elem_bytes, dtype=torch.uint8, device=device)
+            kernels.bitmap_to_indices_into(packed, numel, k, view[:index_bytes], 4)
+            kernels.select_changed_into(tensor, packed, numel, k, view[index_bytes:])
+
+        _, bitmap_s, bitmap_peak, _ = _run_timed(run_bitmap)
+        _, index_s, index_peak, _ = _run_timed(run_index)
+        print(
+            f"encoding numel={numel} ratio={ratio} k={k} chosen={enc.name} "
+            f"bitmap_bytes={bitmap_bytes + k * elem_bytes} "
+            f"index_bytes={index_bytes + k * elem_bytes} "
+            f"bitmap_s={bitmap_s:.6f} index_s={index_s:.6f} "
+            f"peak_bitmap={bitmap_peak} peak_index={index_peak}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", action="store_true", help="also collect profiler launch counts")
@@ -256,6 +290,8 @@ def main():
     hook_numel = 10_000_000 if cuda else 1_000_000
     sizes = [1_000_000, 100_000_000, 1_000_000_000] if cuda else [100_000, 1_000_000, 10_000_000]
     print(f"device={'cuda' if cuda else 'cpu'} hook_numel={hook_numel} sizes={sizes}")
+
+    bench_index_encoding(1_000_000 if not cuda else 100_000_000)
 
     for dtype in (torch.bfloat16, torch.float32):
         for ratio in (0.01, 0.5):

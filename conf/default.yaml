@@ -399,4 +399,5 @@ transfer_mesh:
     mode: A                          # A legacy full | C delta
     timeout: 600.0                   # seconds; ray.wait bound + report-exchange gloo timeout
     dense_fallback_byte_ratio: 0.8   # delta bytes / full bytes threshold
+    index_encoding: true             # sparse tensors use int32/64 index lists when smaller than bitmap
     snapshot_budget_mb: 0            # 0 = auto (largest BF16 shard bytes in one offload chunk)

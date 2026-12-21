@@ -67,7 +67,7 @@ def _encode_frame(specs_and_payloads, *, table_epoch, attempt_id=1, is_end=False
     specs = []
     cursor = 0
     for name, shape, dtype, encoding, kind, bitmap_packed, values in specs_and_payloads:
-        if kind == "delta":
+        if kind in ("delta", "delta_index"):
             packed_bytes = bitmap_packed.numel()
             values_raw = values.contiguous().view(torch.uint8)
             payload_parts.append(bitmap_packed)
@@ -79,7 +79,11 @@ def _encode_frame(specs_and_payloads, *, table_epoch, attempt_id=1, is_end=False
                     offset=cursor,
                     dtype=str(dtype),
                     tensor_id=MANIFEST_ENTRIES_BY_NAME[name].tensor_id,
-                    encoding=TensorEncoding.DELTA,
+                    encoding=(
+                        TensorEncoding.DELTA
+                        if kind == "delta"
+                        else TensorEncoding.DELTA_INDEX
+                    ),
                     bit_length=shape[0] * shape[1] if len(shape) == 2 else shape[0],
                     value_count=values.numel(),
                     bitmap_offset=cursor,
@@ -143,20 +147,27 @@ def _build_frames(old_sources, new_sources, encodings, table_epoch, attempt_id=1
             continue
         old = old_map[entry.hf_name]
         new = new_map[entry.hf_name]
-        if encoding is TensorEncoding.DELTA:
+        if encoding in (TensorEncoding.DELTA, TensorEncoding.DELTA_INDEX):
             old_bits = old.reshape(-1).view(torch.int32)
             new_bits = new.reshape(-1).view(torch.int32)
             changed = old_bits != new_bits
             packed = bitmap.pack_bools(changed)
             values = new.reshape(-1)[changed]
+            if encoding is TensorEncoding.DELTA_INDEX:
+                positions = torch.nonzero(changed, as_tuple=False).squeeze(1)
+                mask_payload = positions.to(torch.int32).contiguous().view(torch.uint8)
+                kind = "delta_index"
+            else:
+                mask_payload = packed
+                kind = "delta"
             pieces.append(
                 (
                     entry.hf_name,
                     entry.shape,
                     new.dtype,
                     encoding,
-                    "delta",
-                    packed,
+                    kind,
+                    mask_payload,
                     values,
                 )
             )
@@ -895,7 +906,7 @@ def test_apply_rejects_short_bit_length_spec_before_any_write():
         is_end=True,
         tensor_specs=[spec],
         payload_numel=payload.numel(),
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         table_epoch=recording.table_epoch,
         attempt_id=1,
@@ -1090,7 +1101,7 @@ def test_delta_request_table_epoch_mismatch_rejected_without_write_or_version():
         master_addr="127.0.0.1",
         world_size=1,
         train_world_size=1,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=recording.table_epoch + 1,  # only request epoch is wrong
         attempt_id=2,
@@ -1231,7 +1242,7 @@ def test_apply_local_scalar_reads_constant_across_target_count():
             is_end=True,
             tensor_specs=[spec],
             payload_numel=payload.numel(),
-            protocol_version=2,
+            protocol_version=3,
             sync_mode=SyncMode.DELTA,
             table_epoch=1,
             attempt_id=1,
@@ -1289,3 +1300,107 @@ def test_on_machine_snapshot_compare_detects_wrong_direct_write():
     assert bad.ok is False
     assert bad.mismatch is not None
     assert bad.mismatch.name == "col.weight"
+
+
+def test_delta_index_round_matches_delta_bitmap_apply_bitwise():
+    # Same tensor state, one round sent as DELTA bitmap and one as DELTA_INDEX.
+    def run(encoding):
+        model, old_sources, recording = _record()
+        new_sources = clone_sources(old_sources)
+        new_map = sources_to_dict(new_sources)
+        new_map["col.weight"][0, 0] += 100.0
+        new_map["col.weight"][2, 3] += 100.0
+        new_map["embed.weight"][0, 0] += 50.0
+        encodings = (
+            encoding,
+            TensorEncoding.SKIP,
+            encoding,
+            TensorEncoding.FULL,
+            TensorEncoding.FULL,
+            TensorEncoding.FULL,
+        )
+        frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
+        control = _control_for(recording, encodings)
+        apply_stream(model, frames, recording, control=control, expected_device="cpu")
+        return _state_bytes(model)
+
+    delta_state = run(TensorEncoding.DELTA)
+    index_state = run(TensorEncoding.DELTA_INDEX)
+    assert set(delta_state) == set(index_state)
+    for name in delta_state:
+        assert torch.equal(delta_state[name], index_state[name]), name
+
+
+def test_delta_index_rejects_out_of_range_unsorted_and_count_mismatch():
+    model, old_sources, recording = _record()
+    new_sources = clone_sources(old_sources)
+    new_map = sources_to_dict(new_sources)
+    new_map["col.weight"][0, 0] += 100.0
+    new_map["col.weight"][2, 1] += 100.0
+    encodings = (
+        TensorEncoding.DELTA_INDEX,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.FULL,
+        TensorEncoding.FULL,
+        TensorEncoding.FULL,
+    )
+    frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
+    payload, meta = frames[0]
+    spec = [s for s in meta.tensor_specs if s.encoding is TensorEncoding.DELTA_INDEX][0]
+    idx_bytes = spec.value_count * 4
+    base = spec.bitmap_offset
+    control = _control_for(recording, encodings)
+
+    def apply_with_indices(indices, value_count=None):
+        bad_payload = payload.clone()
+        bad_spec = TensorSpec(
+            name=spec.name,
+            shape=spec.shape,
+            offset=spec.offset,
+            dtype=spec.dtype,
+            tensor_id=spec.tensor_id,
+            encoding=spec.encoding,
+            bit_length=spec.bit_length,
+            value_count=spec.value_count,
+            bitmap_offset=spec.bitmap_offset,
+            value_offset=spec.value_offset,
+        )
+        bad_spec.value_count = value_count if value_count is not None else len(indices)
+        if len(indices) * 4 <= idx_bytes:
+            bad_payload[base:base + len(indices) * 4] = torch.tensor(
+                indices, dtype=torch.int32
+            ).view(torch.uint8)
+        bad_meta = MetaFrame(
+            is_end=meta.is_end,
+            tensor_specs=[
+                bad_spec if s.tensor_id == spec.tensor_id else s
+                for s in meta.tensor_specs
+            ],
+            payload_numel=meta.payload_numel,
+            protocol_version=meta.protocol_version,
+            sync_mode=meta.sync_mode,
+            table_epoch=meta.table_epoch,
+            attempt_id=meta.attempt_id,
+            base_version=meta.base_version,
+            target_version=meta.target_version,
+            bucket_seq=meta.bucket_seq,
+        )
+        return apply_stream(
+            model,
+            [(bad_payload, bad_meta)] + frames[1:],
+            recording,
+            control=control,
+            expected_device="cpu",
+        )
+
+    good = [int(x) for x in torch.tensor(
+        list(payload[base:base + idx_bytes].view(torch.int32))
+    ).tolist()]
+    assert good == sorted(good)
+    with pytest.raises((StreamError, ProtocolError)):
+        apply_with_indices([-1, good[1]])
+    with pytest.raises((StreamError, ProtocolError)):
+        apply_with_indices([good[1], good[0]])
+    with pytest.raises((StreamError, ProtocolError)):
+        apply_with_indices(good, value_count=len(good) + 1)

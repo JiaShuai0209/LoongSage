@@ -15,7 +15,8 @@ from coda.delta_sync.contribution import (
     OutputTensorSpec,
     intervals_for_rank,
 )
-from coda.delta_sync.types import FullSendReason, TensorEncoding
+from coda.delta_sync.types import FullSendReason, TensorEncoding, is_delta
+from coda.transfer_mesh.protocol import mask_bytes
 
 _PLAN_MAGIC = b"DSYNCPL1"
 _PLAN_VERSION = 1
@@ -70,7 +71,7 @@ class Plan:
 
     def delta_ids(self) -> tuple[int, ...]:
         return tuple(
-            i for i, enc in enumerate(self.encodings) if enc is TensorEncoding.DELTA
+            i for i, enc in enumerate(self.encodings) if is_delta(enc)
         )
 
     def full_ids(self) -> tuple[int, ...]:
@@ -189,6 +190,7 @@ def build_plan(
     base_version: int = 0,
     default_flag_reason: FullSendReason = FullSendReason.RANK_FLAGGED,
     extra_full_reasons: Optional[Mapping[int, FullSendReason]] = None,
+    index_encoding: bool = True,
 ) -> Plan:
     """Finalize per-tensor encodings from globally reduced counts."""
     if dense_fallback_byte_ratio < 0:
@@ -237,11 +239,12 @@ def build_plan(
             encodings[tensor_id] = TensorEncoding.SKIP
             reasons[tensor_id] = None
             continue
-        if _exceeds_dense_fallback(spec, count, dense_fallback_byte_ratio):
+        chosen = choose_delta_encoding(spec.numel, count, index_encoding=index_encoding)
+        if _exceeds_dense_fallback(spec, count, dense_fallback_byte_ratio, chosen):
             encodings[tensor_id] = TensorEncoding.FULL
             reasons[tensor_id] = FullSendReason.DENSE_FALLBACK
         else:
-            encodings[tensor_id] = TensorEncoding.DELTA
+            encodings[tensor_id] = chosen
             reasons[tensor_id] = None
 
     all_groups = list(groups_from_table(table) if groups is None else groups)
@@ -275,14 +278,30 @@ def _make_plan(
     )
 
 
+def choose_delta_encoding(
+    numel: int, changed_count: int, *, index_encoding: bool = True
+) -> TensorEncoding:
+    """Pick DELTA_INDEX when its position list is smaller than the bitmap."""
+    if not index_encoding:
+        return TensorEncoding.DELTA
+    if mask_bytes(
+        TensorEncoding.DELTA_INDEX, int(numel), int(changed_count)
+    ) < mask_bytes(TensorEncoding.DELTA, int(numel), 0):
+        return TensorEncoding.DELTA_INDEX
+    return TensorEncoding.DELTA
+
+
 def _exceeds_dense_fallback(
-    spec: OutputTensorSpec, changed_count: int, ratio: float
+    spec: OutputTensorSpec,
+    changed_count: int,
+    ratio: float,
+    encoding: TensorEncoding = TensorEncoding.DELTA,
 ) -> bool:
     n = spec.numel
     if n <= 0 or changed_count <= 0:
         return False
-    bitmap_bytes = (n + 7) // 8
-    delta_bytes = bitmap_bytes + changed_count * spec.elem_bytes
+    mask_len = mask_bytes(encoding, int(n), int(changed_count))
+    delta_bytes = mask_len + changed_count * spec.elem_bytes
     full_bytes = n * spec.elem_bytes
     return delta_bytes > ratio * full_bytes
 
@@ -343,7 +362,7 @@ def verify_pass2_changed_counts(
                 raise PlanMismatchError(
                     f"tensor {tensor_id} planned SKIP but Pass 2 counted {observed} changes"
                 )
-        elif encoding is TensorEncoding.DELTA:
+        elif is_delta(encoding):
             if observed is None:
                 raise PlanMismatchError(
                     f"tensor {tensor_id} planned DELTA but Pass 2 produced no popcount"

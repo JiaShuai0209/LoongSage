@@ -456,3 +456,32 @@ def test_default_flag_reason_is_neutral_rank_flagged():
     table = _simple_table()
     plan = build_plan(table, global_counts=[0, 1, 0], global_full_flags=[False, True, False])
     assert plan.reason_for(1) is FullSendReason.RANK_FLAGGED
+
+
+def test_delta_index_encoding_threshold_and_disable_switch():
+    from coda.delta_sync.plan import choose_delta_encoding
+
+    # N=1024 bf16: bitmap=128 B. index width 4: k=31 -> 124 < 128 -> index; k=32 -> 128 == -> bitmap.
+    assert choose_delta_encoding(1024, 31) is TensorEncoding.DELTA_INDEX
+    assert choose_delta_encoding(1024, 32) is TensorEncoding.DELTA
+    assert choose_delta_encoding(1024, 31, index_encoding=False) is TensorEncoding.DELTA
+    # numel > 2^31-1 uses 8-byte indices.
+    # bitmap = 2^31/8 = 2^28 bytes; 8-byte indices: k=2^25-1 fits, k=2^25 ties.
+    assert choose_delta_encoding(2**31, 2**25 - 1) is TensorEncoding.DELTA_INDEX
+    assert choose_delta_encoding(2**31, 2**25) is TensorEncoding.DELTA
+
+    table = _table_with_tensors([("big", (1024,), torch.bfloat16, None, ())])
+    plan = build_plan(table, [31], dense_fallback_byte_ratio=10.0)
+    assert plan.encoding_for(0) is TensorEncoding.DELTA_INDEX
+    assert plan.delta_ids() == (0,)
+    plan_off = build_plan(
+        table, [31], dense_fallback_byte_ratio=10.0, index_encoding=False
+    )
+    assert plan_off.encoding_for(0) is TensorEncoding.DELTA
+    # Dense fallback uses the chosen (index) mask bytes.
+    # N=1024 bf16 full=2048 B, ratio=0.1 -> threshold 204.8; k=100 index mask=400 +200=600 > 204.8.
+    fb = build_plan(table, [100], dense_fallback_byte_ratio=0.1)
+    assert fb.encoding_for(0) is TensorEncoding.FULL
+    # round_invalidated still makes everything FULL.
+    inv = build_plan(table, [1], round_invalidated=True)
+    assert inv.encoding_for(0) is TensorEncoding.FULL

@@ -147,7 +147,7 @@ def test_scale_table_build_and_lazy_window_planning():
         [1] * tensor_count,
         dense_fallback_byte_ratio=10.0,
     )
-    assert plan.encoding_for(0) is TensorEncoding.DELTA
+    assert plan.encoding_for(0) in (TensorEncoding.DELTA, TensorEncoding.DELTA_INDEX)
     plan_seconds = time.perf_counter() - plan_start
     assert plan_seconds < 2.0
 

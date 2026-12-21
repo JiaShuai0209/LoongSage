@@ -28,12 +28,13 @@ from coda.delta_sync.reorder import (
     WindowReorderSession,
     plan_tensor_windows,
 )
-from coda.delta_sync.types import TensorEncoding
+from coda.delta_sync.types import TensorEncoding, is_delta
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
     ProtocolError,
     RoundControl,
     SyncMode,
+    index_width,
     manifest_digest,
     validate_manifest_entries,
 )
@@ -218,7 +219,7 @@ class StreamingBitmapSource:
             spec.tensor_id
             for spec in table.tensors
             if spec.countable
-            and plan.encoding_for(spec.tensor_id) is TensorEncoding.DELTA
+            and is_delta(plan.encoding_for(spec.tensor_id))
         ]
         self._sink = (
             StreamingBitmapSink(table, device=device or local_bitmap.device)
@@ -709,7 +710,7 @@ def local_round_decision_error(
             spec.tensor_id
             for spec in table.tensors
             if spec.countable
-            and plan.encoding_for(spec.tensor_id) is TensorEncoding.DELTA
+            and is_delta(plan.encoding_for(spec.tensor_id))
         ]
         if getattr(source, "delta_tensor_ids", ()) != tuple(expected_ids):
             return "source DELTA tensor order differs from plan"
@@ -791,13 +792,17 @@ class PackStats:
     skip_tensors: int = 0
     full_tensors: int = 0
     delta_tensors: int = 0
+    delta_index_tensors: int = 0
     full_bytes: int = 0
     delta_bitmap_bytes: int = 0
+    delta_index_bytes: int = 0
     delta_value_bytes: int = 0
 
     @property
     def delta_payload_bytes(self) -> int:
-        return self.delta_bitmap_bytes + self.delta_value_bytes
+        return (
+            self.delta_bitmap_bytes + self.delta_index_bytes + self.delta_value_bytes
+        )
 
     @property
     def total_payload_bytes(self) -> int:
@@ -928,7 +933,7 @@ class StreamingWeightPacker:
                             tensor_id=tensor_id, name=name, tensor=tensor
                         )
                     continue
-                if encoding is not TensorEncoding.DELTA:
+                if not is_delta(encoding):
                     raise PlanMismatchError(
                         f"unsupported plan encoding {encoding!r} for tensor {tensor_id}"
                     )
@@ -966,14 +971,22 @@ class StreamingWeightPacker:
                     mismatch_flag = mismatch_flag + tensor_bad
                 pack_start = time.perf_counter()
                 direct_send = getattr(self.sender, "send_delta_inplace", None)
+                if encoding is TensorEncoding.DELTA_INDEX and not callable(direct_send):
+                    raise PlanMismatchError(
+                        f"tensor {tensor_id} planned DELTA_INDEX but sender has no "
+                        "send_delta_inplace"
+                    )
                 if callable(direct_send):
-                    direct_send(
+                    send_kwargs = dict(
                         tensor_id=tensor_id,
                         name=name,
                         tensor=tensor,
                         packed_bitmap=packed_bitmap,
                         value_count=expected,
                     )
+                    if encoding is TensorEncoding.DELTA_INDEX:
+                        send_kwargs["encoding"] = encoding
+                    direct_send(**send_kwargs)
                 else:
                     values = _select_changed_values(
                         tensor, packed_bitmap, spec.numel, expected
@@ -988,7 +1001,11 @@ class StreamingWeightPacker:
                     del values
                 pack_seconds += time.perf_counter() - pack_start
                 stats.delta_tensors += 1
-                stats.delta_bitmap_bytes += packed_bitmap.numel()
+                if encoding is TensorEncoding.DELTA_INDEX:
+                    stats.delta_index_tensors += 1
+                    stats.delta_index_bytes += expected * index_width(spec.numel)
+                else:
+                    stats.delta_bitmap_bytes += packed_bitmap.numel()
                 stats.delta_value_bytes += expected * tensor.element_size()
                 del packed_bitmap
             if position != len(specs):

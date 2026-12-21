@@ -11,6 +11,12 @@ class TensorEncoding(Enum):
     SKIP = 0
     DELTA = 1
     FULL = 2
+    DELTA_INDEX = 3
+
+
+def is_delta(encoding: TensorEncoding) -> bool:
+    """Whether ``encoding`` carries sparse changed values (bitmap or index list)."""
+    return encoding in (TensorEncoding.DELTA, TensorEncoding.DELTA_INDEX)
 
 
 class FullSendReason(Enum):

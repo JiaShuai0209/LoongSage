@@ -18,7 +18,7 @@ import torch
 
 from coda.delta_sync.types import TensorEncoding
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 LEGACY_PROTOCOL_VERSION = 1
 
 
@@ -48,6 +48,23 @@ class TransferMode(str, Enum):
 
 def supports_delta(protocol_version: int) -> bool:
     return int(protocol_version) >= PROTOCOL_VERSION
+
+
+_INT32_MAX = 2**31 - 1
+
+
+def index_width(numel: int) -> int:
+    """Byte width of one index-list position: int32 up to 2^31-1, else int64."""
+    return 4 if int(numel) <= _INT32_MAX else 8
+
+
+def mask_bytes(encoding: TensorEncoding, numel: int, value_count: int) -> int:
+    """Wire bytes of a DELTA/DELTA_INDEX mask segment (bitmap or position list)."""
+    if encoding is TensorEncoding.DELTA:
+        return (int(numel) + 7) // 8
+    if encoding is TensorEncoding.DELTA_INDEX:
+        return int(value_count) * index_width(numel)
+    raise ValueError(f"no mask segment for encoding {encoding!r}")
 
 
 def _coerce_sync_mode(value) -> SyncMode:
@@ -224,7 +241,7 @@ class RoundControl:
                 if not self.tensor_count:
                     self.tensor_count = len(self.plan)
                 for value in self.plan:
-                    if int(value) > int(TensorEncoding.FULL.value):
+                    if int(value) > int(TensorEncoding.DELTA_INDEX.value):
                         raise ProtocolError(f"invalid plan encoding value {value}")
             elif self.tensor_count:
                 raise ProtocolError("DELTA control is missing plan bytes")
@@ -478,19 +495,19 @@ def _validate_spec_intervals(spec: TensorSpec, entry: ManifestEntry, payload_num
         raise ProtocolError(
             f"spec {spec.name!r} value_count {spec.value_count} outside [0, {numel}]"
         )
-    if spec.encoding is TensorEncoding.DELTA:
-        bitmap_bytes = (numel + 7) // 8
-        bitmap_end = spec.bitmap_offset + bitmap_bytes
+    if spec.encoding in (TensorEncoding.DELTA, TensorEncoding.DELTA_INDEX):
+        mask_len = mask_bytes(spec.encoding, numel, spec.value_count)
+        mask_end = spec.bitmap_offset + mask_len
         value_bytes = spec.value_count * elem_size
         value_end = spec.value_offset + value_bytes
-        if spec.value_offset < bitmap_end:
+        if spec.value_offset < mask_end:
             raise ProtocolError(
-                f"DELTA spec {spec.name!r} values overlap/precede bitmap bytes"
+                f"DELTA spec {spec.name!r} values overlap/precede mask bytes"
             )
-        if bitmap_end > payload_numel or value_end > payload_numel:
+        if mask_end > payload_numel or value_end > payload_numel:
             raise ProtocolError(f"DELTA spec {spec.name!r} exceeds frame payload")
-        if bitmap_bytes:
-            intervals.append((spec.bitmap_offset, bitmap_end))
+        if mask_len:
+            intervals.append((spec.bitmap_offset, mask_end))
         if value_bytes:
             intervals.append((spec.value_offset, value_end))
         return intervals

@@ -165,6 +165,7 @@ def _full_config(mode="C"):
                 "mode": mode,
                 "timeout": 10.0,
                 "dense_fallback_byte_ratio": 0.8,
+                "index_encoding": True,
             }
         },
     }
@@ -972,7 +973,7 @@ def test_unknown_mapping_header_shape_full_send_captures_bitwise():
         base_version=0,
         target_version=1,
         sync_mode="full",
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         audit=False,
         mode="C",

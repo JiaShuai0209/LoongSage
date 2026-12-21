@@ -47,10 +47,11 @@ def _settings(**overrides):
         rollout_world_size=2,
         rollout_engine_count=2,
         mode=TransferMode.C,
-        protocol_version=2,
+        protocol_version=3,
         timeout_seconds=5.0,
         use_fault_tolerance=True,
         dense_fallback_byte_ratio=0.8,
+        index_encoding=True,
     )
     base.update(overrides)
     return WeightSyncSettings(**base)

@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from coda.delta_sync import bitmap, kernels
+from coda.delta_sync.types import TensorEncoding
 from coda.delta_sync.contribution import ContributionTableBuilder, direct_regions
 from coda.delta_sync.pack import StreamingBitmapSink
 from coda.delta_sync.tracker_attach import default_snapshot_budget_bytes
@@ -307,3 +308,187 @@ def test_channel_stats_are_per_round_diff_and_reset_after_rebuild():
     report4 = WeightSyncReport(rank=0, is_broadcast_source=True)
     _fill_channel_stats(report4, rebuilt, is_broadcast_source=True, before=before)
     assert report4.payload_bytes_sent == 9
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_bitmap_to_indices_reference_matches_dense_positions(width):
+    from coda.delta_sync.kernels import bitmap_to_indices_into, bitmap_to_indices_reference
+
+    numel = 100003
+    gen = torch.Generator().manual_seed(5)
+    for ratio in (0.0, 0.001, 1.0):
+        if ratio == 0.0:
+            mask = torch.zeros(numel, dtype=torch.bool)
+        elif ratio == 1.0:
+            mask = torch.ones(numel, dtype=torch.bool)
+        else:
+            mask = torch.rand(numel, generator=gen) < ratio
+        packed = bitmap.pack_bools(mask)
+        k = int(mask.sum().item())
+        out = torch.zeros(k * width, dtype=torch.uint8)
+        bitmap_to_indices_into(packed, numel, k, out, width, tile_bits=4096)
+        expected = torch.nonzero(mask, as_tuple=False).squeeze(1).to(
+            torch.int32 if width == 4 else torch.int64
+        ).contiguous().view(torch.uint8)
+        assert torch.equal(out, expected)
+        out_ref = torch.zeros(k * width, dtype=torch.uint8)
+        bitmap_to_indices_reference(packed, numel, k, out_ref, width, tile_bits=4096)
+        assert torch.equal(out_ref, expected)
+
+
+def test_send_delta_inplace_delta_index_two_tensors_across_two_buckets():
+    from coda.transfer_mesh import ManifestEntry, RoundControl, SyncMode, manifest_digest
+    from coda.transfer_mesh.channel import TransferMeshChannel
+    from coda.transfer_mesh.topology import Role
+
+    gen = torch.Generator().manual_seed(23)
+    t0 = torch.randn(1000, generator=gen).to(torch.bfloat16)
+    t1 = torch.randn(800, generator=gen).to(torch.bfloat16)
+    mask0 = torch.zeros(1000, dtype=torch.bool)
+    mask0[[3, 17, 500]] = True
+    mask1 = torch.zeros(800, dtype=torch.bool)
+    mask1[[0, 799]] = True
+    p0, p1 = bitmap.pack_bools(mask0), bitmap.pack_bools(mask1)
+    size0 = 3 * 4 + 3 * 2
+    size1 = 2 * 4 + 2 * 2
+    ch = TransferMeshChannel(
+        master_addr="127.0.0.1",
+        addr="127.0.0.1",
+        gpu_id=0,
+        world_size=1,
+        rank=0,
+        role=Role.SENDER,
+        src_rank=0,
+        buffer_size_bytes=max(size0, size1) + 1,
+        device="cpu",
+        reuse_buffer=True,
+        mode="C",
+    )
+    frames = []
+    original = ch._flush_bucket
+
+    def spy(is_end=False, aborted=False):
+        payload = (
+            ch._buffer[: ch._buffer_offset].clone()
+            if ch._buffer is not None and ch._buffer_offset
+            else torch.empty(0, dtype=torch.uint8)
+        )
+        frames.append((payload, list(ch._pending_specs), bool(is_end), bool(aborted)))
+        return original(is_end=is_end, aborted=aborted)
+
+    ch._flush_bucket = spy
+    entries = [
+        ManifestEntry(0, "a", (1000,), "torch.bfloat16"),
+        ManifestEntry(1, "b", (800,), "torch.bfloat16"),
+    ]
+    control = RoundControl(
+        sync_mode=SyncMode.DELTA,
+        protocol_version=3,
+        delta_enabled=True,
+        table_epoch=0,
+        attempt_id=0,
+        base_version=0,
+        target_version=1,
+        group_epoch=0,
+        manifest=entries,
+        manifest_digest=manifest_digest(entries),
+        plan=bytes([int(TensorEncoding.DELTA_INDEX.value)] * 2),
+        tensor_count=2,
+    )
+    ch.broadcast_round_control(control)
+    ch.send_delta_inplace(
+        tensor_id=0, name="a", tensor=t0, packed_bitmap=p0, value_count=3,
+        encoding=TensorEncoding.DELTA_INDEX,
+    )
+    ch.send_delta_inplace(
+        tensor_id=1, name="b", tensor=t1, packed_bitmap=p1, value_count=2,
+        encoding=TensorEncoding.DELTA_INDEX,
+    )
+    ch.send_end()
+    data_frames = [f for f in frames if f[0].numel() > 0]
+    assert len(data_frames) == 2
+    seen = []
+    for payload, specs, is_end, aborted in frames:
+        assert not aborted
+        for spec in specs:
+            if spec.tensor_id == 0:
+                idx = payload[spec.bitmap_offset:spec.bitmap_offset + spec.value_count * 4].view(torch.int32)
+                vals = payload[spec.value_offset:spec.value_offset + spec.value_count * 2].view(torch.bfloat16)
+                assert idx.tolist() == [3, 17, 500]
+                assert torch.equal(vals, t0[idx.long()])
+            elif spec.tensor_id == 1:
+                idx = payload[spec.bitmap_offset:spec.bitmap_offset + spec.value_count * 4].view(torch.int32)
+                vals = payload[spec.value_offset:spec.value_offset + spec.value_count * 2].view(torch.bfloat16)
+                assert idx.tolist() == [0, 799]
+                assert torch.equal(vals, t1[idx.long()])
+            seen.append(spec.tensor_id)
+    assert seen == [0, 1]
+    stats = ch.get_byte_stats()
+    assert stats.delta_bytes == size0 + size1
+    assert stats.delta_index_bytes == size0 + size1
+
+
+def test_round_runner_reports_index_metrics_for_delta_index_round():
+    from coda.delta_sync.metrics import merge_weight_sync_metrics
+    from coda.delta_sync.plan import build_plan
+    from coda.delta_sync.contribution import ContributionTableBuilder, direct_regions
+    from coda.delta_sync.reports import WeightSyncReport
+
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (2048,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 0, (2048,)))
+    table = builder.build()
+    plan = build_plan(table, [8], dense_fallback_byte_ratio=10.0)
+    assert plan.encoding_for(tid) is TensorEncoding.DELTA_INDEX
+    from coda.transfer_mesh.protocol import TransferMode
+    report = WeightSyncReport(
+        rank=0, is_broadcast_source=True, planned_delta=1, mode=TransferMode.C,
+        delta_index_tensors=1, delta_index_bytes=24, delta_bytes_sent=24,
+    )
+    metrics = merge_weight_sync_metrics([report], [])
+    assert metrics["delta/index_tensors"] == 1.0
+    assert metrics["delta/index_bytes"] == 24.0
+    assert metrics["delta/delta_bytes"] == 24.0
+
+
+def test_packer_rejects_delta_index_without_inplace_sender():
+    from coda.delta_sync.contribution import ContributionTableBuilder, direct_regions
+    from coda.delta_sync.pack import StreamingBitmapSource, StreamingWeightPacker
+    from coda.delta_sync.plan import build_plan
+
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (2048,), torch.bfloat16)
+    builder.add_regions(tid, direct_regions(0, 0, (2048,)))
+    table = builder.build()
+    plan = build_plan(table, [4], dense_fallback_byte_ratio=10.0)
+    assert plan.encoding_for(tid) is TensorEncoding.DELTA_INDEX
+    mask = torch.zeros(2048, dtype=torch.bool)
+    mask[[1, 5, 9, 2000]] = True
+    packed_local = bitmap.pack_bools(mask)
+    source = StreamingBitmapSource(
+        table, plan, packed_local, rank=0, world_size=1, reorder_rank=0,
+        window_bytes=64,
+    )
+
+    class _Sender:
+        def __init__(self):
+            self.end_called = 0
+            self.delta_calls = 0
+
+        def send_delta(self, **kwargs):
+            self.delta_calls += 1
+
+        def send_end(self):
+            self.end_called += 1
+
+        def send_abort(self, reason=""):
+            pass
+
+    import pytest as _pytest
+    from coda.delta_sync.plan import PlanMismatchError
+
+    sender = _Sender()
+    packer = StreamingWeightPacker(table, plan, source, sender, broadcast_source=True)
+    with _pytest.raises(PlanMismatchError, match="send_delta_inplace"):
+        packer.run([("w", torch.arange(2048, dtype=torch.bfloat16))])
+    assert sender.end_called == 0 and sender.delta_calls == 0

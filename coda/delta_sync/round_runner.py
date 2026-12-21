@@ -29,7 +29,7 @@ from coda.delta_sync.reports import (
 )
 from coda.delta_sync.tracker import DeltaBitmapTracker
 from coda.delta_sync.tracker_attach import _attr
-from coda.delta_sync.types import FullSendReason, TensorEncoding
+from coda.delta_sync.types import FullSendReason, TensorEncoding, is_delta
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
     PROTOCOL_VERSION,
@@ -62,7 +62,7 @@ def _plan_counts(plan: Optional[Plan]) -> tuple[int, int, int]:
         return 0, 0, 0
     encodings = plan.encodings
     skip = sum(1 for enc in encodings if enc is TensorEncoding.SKIP)
-    delta = sum(1 for enc in encodings if enc is TensorEncoding.DELTA)
+    delta = sum(1 for enc in encodings if is_delta(enc))
     full = sum(1 for enc in encodings if enc is TensorEncoding.FULL)
     return skip, delta, full
 
@@ -114,7 +114,7 @@ def _populate_table_report(
         item["changed_count"] += changed
         if encoding is TensorEncoding.SKIP:
             item["skip_tensors"] += 1
-        elif encoding is TensorEncoding.DELTA:
+        elif is_delta(encoding):
             item["delta_tensors"] += 1
         else:
             item["full_tensors"] += 1
@@ -161,6 +161,7 @@ def build_delta_plan(
     rank: int,
     group=None,
     dense_fallback_byte_ratio: float = 0.8,
+    index_encoding: bool = True,
     groups: Optional[Sequence[DependencyGroup]] = None,
     force_full_reason: Optional[FullSendReason] = None,
 ) -> Plan:
@@ -192,6 +193,7 @@ def build_delta_plan(
         round_invalidated=decision.round_invalidated,
         dense_fallback_byte_ratio=dense_fallback_byte_ratio,
         groups=groups,
+        index_encoding=index_encoding,
         table_epoch=int(_attr(meta, "table_epoch", 0) or 0),
         attempt_id=int(_attr(meta, "attempt_id", 0) or 0),
         base_version=int(_attr(meta, "base_version", 0) or 0),
@@ -517,6 +519,8 @@ def run_packed_round(
     report.planned_skip = stats.skip_tensors
     report.planned_delta = stats.delta_tensors
     report.planned_full = stats.full_tensors
+    report.delta_index_tensors = stats.delta_index_tensors
+    report.delta_index_bytes = stats.delta_index_bytes
     _fill_channel_stats(
         report,
         channel,

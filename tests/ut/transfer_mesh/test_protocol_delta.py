@@ -33,7 +33,7 @@ def test_rank_info_old_pickle_defaults_to_protocol_version_1():
     assert info.protocol_version == 1
     assert not supports_delta(info.protocol_version)
     fresh = RankInfo(rank=0, gpu_id=0, ip="127.0.0.1")
-    assert fresh.protocol_version == 2
+    assert fresh.protocol_version == 3
 
 
 def test_meta_frame_and_tensor_spec_old_state_defaults():
@@ -71,7 +71,7 @@ def test_tensor_spec_and_meta_frame_new_fields_roundtrip():
         is_end=True,
         tensor_specs=[spec],
         payload_numel=12,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         table_epoch=3,
         attempt_id=7,
@@ -82,7 +82,7 @@ def test_tensor_spec_and_meta_frame_new_fields_roundtrip():
     )
     restored = MetaFrame.deserialize(frame.serialize())
     assert restored.is_end is True
-    assert restored.protocol_version == 2
+    assert restored.protocol_version == 3
     assert restored.sync_mode is SyncMode.DELTA
     assert restored.table_epoch == 3
     assert restored.attempt_id == 7
@@ -115,7 +115,7 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
             master_addr="127.0.0.1",
             world_size=2,
             train_world_size=1,
-            protocol_version=2,
+            protocol_version=3,
             delta_enabled=False,
             sync_mode=SyncMode.DELTA,
         )
@@ -123,7 +123,7 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
         master_addr="127.0.0.1",
         world_size=2,
         train_world_size=1,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         sync_mode=SyncMode.DELTA,
         table_epoch=5,
@@ -131,7 +131,7 @@ def test_channel_meta_old_dict_defaults_to_version_1_and_delta_requires_v2():
         base_version=1,
         target_version=2,
     )
-    assert new_meta.protocol_version == 2
+    assert new_meta.protocol_version == 3
     assert new_meta.delta_enabled is True
     assert new_meta.sync_mode is SyncMode.DELTA
 
@@ -150,7 +150,7 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
     assert manifest_digest(changed) != digest
     full = RoundControl(
         sync_mode=SyncMode.FULL,
-        protocol_version=2,
+        protocol_version=3,
         table_epoch=1,
         attempt_id=2,
         base_version=0,
@@ -164,7 +164,7 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
     assert restored.delta_enabled is True
     delta = RoundControl(
         sync_mode="delta",
-        protocol_version=2,
+        protocol_version=3,
         table_epoch=1,
         attempt_id=2,
         base_version=3,
@@ -184,13 +184,13 @@ def test_round_control_manifest_digest_and_plan_roundtrip():
         RoundControl(sync_mode=SyncMode.DELTA, protocol_version=1)
     with pytest.raises(ProtocolError):
         RoundControl(
-            sync_mode=SyncMode.DELTA, protocol_version=2, delta_enabled=False
+            sync_mode=SyncMode.DELTA, protocol_version=3, delta_enabled=False
         )
 
 
 def test_validate_frame_meta_rejects_stale_attempt_and_version_mismatch():
     meta = MetaFrame(
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         attempt_id=4,
         table_epoch=2,
@@ -254,7 +254,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
     good = MetaFrame(
         tensor_specs=[make_spec()],
         payload_numel=10,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
     )
     validate_frame_tensor_specs(good, {0: entry})
@@ -266,7 +266,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
                     make_spec(bit_length=8, value_count=1, value_offset=1)
                 ],
                 payload_numel=5,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -276,7 +276,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             MetaFrame(
                 tensor_specs=[make_spec(shape=(8, 2))],
                 payload_numel=10,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -286,7 +286,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             MetaFrame(
                 tensor_specs=[make_spec(dtype="torch.bfloat16")],
                 payload_numel=10,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -297,7 +297,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             MetaFrame(
                 tensor_specs=[make_spec(value_offset=1)],
                 payload_numel=9,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -308,7 +308,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             MetaFrame(
                 tensor_specs=[make_spec(value_offset=3)],
                 payload_numel=11,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -319,7 +319,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
             MetaFrame(
                 tensor_specs=[make_spec(bitmap_offset=-1)],
                 payload_numel=10,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.DELTA,
             ),
             {0: entry},
@@ -336,7 +336,7 @@ def test_validate_frame_tensor_specs_binds_manifest_and_payload_segments():
                     )
                 ],
                 payload_numel=64,
-                protocol_version=2,
+                protocol_version=3,
                 sync_mode=SyncMode.FULL,
             ),
             {0: entry},
@@ -360,7 +360,7 @@ def test_round_identity_fields_mismatch_keep_exception_types_and_order():
         target_version=3,
         group_epoch=1,
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         manifest_digest="digest",
     )
     mismatches = {
@@ -401,7 +401,7 @@ def test_validate_frame_meta_wrapper_matches_identity_checks():
 
     frame = MetaFrame(
         is_end=True,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         table_epoch=7,
         attempt_id=5,
@@ -414,7 +414,7 @@ def test_validate_frame_meta_wrapper_matches_identity_checks():
         expected_attempt_id=5,
         expected_table_epoch=7,
         expected_sync_mode=SyncMode.DELTA,
-        expected_protocol_version=2,
+        expected_protocol_version=3,
         expected_base_version=2,
         expected_target_version=3,
         expected_group_epoch=1,
@@ -432,3 +432,69 @@ def test_validate_frame_meta_wrapper_matches_identity_checks():
         with pytest.raises(exc_type):
             validate_frame_meta(frame, **kwargs)
     assert RoundIdentity.from_frame(frame).attempt_id == 5
+
+
+def test_protocol_v3_plan_values_and_mixed_version_rejection(monkeypatch):
+    import coda.transfer_mesh.channel as channel_mod
+    from coda.transfer_mesh.topology import Role
+
+    entries = [ManifestEntry(0, "w", (4,), "torch.float32")]
+    digest = manifest_digest(entries)
+    # Plan value 3 (DELTA_INDEX) is accepted on v3; 4 is rejected.
+    ok = RoundControl(
+        sync_mode=SyncMode.DELTA,
+        protocol_version=3,
+        table_epoch=0,
+        attempt_id=0,
+        base_version=0,
+        target_version=1,
+        manifest_digest=digest,
+        plan=bytes([3]),
+        tensor_count=1,
+    )
+    assert ok.plan_encodings() == (TensorEncoding.DELTA_INDEX,)
+    with pytest.raises(ProtocolError, match="invalid plan encoding"):
+        RoundControl(
+            sync_mode=SyncMode.DELTA,
+            protocol_version=3,
+            table_epoch=0,
+            attempt_id=0,
+            base_version=0,
+            target_version=1,
+            manifest_digest=digest,
+            plan=bytes([4]),
+            tensor_count=1,
+        )
+    # v2 peer is rejected by supports_delta and at channel init handshake.
+    with pytest.raises(ProtocolVersionError):
+        RoundControl(
+            sync_mode=SyncMode.DELTA,
+            protocol_version=2,
+            manifest_digest=digest,
+            plan=bytes([1]),
+        )
+    import coda.transfer_mesh.channel as channel_mod
+    from coda.transfer_mesh.topology import Role
+    ch = channel_mod.TransferMeshChannel(
+        master_addr="127.0.0.1",
+        addr="127.0.0.1",
+        gpu_id=0,
+        world_size=2,
+        rank=0,
+        role=Role.SENDER,
+        src_rank=0,
+        buffer_size_bytes=16,
+        device="cpu",
+        reuse_buffer=True,
+    )
+    ch._create_pg = lambda *args, **kwargs: object()
+
+    def fake_gather(out, my_info, group=None):
+        out[:] = [
+            RankInfo(rank=0, gpu_id=0, ip="127.0.0.1", role=Role.SENDER, protocol_version=2),
+            RankInfo(rank=1, gpu_id=1, ip="127.0.0.1", role=Role.RECEIVER, protocol_version=3),
+        ]
+
+    monkeypatch.setattr(channel_mod.dist, "all_gather_object", fake_gather)
+    with pytest.raises(ProtocolVersionError, match="protocol versions"):
+        ch.init_groups()

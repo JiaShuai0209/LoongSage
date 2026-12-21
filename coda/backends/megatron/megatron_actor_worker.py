@@ -755,6 +755,7 @@ class MegatronActorWorker(MegatronTrainWorker):
                     rank=torch.distributed.get_rank(),
                     group=None,
                     dense_fallback_byte_ratio=self._delta_config.dense_fallback_byte_ratio,
+                    index_encoding=self._delta_config.index_encoding,
                     groups=result.groups,
                     force_full_reason=force_reason,
                 )

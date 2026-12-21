@@ -45,6 +45,7 @@ from .protocol import (
     SyncMode,
     TensorSpec,
     TransferMode,
+    index_width,
     manifest_digest,
     str_to_dtype,
     supports_delta,
@@ -83,7 +84,13 @@ class ByteStats:
 
     @property
     def delta_bytes(self) -> int:
-        return self.payload_for(TensorEncoding.DELTA)
+        return self.payload_for(TensorEncoding.DELTA) + self.payload_for(
+            TensorEncoding.DELTA_INDEX
+        )
+
+    @property
+    def delta_index_bytes(self) -> int:
+        return self.payload_for(TensorEncoding.DELTA_INDEX)
 
     @property
     def full_bytes(self) -> int:
@@ -432,7 +439,7 @@ class TransferMeshChannel:
                     f"{control.tensor_count}"
                 )
             for value in control.plan:
-                if int(value) > int(TensorEncoding.FULL.value):
+                if int(value) > int(TensorEncoding.DELTA_INDEX.value):
                     raise ProtocolError(f"invalid plan encoding value {value}")
 
     def _flush_bucket(self, is_end: bool = False, aborted: bool = False) -> None:
@@ -875,10 +882,12 @@ class TransferMeshChannel:
         tensor_id: int,
         name: str,
         tensor: torch.Tensor,
-        packed_bitmap: torch.Tensor,
+        packed_bitmap: Optional[torch.Tensor],
         value_count: int,
+        encoding: TensorEncoding = TensorEncoding.DELTA,
+        mask_bytes: int = 0,
     ) -> None:
-        bitmap_bytes = packed_bitmap.numel()
+        mask_len = mask_bytes if packed_bitmap is None else packed_bitmap.numel()
         self._buffer_offset = start + nbytes
         bit_length = tensor.numel()
         self._pending_specs.append(
@@ -888,14 +897,14 @@ class TransferMeshChannel:
                 offset=start,
                 dtype=str(tensor.dtype),
                 tensor_id=tensor_id,
-                encoding=TensorEncoding.DELTA,
+                encoding=encoding,
                 bit_length=bit_length,
                 value_count=value_count,
                 bitmap_offset=start,
-                value_offset=start + bitmap_bytes,
+                value_offset=start + mask_len,
             )
         )
-        self._byte_stats.logical_payload_bytes[TensorEncoding.DELTA] += nbytes
+        self._byte_stats.logical_payload_bytes[encoding] += nbytes
         if self._buffer_offset >= self._bucket_limit():
             self._flush_bucket()
 
@@ -907,8 +916,9 @@ class TransferMeshChannel:
         tensor: torch.Tensor,
         packed_bitmap: torch.Tensor,
         value_count: int,
+        encoding: TensorEncoding = TensorEncoding.DELTA,
     ) -> None:
-        """Write bitmap + selected changed values directly into the bucket."""
+        """Write bitmap (or index list) + selected changed values directly into the bucket."""
         if self.role is not Role.SENDER:
             raise RuntimeError("Only senders can call send_delta()")
         if self._dirty:
@@ -932,13 +942,29 @@ class TransferMeshChannel:
             raise ValueError(
                 f"value_count {value_count} outside [0, {bit_length}]"
             )
+        if encoding not in (TensorEncoding.DELTA, TensorEncoding.DELTA_INDEX):
+            raise ValueError(f"unsupported delta encoding {encoding!r}")
         elem_size = tensor.element_size()
-        bitmap_bytes = packed_bitmap.numel()
+        if encoding is TensorEncoding.DELTA_INDEX:
+            width = index_width(bit_length)
+            mask_bytes = int(value_count) * width
+        else:
+            width = 0
+            mask_bytes = packed_bitmap.numel()
         values_bytes = int(value_count) * elem_size
-        total_bytes = bitmap_bytes + values_bytes
+        total_bytes = mask_bytes + values_bytes
         view, start = self.reserve_bytes(total_bytes)
-        if bitmap_bytes:
-            view[:bitmap_bytes].copy_(
+        if encoding is TensorEncoding.DELTA_INDEX:
+            if mask_bytes:
+                kernels.bitmap_to_indices_into(
+                    packed_bitmap,
+                    bit_length,
+                    int(value_count),
+                    view[:mask_bytes],
+                    width,
+                )
+        elif mask_bytes:
+            view[:mask_bytes].copy_(
                 packed_bitmap.detach().flatten().contiguous().view(torch.uint8)
             )
         if values_bytes:
@@ -947,7 +973,7 @@ class TransferMeshChannel:
                 packed_bitmap,
                 bit_length,
                 int(value_count),
-                view[bitmap_bytes:total_bytes],
+                view[mask_bytes:total_bytes],
             )
         self._commit_reserved(
             start,
@@ -955,8 +981,10 @@ class TransferMeshChannel:
             tensor_id=tensor_id,
             name=name,
             tensor=tensor,
-            packed_bitmap=packed_bitmap,
+            packed_bitmap=None if encoding is TensorEncoding.DELTA_INDEX else packed_bitmap,
             value_count=int(value_count),
+            encoding=encoding,
+            mask_bytes=mask_bytes,
         )
 
     def send_delta(

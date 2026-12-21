@@ -324,7 +324,7 @@ def _control_for_table(table, plan, table_epoch=0, attempt_id=0):
     ]
     return RoundControl(
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=table_epoch,
         attempt_id=attempt_id,

@@ -27,7 +27,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from coda.delta_sync import bitmap
 from coda.delta_sync.plan import Plan
-from coda.delta_sync.types import TensorEncoding
+from coda.delta_sync.types import TensorEncoding, is_delta
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
     MetaFrame,
@@ -44,6 +44,8 @@ from coda.transfer_mesh.protocol import (
     validate_round_identity,
     validate_frame_tensor_specs,
     validate_manifest_entries,
+    PROTOCOL_VERSION,
+    index_width,
 )
 
 
@@ -1089,6 +1091,46 @@ def _decode_delta_spec(
     return packed, values
 
 
+def _decode_index_spec(
+    payload: torch.Tensor, spec: TensorSpec, expected_device: torch.device
+):
+    """Validate a DELTA_INDEX payload and return its int64 indices and values.
+
+    Positions are a dense little-endian int32/int64 list followed by values.
+    Validation accumulates on device and performs one host read.
+    """
+    _check_device(payload, expected_device, f"payload for {spec.name!r}")
+    dtype = str_to_dtype(spec.dtype)
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    numel = spec.bit_length
+    width = index_width(numel)
+    idx_dtype = torch.int32 if width == 4 else torch.int64
+    if spec.bitmap_offset < 0 or spec.value_offset < 0:
+        raise StreamError(f"{spec.name!r}: negative payload offsets")
+    index_end = spec.bitmap_offset + spec.value_count * width
+    value_end = spec.value_offset + spec.value_count * elem_size
+    if value_end > payload.numel() or index_end > payload.numel():
+        raise StreamError(f"{spec.name!r}: payload bounds exceed frame bytes")
+    if spec.value_offset < index_end:
+        raise StreamError(f"{spec.name!r}: value offsets overlap index bytes")
+    indices = payload[spec.bitmap_offset:index_end].clone().view(idx_dtype).to(torch.int64)
+    if indices.numel() != spec.value_count:
+        raise StreamError(f"{spec.name!r}: index bytes do not match value_count")
+    values_bytes = payload[spec.value_offset:value_end].clone()
+    values = values_bytes.view(dtype)
+    if values.numel() != spec.value_count:
+        raise StreamError(f"{spec.name!r}: value bytes do not match value_count")
+    if spec.value_count > 0:
+        bad = (indices < 0) | (indices >= numel)
+        if spec.value_count > 1:
+            bad = torch.cat([bad, ~(indices[1:] > indices[:-1])])
+        if int(bad.sum(dtype=torch.int64).item()) != 0:
+            raise StreamError(
+                f"{spec.name!r}: invalid index list (out-of-range or non-increasing) for {numel}"
+            )
+    return indices, values
+
+
 def _compact_changed_indices(
     packed: torch.Tensor,
     bit_length: int,
@@ -1259,7 +1301,11 @@ def _apply_direct_tensor(
         )
     # A rank with no local SliceTarget for this tensor still validates the
     # payload while consuming the stream.
-    packed, values = _decode_delta_spec(payload, spec, expected_device)
+    if spec.encoding is TensorEncoding.DELTA_INDEX:
+        hf_indices, values = _decode_index_spec(payload, spec, expected_device)
+        packed = None
+    else:
+        packed, values = _decode_delta_spec(payload, spec, expected_device)
     targets = recording.targets_by_tensor_id.get(spec.tensor_id, ())
     for target in targets:
         if spec.dtype != str(target.dtype):
@@ -1273,9 +1319,10 @@ def _apply_direct_tensor(
             )
     if not targets:
         return
-    hf_indices = _compact_changed_indices(
-        packed, spec.bit_length, values.numel()
-    )
+    if packed is not None:
+        hf_indices = _compact_changed_indices(
+            packed, spec.bit_length, values.numel()
+        )
     for target in targets:
         param = params[target.param_name]
         dst_offsets, valid = _map_changed_indices(target, hf_indices)
@@ -1435,7 +1482,7 @@ def apply_stream(
         )
         if meta.sync_mode is not SyncMode.DELTA:
             raise ProtocolError("apply_stream received a non-DELTA frame")
-        if meta.protocol_version < 2:
+        if meta.protocol_version < PROTOCOL_VERSION:
             raise ProtocolError(
                 f"protocol_version {meta.protocol_version} cannot carry DELTA"
             )
@@ -1449,7 +1496,7 @@ def apply_stream(
             if spec.encoding is TensorEncoding.SKIP:
                 result.skipped_tensors += 1
                 continue
-            if spec.encoding is TensorEncoding.DELTA:
+            if is_delta(spec.encoding):
                 _apply_direct_tensor(
                     params, recording, spec, payload, expected, result,
                     element_acc,

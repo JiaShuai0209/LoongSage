@@ -232,7 +232,7 @@ def _meta(mode: TransferMode, *, sync_mode: SyncMode, attempt: int, base: int, t
         train_world_size=2,
         engine_id=0,
         rank_base=0,
-        protocol_version=2 if mode is TransferMode.C else 1,
+        protocol_version=3 if mode is TransferMode.C else 1,
         sync_mode=sync_mode,
         delta_enabled=mode is TransferMode.C,
         mode=mode,

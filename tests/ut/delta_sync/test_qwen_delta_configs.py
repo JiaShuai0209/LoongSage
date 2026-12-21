@@ -58,6 +58,7 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
                 "mode": "C",
                 "timeout": 12.5,
                 "dense_fallback_byte_ratio": 0.7,
+                "index_encoding": True,
             }
         },
     }
@@ -230,6 +231,7 @@ def test_delta_sync_topology_gates_reject_colocate_bc_and_fully_async_c():
                     "mode": mode,
                     "timeout": 10.0,
                     "dense_fallback_byte_ratio": 0.8,
+                    "index_encoding": True,
                 }
             },
         }

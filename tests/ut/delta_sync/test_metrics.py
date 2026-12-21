@@ -24,7 +24,7 @@ def _report(**overrides):
         target_version=3,
         mode="C",
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         train_success=True,
         success=True,
     )

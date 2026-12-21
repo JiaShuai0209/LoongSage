@@ -17,7 +17,7 @@ from coda.delta_sync.contribution import (
     split_local_contiguous_box,
 )
 from coda.delta_sync.plan import Plan
-from coda.delta_sync.types import TensorEncoding
+from coda.delta_sync.types import TensorEncoding, is_delta
 
 DEFAULT_WINDOW_BYTES = 64 * 1024 * 1024
 DEFAULT_TILE_BITS = 1 << 15
@@ -105,7 +105,7 @@ class WindowPlan:
             spec.tensor_id
             for spec in self.table.tensors
             if spec.countable
-            and self.plan.encoding_for(spec.tensor_id) is TensorEncoding.DELTA
+            and is_delta(self.plan.encoding_for(spec.tensor_id))
         ]
 
     def _generate(self) -> Iterator[Window]:
@@ -213,7 +213,7 @@ def plan_tensor_windows(
     if len(plan.encodings) != table.tensor_count:
         raise ValueError("plan tensor count does not match table")
     spec = table.tensor(tensor_id)
-    if not spec.countable or plan.encoding_for(tensor_id) is not TensorEncoding.DELTA:
+    if not spec.countable or not is_delta(plan.encoding_for(tensor_id)):
         raise ValueError(
             f"tensor {tensor_id} is not a countable DELTA output in this plan"
         )

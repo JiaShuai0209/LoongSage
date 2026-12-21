@@ -514,3 +514,138 @@ def select_changed_into(
         dest_bytes,
         tile_bits=tile_bits,
     )
+
+
+# ---------------------------------------------------------------------------
+# IDX: compact bitmap positions into an int32/int64 index list
+# ---------------------------------------------------------------------------
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _bitmap_to_indices_kernel(
+        bitmap_ptr,
+        offsets_ptr,
+        dest_ptr,
+        bit_length,
+        value_count,
+        WIDTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        valid = offs < bit_length
+        safe = tl.where(valid, offs, 0)
+        raw = tl.load(bitmap_ptr + (safe >> 3), mask=valid, other=0)
+        changed = valid & (((raw.to(tl.int32) >> ((safe & 7).to(tl.int32))) & 1) != 0)
+        prefix = tl.cumsum(changed.to(tl.int32), axis=0) - 1
+        base = tl.load(offsets_ptr + pid)
+        dest_index = base.to(tl.int64) + prefix.to(tl.int64)
+        keep = changed & (dest_index < value_count)
+        dest_index = tl.where(keep, dest_index, 0)
+        idx_val = safe.to(tl.int64)
+        for byte_index in tl.static_range(WIDTH):
+            byte_val = ((idx_val >> (8 * byte_index)) & 0xFF).to(tl.uint8)
+            tl.store(
+                dest_ptr + dest_index * WIDTH + byte_index,
+                byte_val,
+                mask=keep,
+            )
+
+
+def bitmap_to_indices_reference(
+    packed_bitmap: torch.Tensor,
+    bit_length: int,
+    value_count: int,
+    out_bytes: torch.Tensor,
+    width: int,
+    *,
+    tile_bits: int = 1 << 20,
+) -> None:
+    """Pure-PyTorch reference: write changed element indices into ``out_bytes``."""
+    if width not in (4, 8):
+        raise ValueError(f"unsupported index width {width}")
+    if tile_bits <= 0:
+        raise ValueError("tile_bits must be positive")
+    if value_count < 0:
+        raise ValueError("value_count must be non-negative")
+    if out_bytes.dtype is not torch.uint8 or out_bytes.numel() < value_count * width:
+        raise ValueError("out_bytes slice is too small for value_count indices")
+    if bit_length == 0 or value_count == 0:
+        return
+    if width == 4 and bit_length > 2**31 - 1:
+        raise ValueError("int32 index list cannot cover bit_length > 2^31-1")
+    dtype = torch.int32 if width == 4 else torch.int64
+    byte_offsets = torch.arange(width, dtype=torch.int64, device=out_bytes.device)
+    ranges = []
+    position = 0
+    while position < bit_length:
+        chunk = min(tile_bits, bit_length - position)
+        ranges.append((position, chunk))
+        position += chunk
+    counts = torch.stack(
+        [
+            bitmap.popcount_device(bitmap.extract_bits(packed_bitmap, pos, chunk), chunk)
+            for pos, chunk in ranges
+        ]
+    )
+    offsets = torch.cumsum(counts, dim=0) - counts
+    for (position, chunk), offset in zip(ranges, offsets):
+        tile = bitmap.extract_bits(packed_bitmap, position, chunk)
+        changed = bitmap.unpack_bools(tile, chunk)
+        if bool(changed.any()):
+            local = torch.nonzero(changed, as_tuple=False).squeeze(1)
+            rank = (torch.cumsum(changed.to(torch.int64), dim=0) - 1)[local]
+            rank = offset + rank
+            keep = rank < value_count
+            local = local[keep]
+            rank = rank[keep]
+            values = (local + position).to(dtype).contiguous().view(torch.uint8)
+            dest_idx = (
+                rank[:, None] * width + byte_offsets[None, :]
+            ).reshape(-1)
+            out_bytes.index_copy_(0, dest_idx, values.reshape(-1))
+
+
+def bitmap_to_indices_into(
+    packed_bitmap: torch.Tensor,
+    bit_length: int,
+    value_count: int,
+    out_bytes: torch.Tensor,
+    width: int,
+    *,
+    tile_bits: int = 1 << 20,
+) -> None:
+    """Write changed element indices into a byte view (Triton on CUDA)."""
+    if width not in (4, 8):
+        raise ValueError(f"unsupported index width {width}")
+    if out_bytes.dtype is not torch.uint8 or out_bytes.numel() < value_count * width:
+        raise ValueError("out_bytes slice is too small for value_count indices")
+    if bit_length == 0 or value_count == 0:
+        return
+    if (
+        _TRITON_AVAILABLE
+        and _can_use_triton(packed_bitmap, out_bytes)
+        and packed_bitmap.is_contiguous()
+        and out_bytes.is_contiguous()
+    ):
+        block = _SELECT_BLOCK
+        num_blocks = (bit_length + block - 1) // block
+        counts = torch.empty(num_blocks, dtype=torch.int32, device=packed_bitmap.device)
+        _bitmap_block_counts_kernel[(num_blocks,)](
+            packed_bitmap, int(bit_length), counts, BLOCK=block
+        )
+        offsets = torch.cumsum(counts.to(torch.int64), dim=0) - counts.to(torch.int64)
+        _bitmap_to_indices_kernel[(num_blocks,)](
+            packed_bitmap,
+            offsets,
+            out_bytes,
+            int(bit_length),
+            int(value_count),
+            WIDTH=width,
+            BLOCK=block,
+        )
+        return
+    bitmap_to_indices_reference(
+        packed_bitmap, bit_length, value_count, out_bytes, width, tile_bits=tile_bits
+    )

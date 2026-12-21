@@ -197,7 +197,7 @@ def _round_control(sync_mode, manifest, plan=None, *, table_epoch, attempt_id, b
     entries = list(manifest)
     return RoundControl(
         sync_mode=sync_mode,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=table_epoch,
         attempt_id=attempt_id,
@@ -364,7 +364,7 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
             master_addr="127.0.0.1",
             world_size=3,
             train_world_size=2,
-            protocol_version=2,
+            protocol_version=3,
             delta_enabled=True,
             mode=TransferMode.C,
             table_epoch=TABLE_EPOCH,
@@ -388,7 +388,7 @@ def _receiver_worker(rank: int, dist_file: str, channel_port: int, done_event, q
                 master_addr="127.0.0.1",
                 world_size=3,
                 train_world_size=2,
-                protocol_version=2,
+                protocol_version=3,
                 delta_enabled=True,
                 mode=TransferMode.C,
                 table_epoch=TABLE_EPOCH,

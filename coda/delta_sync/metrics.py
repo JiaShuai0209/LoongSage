@@ -12,7 +12,7 @@ from typing import Optional, Sequence
 
 from coda.delta_sync.reports import EngineUpdateResult, WeightSyncReport
 from coda.delta_sync.types import FullSendReason
-from coda.transfer_mesh.protocol import SyncMode
+from coda.transfer_mesh.protocol import SyncMode, TransferMode
 
 
 def merge_weight_sync_metrics(
@@ -79,6 +79,9 @@ def merge_weight_sync_metrics(
     metrics["delta/payload_bytes"] = float(source.payload_bytes_sent)
     metrics["delta/full_bytes"] = float(source.full_bytes_sent)
     metrics["delta/delta_bytes"] = float(source.delta_bytes_sent)
+    if source.mode is TransferMode.C:
+        metrics["delta/index_tensors"] = float(source.delta_index_tensors)
+        metrics["delta/index_bytes"] = float(source.delta_index_bytes)
     metrics["delta/metadata_bytes"] = float(source.metadata_bytes)
     metrics["delta/control_bytes"] = float(source.control_bytes)
     metrics["delta/frames"] = float(source.frames)

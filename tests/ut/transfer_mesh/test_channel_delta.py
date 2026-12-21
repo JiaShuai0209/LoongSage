@@ -79,7 +79,7 @@ def _sender_worker(port, queue, scenario, done_event):
         digest = manifest_digest(manifest)
         control = RoundControl(
             sync_mode=SyncMode.DELTA,
-            protocol_version=2,
+            protocol_version=3,
             table_epoch=5,
             attempt_id=2,
             base_version=7,
@@ -369,7 +369,7 @@ def test_iter_frames_rejects_stale_attempt_and_old_delta_protocol():
         is_end=True,
         tensor_specs=[],
         payload_numel=0,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         attempt_id=7,
         table_epoch=3,
@@ -483,7 +483,7 @@ def test_channel_round_lifecycle_clears_context_and_rejects_dirty_reuse():
     digest = manifest_digest(entries)
     control = RoundControl(
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=1,
         attempt_id=7,
@@ -544,7 +544,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
         ch.broadcast_round_control(
             RoundControl(
                 sync_mode=SyncMode.FULL,
-                protocol_version=2,
+                protocol_version=3,
                 manifest=[entry],
                 manifest_digest="",
             )
@@ -553,7 +553,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
         ch.broadcast_round_control(
             RoundControl(
                 sync_mode=SyncMode.FULL,
-                protocol_version=2,
+                protocol_version=3,
                 manifest=[entry],
                 manifest_digest="bad",
             )
@@ -566,7 +566,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
         ch.broadcast_round_control(
             RoundControl(
                 sync_mode=SyncMode.FULL,
-                protocol_version=2,
+                protocol_version=3,
                 manifest=permuted,
                 manifest_digest=manifest_digest(permuted),
             )
@@ -579,7 +579,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
         ch.broadcast_round_control(
             RoundControl(
                 sync_mode=SyncMode.FULL,
-                protocol_version=2,
+                protocol_version=3,
                 manifest=duplicate,
                 manifest_digest=manifest_digest(duplicate),
             )
@@ -588,7 +588,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
     with pytest.raises(ProtocolError):
         RoundControl(
             sync_mode=SyncMode.DELTA,
-            protocol_version=2,
+            protocol_version=3,
             delta_enabled=True,
             manifest_digest=digest,
             plan=bytes([1]),
@@ -597,7 +597,7 @@ def test_round_control_validation_full_digest_manifest_and_delta_plan():
     with pytest.raises(ProtocolError):
         RoundControl(
             sync_mode=SyncMode.DELTA,
-            protocol_version=2,
+            protocol_version=3,
             delta_enabled=True,
             manifest_digest=digest,
             plan=bytes([9]),
@@ -635,7 +635,7 @@ def _manual_receiver_control():
     entries = [ManifestEntry(0, "w", (4,), "torch.float32")]
     return RoundControl(
         sync_mode=SyncMode.DELTA,
-        protocol_version=2,
+        protocol_version=3,
         delta_enabled=True,
         table_epoch=5,
         attempt_id=4,
@@ -663,7 +663,7 @@ def test_iter_frames_rejects_frame_identity_seq_and_missing_end():
             is_end=True,
             tensor_specs=[],
             payload_numel=0,
-            protocol_version=2,
+            protocol_version=3,
             sync_mode=SyncMode.DELTA,
             table_epoch=5,
             attempt_id=4,
@@ -679,7 +679,7 @@ def test_iter_frames_rejects_frame_identity_seq_and_missing_end():
         )
 
     with pytest.raises(ProtocolError, match="protocol_version"):
-        list(make_channel([frame(protocol_version=3)]).iter_frames())
+        list(make_channel([frame(protocol_version=4)]).iter_frames())
     with pytest.raises(ProtocolError, match="base_version"):
         list(make_channel([frame(base_version=99)]).iter_frames())
     with pytest.raises(ProtocolError, match="target_version"):
@@ -708,7 +708,7 @@ def test_iter_frames_aborted_frame_marks_channel_dirty():
         is_end=True,
         tensor_specs=[],
         payload_numel=0,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         table_epoch=5,
         attempt_id=4,
@@ -751,7 +751,7 @@ def test_iter_frames_without_manifest_rejects_short_bit_length_spec():
         is_end=True,
         tensor_specs=[spec],
         payload_numel=5,
-        protocol_version=2,
+        protocol_version=3,
         sync_mode=SyncMode.DELTA,
         table_epoch=5,
         attempt_id=4,

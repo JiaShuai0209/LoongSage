@@ -306,7 +306,7 @@ def _training_worker(rank: int, dist_file: str, channel_port: int, done_event, q
         )
         control = RoundControl(
             sync_mode=SyncMode.DELTA,
-            protocol_version=2,
+            protocol_version=3,
             table_epoch=TABLE_EPOCH,
             attempt_id=ATTEMPT_ID,
             base_version=0,
