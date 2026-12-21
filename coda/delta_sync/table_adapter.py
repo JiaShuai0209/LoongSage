@@ -159,7 +159,11 @@ class ModelGeometry:
             )
         )
         output_gate = bool(
-            _attr(config, "attention_output_gate", False)
+            _first_not_none(
+                _attr(config, "attention_output_gate", None),
+                _attr(config, "attn_output_gate", None),
+                False,
+            )
         )
         cfg_dtype = _attr(config, "torch_dtype", None) or _attr(config, "dtype", None)
         if isinstance(cfg_dtype, torch.dtype):

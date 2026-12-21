@@ -18,6 +18,7 @@ from coda.delta_sync.contribution import (
 )
 from coda.delta_sync.receiver_rules import ReceiverRules, receiver_rules_digest
 from coda.delta_sync.round_runner import build_delta_plan, build_full_plan
+from coda.delta_sync.contribution import qkv_hf_shapes
 from coda.delta_sync.table_adapter import (
     ModelGeometry,
     TaskOutputContribution,
@@ -1055,6 +1056,36 @@ def test_adapter_automapping_materialized_delegate_keeps_legacy_path():
     desc = describe_task_outputs(task, geometry, 0)[0]
     assert desc.kind == "row"
     assert mapping._detect_calls == 0
+
+
+def test_model_geometry_reads_attn_output_gate_under_text_config():
+    nested = SimpleNamespace(
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        head_dim=256,
+        hidden_size=5120,
+        vocab_size=248320,
+        attn_output_gate=True,
+        dtype=torch.bfloat16,
+    )
+    outer = SimpleNamespace(text_config=nested)
+    geometry = ModelGeometry.from_config(outer)
+    assert geometry.output_gate is True
+    q, k, v = qkv_hf_shapes(
+        num_heads=geometry.num_heads,
+        num_query_groups=geometry.num_query_groups,
+        head_size=geometry.head_size,
+        hidden_size=geometry.hidden_size,
+        output_gate=geometry.output_gate,
+    )
+    assert q == (12288, 5120)
+    assert k == (1024, 5120)
+    assert v == (1024, 5120)
+    # Explicit attention_output_gate wins; default stays False.
+    assert ModelGeometry.from_config(SimpleNamespace()).output_gate is False
+    assert ModelGeometry.from_config(
+        SimpleNamespace(attention_output_gate=True)
+    ).output_gate is True
 
 
 def test_adapter_permute_mapping_is_static_full_from_header():
