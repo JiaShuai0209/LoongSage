@@ -58,6 +58,79 @@ def test_bitmap_operations_reject_out_of_range_access(op):
         op(buf)
 
 
+def _tile_copy_reference(src, src_off, dst, dst_off, length, tile_bits=1000):
+    """Old tiled path: extract_bits + or_bits per tile."""
+    done = 0
+    while done < length:
+        chunk = min(tile_bits, length - done)
+        tile = bitmap.extract_bits(src, src_off + done, chunk)
+        bitmap.or_bits(dst, dst_off + done, tile, chunk)
+        done += chunk
+
+
+def test_copy_bits_into_matches_tiled_path_for_all_offsets_and_lengths():
+    gen = torch.Generator().manual_seed(21)
+    src_bytes = 512
+    src = torch.randint(0, 256, (src_bytes,), generator=gen, dtype=torch.uint8)
+    cases = [
+        (0, 0, 0),
+        (0, 0, 1),
+        (0, 0, 7),
+        (0, 0, 8),
+        (0, 0, 9),
+        (0, 0, 1000),
+        (3, 5, 17),
+        (7, 1, 1),
+        (1, 7, 13),
+        (6, 2, 8),
+        (2, 6, 9),
+    ]
+    for src_off in range(8):
+        for dst_off in range(8):
+            for length in (1, 7, 8, 9, 63, 64, 65, 255):
+                cases.append((src_off + 3, dst_off, length))
+    for src_off, dst_off, length in cases:
+        total = dst_off + length
+        old_dst = torch.zeros(bitmap.packed_bytes(total) + 2, dtype=torch.uint8)
+        _tile_copy_reference(src, src_off, old_dst, dst_off, length, tile_bits=17)
+        new_dst = torch.zeros_like(old_dst)
+        bitmap.copy_bits_into(src, src_off, new_dst, dst_off, length)
+        assert torch.equal(new_dst, old_dst), (src_off, dst_off, length)
+
+
+def test_copy_bits_into_adjacent_segments_share_boundary_byte():
+    gen = torch.Generator().manual_seed(22)
+    src = torch.randint(0, 256, (40,), generator=gen, dtype=torch.uint8)
+    # Three adjacent segments with different dst bit offsets so they share
+    # boundary bytes; copy order must not clobber neighboring bits.
+    segs = [(0, 3, 5), (5, 8, 6), (11, 13, 7)]
+    old_dst = torch.zeros(8, dtype=torch.uint8)
+    new_dst = torch.zeros(8, dtype=torch.uint8)
+    for src_off, dst_off, length in segs:
+        _tile_copy_reference(src, src_off, old_dst, dst_off, length, tile_bits=3)
+        bitmap.copy_bits_into(src, src_off, new_dst, dst_off, length)
+    assert torch.equal(new_dst, old_dst)
+    # Re-copying a segment is idempotent (OR semantics).
+    bitmap.copy_bits_into(src, 5, new_dst, 8, 6)
+    assert torch.equal(new_dst, old_dst)
+
+
+def test_copy_bits_into_long_segment_over_ten_million_bits():
+    gen = torch.Generator().manual_seed(23)
+    length = 10_000_003
+    src = torch.randint(
+        0, 256, (bitmap.packed_bytes(length + 11),), generator=gen, dtype=torch.uint8
+    )
+    dst = torch.zeros(bitmap.packed_bytes(length + 16) + 1, dtype=torch.uint8)
+    bitmap.copy_bits_into(src, 11, dst, 5, length)
+    expected = bitmap.extract_bits(src, 11, length)
+    assert torch.equal(bitmap.extract_bits(dst, 5, length), expected)
+    # Bits outside the copied range stay zero.
+    outside = torch.ones(dst.numel() * 8, dtype=torch.bool)
+    outside[5 : 5 + length] = False
+    assert not bool(bitmap.unpack_bools(dst, dst.numel() * 8)[outside].any())
+
+
 def test_bitmap_edges_at_exact_capacity_are_allowed():
     buf = torch.full((2,), 0xFF, dtype=torch.uint8)
     out = bitmap.extract_bits(buf, 9, 7)

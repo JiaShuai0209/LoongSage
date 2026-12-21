@@ -132,6 +132,58 @@ def test_windowed_reorder_matches_independent_layout_at_any_window_size(
         assert counts.get(tensor_id, 0) == int(reference[tensor_id].sum().item())
 
 
+def test_streaming_source_production_sink_matches_dense_reference_with_strided_boxes():
+    """TP>1 row-split boxes (strided HF layout) through the production sink."""
+    from coda.delta_sync.contribution import sharded_regions
+    from coda.delta_sync.pack import StreamingBitmapSource
+
+    rows, cols = 6, 4
+    builder = ContributionTableBuilder()
+    tid = builder.add_tensor("w", (rows, cols), torch.bfloat16)
+    # Both TP column shards live on rank 0: two strided boxes in one local bitmap.
+    for tp_rank in range(2):
+        builder.add_regions(
+            tid,
+            sharded_regions(
+                rank=0,
+                local_bit_offset=tp_rank * rows * (cols // 2),
+                hf_shape=(rows, cols),
+                shard_dim=1,
+                tp_rank=tp_rank,
+                tp_size=2,
+            ),
+        )
+    table = builder.build(local_bit_lengths={0: rows * cols})
+    plan = _delta_plan(table)
+    gen = torch.Generator().manual_seed(5)
+    rank_bitmap = _random_bitmap(rows * cols, gen)
+    # Reorder: local bits are [shard0 rows][shard1 rows]; HF layout is row-major.
+    shard0 = bitmap.unpack_bools(rank_bitmap, rows * cols)[: rows * cols // 2].reshape(rows, cols // 2)
+    shard1 = bitmap.unpack_bools(rank_bitmap, rows * cols)[rows * cols // 2 :].reshape(rows, cols // 2)
+    expected = torch.cat([shard0, shard1], dim=1).reshape(-1)
+
+    dense_sink = PackedBitmapSink(table)
+    dense_counts, _ = reorder_windows(
+        table, plan_windows(table, plan, window_bytes=3),
+        {0: rank_bitmap}, sink=dense_sink, tile_bits=8,
+    )
+    source = StreamingBitmapSource(
+        table,
+        plan,
+        rank_bitmap,
+        rank=0,
+        world_size=1,
+        reorder_rank=0,
+        window_bytes=3,
+        tile_bits=8,
+    )
+    got = source.bitmap_for(tid)
+    counts, _stats = source.finish()
+    assert torch.equal(bitmap.unpack_bools(got, rows * cols), expected)
+    assert torch.equal(got, dense_sink.packed_bitmap(tid))
+    assert counts[tid] == dense_counts[tid] == int(expected.sum().item())
+
+
 def test_plan_windows_is_lazy_and_covers_only_delta_tensors():
     table = _table_fixture()
     # Tensor 0: DELTA, tensor 1: FULL flag, tensor 2: SKIP, tensor 3: DELTA.
@@ -243,7 +295,7 @@ def test_tail_padding_bits_and_tail_byte_bits_are_trimmed():
     assert packed[tid].tolist() == [0b00011111]
 
 
-def test_modeled_peak_temporary_memory_within_three_windows():
+def test_modeled_peak_temporary_memory_bounded_by_segment_and_window():
     builder = ContributionTableBuilder()
     tid = builder.add_tensor("w", (64, 64), torch.bfloat16)
     for rank in range(2):
@@ -269,7 +321,10 @@ def test_modeled_peak_temporary_memory_within_three_windows():
         table, windows, rank_bitmaps, sink=sink, tile_bits=64
     )
     assert stats.max_window_bytes <= window_bytes
-    assert stats.modeled_peak_temp_bytes <= 3 * window_bytes
+    # CPU / pure-torch reference path bound: window buffer plus one whole-segment
+    # copy (modeled as 12x the segment bytes).  The CUDA Triton path holds no
+    # copy temporaries at all, so its real peak only includes the buffer.
+    assert stats.modeled_peak_temp_bytes <= 13 * window_bytes
     ref = torch.zeros(64, 64, dtype=torch.bool)
     for rank in range(2):
         local = bitmap.unpack_bools(rank_bitmaps[rank], 2048).reshape(32, 64)

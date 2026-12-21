@@ -10,7 +10,7 @@ from typing import Iterable, Iterator, Mapping, Optional
 import torch
 import torch.distributed as dist
 
-from coda.delta_sync import bitmap
+from coda.delta_sync import bitmap, kernels
 from coda.delta_sync.contribution import (
     ContributionTable,
     iter_local_contiguous_chunks,
@@ -314,6 +314,25 @@ class PackedBitmapSink:
         return bitmap.pack_bools(self._ensure(tensor_id))
 
 
+def _copy_segment_into(
+    src: torch.Tensor,
+    src_offset: int,
+    dst: torch.Tensor,
+    dst_offset: int,
+    bit_length: int,
+    tracker: _TempTracker,
+) -> None:
+    """Copy one whole bit segment, zero-temp on Triton and modeled on torch."""
+    if bit_length <= 0:
+        return
+    if kernels.copy_bits_into_applicable(src, dst):
+        bitmap.copy_bits_into(src, src_offset, dst, dst_offset, bit_length)
+        return
+    nbytes = bitmap.packed_bytes(bit_length)
+    with tracker.hold(12 * nbytes):
+        bitmap.copy_bits_into(src, src_offset, dst, dst_offset, bit_length)
+
+
 def _extract_window_buffer(
     blocks: tuple[WindowBox, ...],
     rank: int,
@@ -321,6 +340,7 @@ def _extract_window_buffer(
     tile_bits: int,
     tracker: _TempTracker,
 ) -> torch.Tensor:
+    del tile_bits  # API compatibility; segments are copied whole
     rank_blocks = [block for block in blocks if block.rank == rank]
     total_bits = sum(block.bit_length for block in rank_blocks)
     nbytes = bitmap.packed_bytes(total_bits)
@@ -334,37 +354,16 @@ def _extract_window_buffer(
                 f"local range [{block.local_bit_offset}, {end}) exceeds local "
                 f"bitmap capacity {local_bitmap.numel() * 8} bits"
             )
-        _copy_packed_range(
+        _copy_segment_into(
             local_bitmap,
             block.local_bit_offset,
             buffer,
             cursor,
             block.bit_length,
-            tile_bits=tile_bits,
-            tracker=tracker,
+            tracker,
         )
         cursor += block.bit_length
     return buffer
-
-
-def _copy_packed_range(
-    src: torch.Tensor,
-    src_offset: int,
-    dst: torch.Tensor,
-    dst_offset: int,
-    length: int,
-    *,
-    tile_bits: int,
-    tracker: _TempTracker,
-) -> None:
-    done = 0
-    while done < length:
-        chunk = min(tile_bits, length - done)
-        nbytes = bitmap.packed_bytes(chunk)
-        with tracker.hold(12 * nbytes):
-            tile = bitmap.extract_bits(src, src_offset + done, chunk)
-            bitmap.or_bits(dst, dst_offset + done, tile, chunk)
-        done += chunk
 
 
 class _DeviceCounts:
@@ -401,8 +400,47 @@ def _process_window_boxes(
     tile_bits: int,
     tracker: _TempTracker,
     counts: _DeviceCounts,
-) -> None:
+    scratch: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Write this rank's boxes from ``buffer`` into ``sink``.
+
+    Sinks with ``write_packed_box`` consume each box whole (one bit-copy per
+    box, no tile loop); other sinks keep the tile-split ``write_box`` path.
+    Returns the (possibly grown) reusable packed scratch buffer.
+    """
     cursor = 0
+    packed_sink = hasattr(sink, "write_packed_box")
+    if packed_sink:
+        for box in window.blocks:
+            if box.rank != rank:
+                continue
+            box_bits = box.bit_length
+            if box_bits <= 0:
+                continue
+            nbytes = bitmap.packed_bytes(box_bits)
+            if scratch is None or scratch.numel() < nbytes:
+                scratch = torch.zeros(
+                    nbytes, dtype=torch.uint8, device=buffer.device
+                )
+            packed = scratch[:nbytes]
+            packed.zero_()
+            with tracker.hold(nbytes):
+                _copy_segment_into(buffer, cursor, packed, 0, box_bits, tracker)
+                counts.add(
+                    box.tensor_id,
+                    bitmap.popcount_device(packed, box_bits),
+                )
+                sink.write_packed_box(
+                    box.tensor_id,
+                    box.hf_bit_offset,
+                    box.dims,
+                    box.hf_strides,
+                    packed,
+                    box_bits,
+                )
+            cursor += box_bits
+        return scratch
+
     for box in window.blocks:
         if box.rank != rank:
             continue
@@ -431,27 +469,18 @@ def _process_window_boxes(
                         box.tensor_id,
                         bitmap.popcount_device(packed, piece_bits),
                     )
-                    if hasattr(sink, "write_packed_box"):
-                        sink.write_packed_box(
-                            box.tensor_id,
-                            piece.hf_bit_offset,
-                            piece.dims,
-                            piece.hf_strides,
-                            packed,
-                            piece_bits,
-                        )
-                    else:
-                        values = bitmap.unpack_bools(packed, piece_bits)
-                        sink.write_box(
-                            box.tensor_id,
-                            piece.hf_bit_offset,
-                            piece.dims,
-                            piece.hf_strides,
-                            values,
-                        )
+                    values = bitmap.unpack_bools(packed, piece_bits)
+                    sink.write_box(
+                        box.tensor_id,
+                        piece.hf_bit_offset,
+                        piece.dims,
+                        piece.hf_strides,
+                        values,
+                    )
                 piece_offset += piece_bits
             done += chunk
         cursor += box_bits
+    return scratch
 
 
 def _validate_tile_bits(tile_bits: int) -> None:
@@ -481,6 +510,7 @@ def reorder_windows(
     total_payload = 0
     max_window_bytes = 0
     window_count = 0
+    scratch: Optional[torch.Tensor] = None
     for window in windows:
         window_count += 1
         payload_by_rank = window.rank_payload_bytes()
@@ -495,8 +525,15 @@ def reorder_windows(
                 window.blocks, rank, rank_bitmaps[rank], tile_bits, tracker
             )
             try:
-                _process_window_boxes(
-                    window, rank, buffer, sink, tile_bits, tracker, count_acc
+                scratch = _process_window_boxes(
+                    window,
+                    rank,
+                    buffer,
+                    sink,
+                    tile_bits,
+                    tracker,
+                    count_acc,
+                    scratch=scratch,
                 )
             finally:
                 tracker.release(buffer.numel())
@@ -577,6 +614,7 @@ class WindowReorderSession:
         self.tile_bits = tile_bits
         self.device = device
         self._tracker = _TempTracker()
+        self._scratch: Optional[torch.Tensor] = None
         self._device_counts = _DeviceCounts(device)
         self.counts: dict[int, int] = {}
         self.transfer_seconds = 0.0
@@ -667,7 +705,7 @@ class WindowReorderSession:
                     else recv_buffers[sender_rank]
                 )
                 try:
-                    _process_window_boxes(
+                    self._scratch = _process_window_boxes(
                         window,
                         sender_rank,
                         buffer,
@@ -675,6 +713,7 @@ class WindowReorderSession:
                         self.tile_bits,
                         tracker,
                         self._device_counts,
+                        scratch=self._scratch,
                     )
                 finally:
                     tracker.release(buffer.numel())

@@ -174,6 +174,50 @@ def copy_bits(
         done += chunk
 
 
+def copy_bits_into_reference(
+    src: torch.Tensor,
+    src_bit_offset: int,
+    dst: torch.Tensor,
+    dst_bit_offset: int,
+    bit_length: int,
+) -> None:
+    """Pure-PyTorch reference: OR a whole bit range from ``src`` into ``dst``.
+
+    Equivalent to one ``extract_bits`` plus one ``or_bits`` over the complete
+    range (no tiling); destination bits outside the range are preserved, and
+    ``dst`` must be zero wherever bits are copied.
+    """
+    _require_range(src, src_bit_offset, bit_length, "copy_bits_into(src)")
+    _require_range(dst, dst_bit_offset, bit_length, "copy_bits_into(dst)")
+    if bit_length == 0:
+        return
+    segment = extract_bits(src, src_bit_offset, bit_length)
+    or_bits(dst, dst_bit_offset, segment, bit_length)
+
+
+def copy_bits_into(
+    src: torch.Tensor,
+    src_bit_offset: int,
+    dst: torch.Tensor,
+    dst_bit_offset: int,
+    bit_length: int,
+) -> None:
+    """OR ``bit_length`` bits of ``src`` into ``dst`` at ``dst_bit_offset``.
+
+    One Triton kernel launch on CUDA (zero temporaries); the pure-PyTorch
+    reference path elsewhere.
+    """
+    _require_range(src, src_bit_offset, bit_length, "copy_bits_into(src)")
+    _require_range(dst, dst_bit_offset, bit_length, "copy_bits_into(dst)")
+    if bit_length == 0:
+        return
+    from coda.delta_sync import kernels
+
+    if kernels.copy_bits_into_triton(src, src_bit_offset, dst, dst_bit_offset, bit_length):
+        return
+    copy_bits_into_reference(src, src_bit_offset, dst, dst_bit_offset, bit_length)
+
+
 def or_bool_mask(
     dst: torch.Tensor,
     bit_offset: int,

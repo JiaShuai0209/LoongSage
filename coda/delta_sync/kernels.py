@@ -343,6 +343,100 @@ def scatter_box_bits(
 
 
 # ---------------------------------------------------------------------------
+# PERF-1: whole-range packed bit copy between two bitmaps
+# ---------------------------------------------------------------------------
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _copy_bits_kernel(
+        src_ptr,
+        dst_ptr,
+        src_bit_offset,
+        dst_bit_offset,
+        bit_length,
+        src_numel,
+        dst_byte_start,
+        dst_nbytes,
+        dst_shift,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        idx = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        active = idx < dst_nbytes
+        j = dst_byte_start + idx
+        base = (idx << 3) + src_bit_offset - dst_shift
+        sb = base >> 3
+        sh = (base & 7).to(tl.int32)
+        lo_ok = active & (sb >= 0) & (sb < src_numel)
+        hi_ok = active & (sb + 1 >= 0) & (sb + 1 < src_numel)
+        lo = tl.load(src_ptr + sb, mask=lo_ok, other=0).to(tl.int32)
+        hi = tl.load(src_ptr + sb + 1, mask=hi_ok, other=0).to(tl.int32)
+        val = ((lo >> sh) | ((hi << (8 - sh)) & 0xFF)) & 0xFF
+
+        lo_k = (dst_shift - (idx << 3)).to(tl.int32)
+        lo_k = tl.minimum(tl.maximum(lo_k, 0), 8)
+        hi_k = (bit_length + dst_shift - (idx << 3)).to(tl.int32)
+        hi_k = tl.minimum(tl.maximum(hi_k, 0), 8)
+        ones = tl.full((BLOCK,), 1, tl.int32)
+        mask = ((ones << hi_k) - 1) & ~((ones << lo_k) - 1) & 0xFF
+        val = val & mask
+
+        cur = tl.load(dst_ptr + j, mask=active, other=0).to(tl.int32)
+        tl.store(dst_ptr + j, (cur | val).to(tl.uint8), mask=active)
+
+
+def copy_bits_into_applicable(src: torch.Tensor, dst: torch.Tensor) -> bool:
+    """Whether :func:`copy_bits_into_triton` will run for these tensors."""
+    return (
+        _TRITON_AVAILABLE
+        and _can_use_triton(src, dst)
+        and src.dtype is torch.uint8
+        and dst.dtype is torch.uint8
+        and src.is_contiguous()
+        and dst.is_contiguous()
+    )
+
+
+def copy_bits_into_triton(
+    src: torch.Tensor,
+    src_bit_offset: int,
+    dst: torch.Tensor,
+    dst_bit_offset: int,
+    bit_length: int,
+    *,
+    block: int = 4096,
+) -> bool:
+    """OR a whole bit range from ``src`` into ``dst`` with one Triton launch.
+
+    Returns ``False`` when the Triton path does not apply (caller falls back
+    to the pure-PyTorch reference).  Each program handles ``block`` destination
+    bytes; boundary bytes shared with adjacent calls are ORed into ``dst``.
+    """
+    if bit_length <= 0:
+        return True
+    if not copy_bits_into_applicable(src, dst):
+        return False
+    dst_byte_start = dst_bit_offset // 8
+    dst_byte_end = (dst_bit_offset + bit_length - 1) // 8
+    dst_nbytes = dst_byte_end - dst_byte_start + 1
+    grid = ((dst_nbytes + block - 1) // block,)
+    _copy_bits_kernel[grid](
+        src,
+        dst,
+        int(src_bit_offset),
+        int(dst_bit_offset),
+        int(bit_length),
+        int(src.numel()),
+        int(dst_byte_start),
+        int(dst_nbytes),
+        int(dst_bit_offset % 8),
+        BLOCK=block,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
 # T2-4: compact changed values directly into a destination byte slice
 # ---------------------------------------------------------------------------
 

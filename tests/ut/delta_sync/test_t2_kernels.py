@@ -251,6 +251,48 @@ def test_gpu_triton_paths_match_reference():
     assert torch.equal(dest.cpu(), ref_dest)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_copy_bits_into_triton_matches_reference():
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(31)
+    src_cpu = torch.randint(0, 256, (600,), generator=gen, dtype=torch.uint8)
+    src = src_cpu.to(device)
+    for src_off in range(8):
+        for dst_off in range(8):
+            for length in (1, 7, 8, 9, 63, 64, 65, 999, 4097):
+                total = dst_off + length
+                nbytes = bitmap.packed_bytes(total) + 1
+                ref = torch.zeros(nbytes, dtype=torch.uint8)
+                bitmap.copy_bits_into_reference(src_cpu, src_off, ref, dst_off, length)
+                dst = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+                assert kernels.copy_bits_into_triton(src, src_off, dst, dst_off, length)
+                assert torch.equal(dst.cpu(), ref), (src_off, dst_off, length)
+
+    # Adjacent segments sharing boundary bytes, Triton vs reference.
+    segs = [(0, 3, 5), (5, 8, 6), (11, 13, 7), (18, 19, 4099)]
+    ref = torch.zeros(600, dtype=torch.uint8)
+    dst = torch.zeros(600, dtype=torch.uint8, device=device)
+    for src_off, dst_off, length in segs:
+        bitmap.copy_bits_into_reference(src_cpu, src_off, ref, dst_off, length)
+        assert kernels.copy_bits_into_triton(src, src_off, dst, dst_off, length)
+    assert torch.equal(dst.cpu(), ref)
+
+    # Long segment > 1e7 bits (crosses many 4096-byte programs).
+    length = 10_000_003
+    big_cpu = torch.randint(
+        0, 256, (bitmap.packed_bytes(length + 11),), generator=gen, dtype=torch.uint8
+    )
+    big = big_cpu.to(device)
+    dst = torch.zeros(bitmap.packed_bytes(length + 16) + 1, dtype=torch.uint8, device=device)
+    assert kernels.copy_bits_into_triton(big, 11, dst, 5, length)
+    ref = torch.zeros_like(dst.cpu())
+    bitmap.copy_bits_into_reference(big_cpu, 11, ref, 5, length)
+    assert torch.equal(dst.cpu(), ref)
+
+
 def test_channel_stats_are_per_round_diff_and_reset_after_rebuild():
     from coda.delta_sync.round_runner import (
         _channel_stats_snapshot,
