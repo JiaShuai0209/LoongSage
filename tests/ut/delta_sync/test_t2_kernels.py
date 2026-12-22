@@ -293,6 +293,177 @@ def test_gpu_copy_bits_into_triton_matches_reference():
     assert torch.equal(dst.cpu(), ref)
 
 
+_INT32_BOUNDARY = 1 << 31
+
+
+def _cuda_boundary_bitmap(bit_offset, bit_length, device):
+    end = bit_offset + bit_length
+    assert bit_offset < _INT32_BOUNDARY <= end
+    nbytes = bitmap.packed_bytes(end)
+    aligned = kernels.aligned_bitmap_bytes(end)
+    storage = torch.zeros(aligned, dtype=torch.uint8, device=device)
+    return storage, storage[:nbytes], end
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_compare_or_bitmap_across_int32_boundary():
+    device = torch.device("cuda")
+    bit_offset = _INT32_BOUNDARY - 1_000_000
+    numel = 4_000_000
+    storage, bm, end = _cuda_boundary_bitmap(bit_offset, numel, device)
+    old = torch.arange(numel, dtype=torch.int16, device=device)
+    new = old.clone()
+    changed = torch.tensor(
+        [0, 999_999, 1_000_000, 1_000_001, 3_999_999], device=device
+    )
+    new[changed] = -1
+    kernels.compare_or_bitmap(
+        old, new, bm, bit_offset, bitmap_storage=storage
+    )
+    assert bitmap.popcount_range(bm, bit_offset, numel) == 5
+    assert bitmap.popcount_range(bm, 0, end) == 5
+    rel = bit_offset % 8
+    local_bytes = bitmap.packed_bytes(rel + numel)
+    local = torch.zeros(local_bytes, dtype=torch.uint8)
+    mask = torch.zeros(numel, dtype=torch.bool)
+    mask[changed.cpu()] = True
+    bitmap.or_bool_mask(local, rel, mask)
+    got = bm[bit_offset // 8 : bit_offset // 8 + local_bytes].cpu()
+    assert torch.equal(got, local)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_scatter_box_bits_across_int32_boundary():
+    device = torch.device("cuda")
+    rows, cols = 3, 20
+    bit_offset = _INT32_BOUNDARY - 50
+    bit_length = rows * cols
+    storage, bm, end = _cuda_boundary_bitmap(bit_offset, bit_length, device)
+    values = torch.rand(rows, cols, generator=torch.Generator().manual_seed(41)) > 0.5
+    packed = bitmap.pack_bools(values.reshape(-1))
+    kernels.scatter_box_bits(
+        bm, bit_offset, (rows, cols), (cols, 1), packed.to(device), bit_length,
+        bitmap_storage=storage,
+    )
+    ref = torch.zeros(bitmap.packed_bytes(end), dtype=torch.uint8)
+    kernels.scatter_box_bits_reference(
+        ref, bit_offset, (rows, cols), (cols, 1), packed, bit_length
+    )
+    start_byte = bit_offset // 8
+    stop_byte = bitmap.packed_bytes(end)
+    assert torch.equal(bm[start_byte:stop_byte].cpu(), ref[start_byte:stop_byte])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_copy_bits_into_across_int32_boundary():
+    device = torch.device("cuda")
+    bit_offset = _INT32_BOUNDARY - 500
+    bit_length = 4097
+    storage, dst, end = _cuda_boundary_bitmap(bit_offset, bit_length, device)
+    gen = torch.Generator().manual_seed(42)
+    src_cpu = torch.randint(0, 256, (600,), generator=gen, dtype=torch.uint8)
+    src = src_cpu.to(device)
+    assert kernels.copy_bits_into_triton(src, 3, dst, bit_offset, bit_length)
+    ref = torch.zeros(bitmap.packed_bytes(end), dtype=torch.uint8)
+    bitmap.copy_bits_into_reference(src_cpu, 3, ref, bit_offset, bit_length)
+    assert torch.equal(dst.cpu(), ref)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_bitmap_to_indices_across_int32_boundary():
+    device = torch.device("cuda")
+    bit_length = _INT32_BOUNDARY + 100
+    nbytes = bitmap.packed_bytes(bit_length)
+    packed = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+    positions = torch.tensor(
+        [0, 7, _INT32_BOUNDARY - 1, _INT32_BOUNDARY, bit_length - 1],
+        dtype=torch.int64, device=device,
+    )
+    for pos in positions.tolist():
+        packed[pos >> 3] |= (1 << (pos & 7))
+    k = positions.numel()
+    out = torch.zeros(k * 8, dtype=torch.uint8, device=device)
+    kernels.bitmap_to_indices_into(packed, bit_length, k, out, 8)
+    got = out.cpu().view(torch.int64).tolist()
+    assert got == positions.tolist()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_kernels_accept_unit_scalars():
+    """Triton specializes int args equal to 1 as constexpr; kernels must work."""
+    device = torch.device("cuda")
+    one = 1
+    # compare_or_bitmap with numel=1 and bit_offset=1
+    for bit_offset in (0, 1, 7, _INT32_BOUNDARY - 1):
+        storage, bm, end = _cuda_unit_bitmap(bit_offset, 1, device)
+        old = torch.tensor([3], dtype=torch.int16, device=device)
+        new = torch.tensor([4], dtype=torch.int16, device=device)
+        kernels.compare_or_bitmap(old, new, bm, bit_offset, bitmap_storage=storage)
+        assert bitmap.popcount_range(bm, bit_offset, 1) == 1
+    # scatter_box_bits with bit_length=1
+    for bit_offset in (0, 1, _INT32_BOUNDARY - 1):
+        storage, bm, end = _cuda_unit_bitmap(bit_offset, 1, device)
+        packed = bitmap.pack_bools(torch.tensor([True])).to(device)
+        kernels.scatter_box_bits(
+            bm, bit_offset, (1,), (1,), packed, 1, bitmap_storage=storage
+        )
+        assert bitmap.popcount_range(bm, bit_offset, 1) == 1
+    # copy_bits_into with bit_length=1 at offsets 0/1 and across 2^31
+    for src_off, dst_off in ((0, 0), (1, 0), (0, 1), (1, 1), (_INT32_BOUNDARY - 1, 0), (0, _INT32_BOUNDARY - 1)):
+        src = torch.full((max(2, (src_off + 1 + 7) // 8),), 0xAB, dtype=torch.uint8, device=device)
+        storage, dst, end = _cuda_unit_bitmap(dst_off, 1, device)
+        assert kernels.copy_bits_into_triton(src, src_off, dst, dst_off, 1)
+        ref = torch.zeros(bitmap.packed_bytes(dst_off + 1), dtype=torch.uint8)
+        bitmap.copy_bits_into_reference(src.cpu(), src_off, ref, dst_off, 1)
+        assert torch.equal(dst.cpu(), ref)
+    # select_changed_into with value_count=1, bit_length=1 and across 2^31
+    for bit_length, positions in ((1, [0]), (64, [5]), (_INT32_BOUNDARY, [0, _INT32_BOUNDARY - 1])):
+        packed_cpu = torch.zeros(bitmap.packed_bytes(bit_length), dtype=torch.uint8)
+        for pos in positions:
+            packed_cpu[pos >> 3] |= 1 << (pos & 7)
+        k = len(positions)
+        tensor = torch.zeros(bit_length, dtype=torch.int16, device=device)
+        dest = torch.zeros(k * 2, dtype=torch.uint8, device=device)
+        kernels.select_changed_into(tensor, packed_cpu.to(device), bit_length, k, dest)
+        ref = torch.zeros(k * 2, dtype=torch.uint8)
+        kernels.select_changed_into_reference(tensor.cpu(), packed_cpu, bit_length, k, ref)
+        assert torch.equal(dest.cpu(), ref)
+    # bitmap_to_indices_into with value_count=1 (width 4 and 8) and across 2^31
+    for width in (4, 8):
+        for bit_length, positions in ((1, [0]), (64, [7]), (_INT32_BOUNDARY, [_INT32_BOUNDARY - 1])):
+            packed_cpu = torch.zeros(bitmap.packed_bytes(bit_length), dtype=torch.uint8)
+            for pos in positions:
+                packed_cpu[pos >> 3] |= 1 << (pos & 7)
+            k = len(positions)
+            out = torch.zeros(k * width, dtype=torch.uint8, device=device)
+            kernels.bitmap_to_indices_into(packed_cpu.to(device), bit_length, k, out, width)
+            dt = torch.int32 if width == 4 else torch.int64
+            assert out.cpu().view(dt).tolist() == positions
+
+
+def _cuda_unit_bitmap(bit_offset, bit_length, device):
+    end = bit_offset + bit_length
+    nbytes = bitmap.packed_bytes(end)
+    aligned = kernels.aligned_bitmap_bytes(end)
+    storage = torch.zeros(aligned, dtype=torch.uint8, device=device)
+    return storage, storage[:nbytes], end
+
+
 def test_channel_stats_are_per_round_diff_and_reset_after_rebuild():
     from coda.delta_sync.round_runner import (
         _channel_stats_snapshot,

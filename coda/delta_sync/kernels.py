@@ -66,6 +66,8 @@ if _TRITON_AVAILABLE:
         BLOCK_WORDS: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        numel = tl.cast(numel, tl.int64)
+        bit_offset = tl.cast(bit_offset, tl.int64)
         first_word = bit_offset // 32
         last_word = (bit_offset + numel - 1) // 32
         words = first_word + pid * BLOCK_WORDS + tl.arange(0, BLOCK_WORDS)
@@ -183,6 +185,8 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        hf_offset = tl.cast(hf_offset, tl.int64)
+        total_bits = tl.cast(total_bits, tl.int64)
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         in_range = offs < total_bits
         safe_offs = tl.where(in_range, offs, 0)
@@ -362,6 +366,12 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        src_bit_offset = tl.cast(src_bit_offset, tl.int64)
+        dst_bit_offset = tl.cast(dst_bit_offset, tl.int64)
+        bit_length = tl.cast(bit_length, tl.int64)
+        src_numel = tl.cast(src_numel, tl.int64)
+        dst_byte_start = tl.cast(dst_byte_start, tl.int64)
+        dst_nbytes = tl.cast(dst_nbytes, tl.int64)
         idx = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         active = idx < dst_nbytes
         j = dst_byte_start + idx
@@ -450,6 +460,7 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        bit_length = tl.cast(bit_length, tl.int64)
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         valid = offs < bit_length
         safe = tl.where(valid, offs, 0)
@@ -469,6 +480,8 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        bit_length = tl.cast(bit_length, tl.int64)
+        value_count = tl.cast(value_count, tl.int64)
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         valid = offs < bit_length
         safe = tl.where(valid, offs, 0)
@@ -627,6 +640,8 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        bit_length = tl.cast(bit_length, tl.int64)
+        value_count = tl.cast(value_count, tl.int64)
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         valid = offs < bit_length
         safe = tl.where(valid, offs, 0)
