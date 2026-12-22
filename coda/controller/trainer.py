@@ -4,6 +4,7 @@ import threading
 import ray
 import hydra
 import os
+import pickle
 import logging
 import signal
 import sys
@@ -349,6 +350,24 @@ class Trainer:
         logger.info("[channel_meta] ChannelMeta: %s", meta)
         return meta
 
+    def _max_report_pickle_kb(self, items) -> float:
+        """Max pickle size (KB) of returned report values; -1 if unpicklable."""
+        max_kb = 0.0
+        for item in items:
+            value = getattr(item, "value", None)
+            if value is None:
+                continue
+            try:
+                max_kb = max(max_kb, len(pickle.dumps(value)) / 1024.0)
+            except Exception:
+                if not getattr(self, "_weight_sync_pickle_warned", False):
+                    self._weight_sync_pickle_warned = True
+                    logger.warning(
+                        "[ws_timing] report pickle size unavailable; recording -1"
+                    )
+                return -1.0
+        return max_kb
+
     def _update_merged_receiver_rules(self, train_values) -> None:
         rules_list = []
         for value in train_values:
@@ -371,11 +390,14 @@ class Trainer:
             raise RuntimeError("weight sync state is not initialized")
         total_start = time.perf_counter()
         recovery_seconds = 0.0
+        t_recover = time.perf_counter()
         if self.config.rollout.use_fault_tolerance:
             logger.info("[channel_meta] recovering faulty engines ...")
             t0 = time.perf_counter()
             self.rollout_manager.recover_faulty_engines()
             recovery_seconds += time.perf_counter() - t0
+        recover_s = time.perf_counter() - t_recover
+        t_begin = time.perf_counter()
         new_engines = self.rollout_manager.num_new_engines > 0
         plan = state.begin_round(
             target_version=target_version,
@@ -383,22 +405,31 @@ class Trainer:
             receiver_rules=self._merged_receiver_rules,
             rollout_targets=self.rollout_manager.rollout_engine_targets(),
         )
+        begin_round_s = time.perf_counter() - t_begin
         t0 = time.perf_counter()
         meta = self._build_channel_meta_for_plan(plan)
+        build_meta_s = time.perf_counter() - t0
         if plan.recreate:
-            recovery_seconds += time.perf_counter() - t0
+            recovery_seconds += build_meta_s
+        dispatch_wall = time.time()
+        t_dispatch = time.perf_counter()
         train_refs = self.train_manager.async_update_weights(meta)
         rollout_refs = self.rollout_manager.async_update_weights(
             meta, weight_version=plan.target_version
         )
+        dispatch_s = time.perf_counter() - t_dispatch
+        t_collect = time.perf_counter()
         results, timed_out = collect_with_timeout(
             [("train", train_refs), ("rollout", rollout_refs)],
             wait_fn=self._ray_wait,
             get_fn=ray.get,
             timeout_seconds=state.settings.timeout_seconds,
         )
+        collect_update_s = time.perf_counter() - t_collect
+        collect_wall = time.time()
         train_items = results.get("train", [])
         rollout_items = results.get("rollout", [])
+        t_eval = time.perf_counter()
         outcome = state.evaluate_round(
             plan,
             train_results=train_items,
@@ -407,8 +438,10 @@ class Trainer:
         )
         if not outcome.success:
             state.fail_round(plan, outcome)
+        evaluate_s = time.perf_counter() - t_eval
         train_values = [item.value for item in train_items if item.value is not None]
         rollout_values = [item.value for item in rollout_items if item.value is not None]
+        t_commit = time.perf_counter()
         commit_refs = self.train_manager.async_commit_weight_version(
             plan.target_version, plan.attempt_id
         )
@@ -425,12 +458,16 @@ class Trainer:
                 plan.attempt_id,
             )
         state.commit_round(plan, commit_results.get("commit", []))
+        commit_s = time.perf_counter() - t_commit
         self._last_weight_sync_train_values = train_values
         self._last_weight_sync_rollout_values = rollout_values
+        t_rules = time.perf_counter()
         self._update_merged_receiver_rules(train_values)
+        rules_s = time.perf_counter() - t_rules
         total_seconds = time.perf_counter() - total_start
         steady_seconds = max(total_seconds - recovery_seconds, 0.0)
         track_step = step if step is not None else plan.round_number
+        t_merge = time.perf_counter()
         sync_metrics = merge_weight_sync_metrics(
             train_values,
             rollout_values,
@@ -438,6 +475,44 @@ class Trainer:
         )
         sync_metrics["timing/update_weights"] = round(steady_seconds, 4)
         track(sync_metrics, track_step)
+        merge_track_s = time.perf_counter() - t_merge
+        report_kb = self._max_report_pickle_kb(train_items)
+        rollout_report_kb = self._max_report_pickle_kb(rollout_items)
+        total_end = time.perf_counter()
+        logged_total = total_end - total_start
+        measured = (
+            recover_s
+            + begin_round_s
+            + build_meta_s
+            + dispatch_s
+            + collect_update_s
+            + evaluate_s
+            + commit_s
+            + rules_s
+            + merge_track_s
+        )
+        logger.info(
+            "[ws_timing] controller target=%s total=%.4f recover=%.4f begin_round=%.4f "
+            "build_meta=%.4f dispatch=%.4f collect_update=%.4f evaluate=%.4f "
+            "commit=%.4f rules=%.4f merge_track=%.4f other=%.4f "
+            "report_kb=%.3f rollout_report_kb=%.3f t_start_wall=%.3f t_end_wall=%.3f",
+            plan.target_version,
+            logged_total,
+            recover_s,
+            begin_round_s,
+            build_meta_s,
+            dispatch_s,
+            collect_update_s,
+            evaluate_s,
+            commit_s,
+            rules_s,
+            merge_track_s,
+            max(logged_total - measured, 0.0),
+            report_kb,
+            rollout_report_kb,
+            dispatch_wall,
+            collect_wall,
+        )
         logger.info(
             "[step %s] weight sync target=%s update_weights=%.4fs %s",
             track_step,

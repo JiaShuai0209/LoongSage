@@ -8,6 +8,7 @@ sync to the rollout engines.
 
 import logging
 from typing import override
+import time
 
 import torch
 
@@ -724,6 +725,48 @@ class MegatronActorWorker(MegatronTrainWorker):
         return policies
 
 
+    def _log_ws_timing(
+        self,
+        ws_start: float,
+        ws_wall_start: float,
+        channel_meta: ChannelMeta,
+        onload_s: float,
+        create_channel_s: float,
+        ensure_table_s: float,
+        plan_s: float,
+        control_s: float,
+        run_round_s: float,
+        finish_s: float,
+    ) -> None:
+        total_s = time.perf_counter() - ws_start
+        measured = (
+            onload_s
+            + create_channel_s
+            + ensure_table_s
+            + plan_s
+            + control_s
+            + run_round_s
+            + finish_s
+        )
+        logger.info(
+            "[ws_timing] actor rank=%s target=%s total=%.4f onload=%.4f "
+            "create_channel=%.4f ensure_table=%.4f plan=%.4f control=%.4f "
+            "run_round=%.4f finish=%.4f other=%.4f t_start_wall=%.3f t_end_wall=%.3f",
+            self.rank,
+            getattr(channel_meta, "target_version", 0),
+            total_s,
+            onload_s,
+            create_channel_s,
+            ensure_table_s,
+            plan_s,
+            control_s,
+            run_round_s,
+            finish_s,
+            max(total_s - measured, 0.0),
+            ws_wall_start,
+            time.time(),
+        )
+
     @torch.no_grad()
     def update_weights(self, channel_meta: ChannelMeta) -> WeightSyncReport:
         """Export the current weights as HF tensors and send them over ``channel_meta``.
@@ -731,10 +774,14 @@ class MegatronActorWorker(MegatronTrainWorker):
         Mode A keeps the legacy path and frame stream; mode C runs the delta
         protocol (decision -> streaming reorder -> packer).
         """
+        ws_start = time.perf_counter()
+        ws_wall_start = time.time()
+        onload_start = time.perf_counter()
         if self.params_offloaded:
             self._onload_model(move_params=True, move_grads=False)
             self.params_offloaded = False
             clear_memory()
+        onload_s = time.perf_counter() - onload_start
         print_memory("before send huggingface weights")
         mode = channel_meta.mode
         report = WeightSyncReport(
@@ -749,9 +796,12 @@ class MegatronActorWorker(MegatronTrainWorker):
             group_epoch=channel_meta.group_epoch,
         )
         try:
+            create_start = time.perf_counter()
             send_channel = create_sender_channel(channel_meta)
+            create_channel_s = time.perf_counter() - create_start
             is_source = send_channel.rank == send_channel.src_rank
             if mode is TransferMode.A:
+                run_start = time.perf_counter()
                 report, names = run_legacy_full_round(
                     self._export_hf_weights_for_delta,
                     send_channel,
@@ -759,18 +809,33 @@ class MegatronActorWorker(MegatronTrainWorker):
                     is_broadcast_source=is_source,
                     full_send_reason=self._delta_fallback_reason,
                 )
+                run_round_s = time.perf_counter() - run_start
                 report.rank = self.rank
                 if report.success:
                     self._hf_export_names = names
-                return self._finish_weight_sync(report)
+                ensure_table_s = 0.0
+                plan_s = 0.0
+                control_s = 0.0
+                finish_start = time.perf_counter()
+                finished = self._finish_weight_sync(report)
+                finish_s = time.perf_counter() - finish_start
+                self._log_ws_timing(
+                    ws_start, ws_wall_start, channel_meta, onload_s,
+                    create_channel_s, ensure_table_s, plan_s, control_s,
+                    run_round_s, finish_s,
+                )
+                return finished
 
+            ensure_start = time.perf_counter()
             result, rules, rules_digest = self._ensure_delta_table(channel_meta)
+            ensure_table_s = time.perf_counter() - ensure_start
             table = result.table
             force_reason = rules_force_full_reason(
                 self._delta_rules_seen_digest,
                 rules_digest,
                 self._delta_tracker_reason,
             )
+            plan_start = time.perf_counter()
             if channel_meta.sync_mode is SyncMode.FULL:
                 plan = build_full_plan(
                     table,
@@ -790,12 +855,16 @@ class MegatronActorWorker(MegatronTrainWorker):
                     groups=result.groups,
                     force_full_reason=force_reason,
                 )
+            plan_s = time.perf_counter() - plan_start
+            control_start = time.perf_counter()
             control = build_round_control(
                 table,
                 plan,
                 channel_meta,
                 receiver_rules_digest=rules_digest,
             )
+            control_s = time.perf_counter() - control_start
+            run_start = time.perf_counter()
             report, stats, names = run_packed_round(
                 self._export_hf_weights_for_delta,
                 table,
@@ -810,6 +879,7 @@ class MegatronActorWorker(MegatronTrainWorker):
                 is_broadcast_source=is_source,
                 mapping_types=result.mapping_types,
             )
+            run_round_s = time.perf_counter() - run_start
             report.rank = self.rank
             if plan is not None:
                 plan_reasons = [r for r in plan.reasons if r is not None]
@@ -818,7 +888,15 @@ class MegatronActorWorker(MegatronTrainWorker):
             if report.success:
                 self._hf_export_names = names
                 self._delta_rules_seen_digest = rules_digest
-            return self._finish_weight_sync(report)
+            finish_start = time.perf_counter()
+            finished = self._finish_weight_sync(report)
+            finish_s = time.perf_counter() - finish_start
+            self._log_ws_timing(
+                ws_start, ws_wall_start, channel_meta, onload_s,
+                create_channel_s, ensure_table_s, plan_s, control_s,
+                run_round_s, finish_s,
+            )
+            return finished
         except Exception as exc:  # top-level boundary: turned into controller report
             logger.exception("[Rank %s] update_weights failed (mode=%s)", self.rank, mode)
             report.train_success = False

@@ -272,6 +272,8 @@ class SglangEngine(RolloutWorker):
         Args:
             meta_dict: The ChannelMeta dict, plus the ``weight_version`` label.
         """
+        ws_start = time.perf_counter()
+        ws_wall_start = time.time()
         meta_dict = dict(meta_dict)
         weight_version = meta_dict.pop("weight_version")
         result = EngineUpdateResult(
@@ -284,6 +286,8 @@ class SglangEngine(RolloutWorker):
         if not self._cache_flushed:
             self._flush_cache()
         recv_start = time.perf_counter()
+        prep_s = recv_start - ws_start
+        t_http = time.perf_counter()
         try:
             begin_result = self._make_request(
                 "begin_weight_update", {"selector": "target"}, timeout=600.0
@@ -291,16 +295,26 @@ class SglangEngine(RolloutWorker):
         except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
             result.message = f"begin_weight_update failed: {type(exc).__name__}: {exc}"
             result.recv_apply_seconds = time.perf_counter() - recv_start
+            self._log_ws_engine_timing(
+                result, ws_start, ws_wall_start, prep_s,
+                time.perf_counter() - t_http, 0.0, 0.0, 0.0
+            )
             return result
+        begin_http_s = time.perf_counter() - t_http
         if isinstance(begin_result, dict) and not bool(begin_result.get("success", True)):
             result.message = (
                 f"begin_weight_update failed: {begin_result.get('message', '')}"
             )
             result.recv_apply_seconds = time.perf_counter() - recv_start
+            self._log_ws_engine_timing(
+                result, ws_start, ws_wall_start, prep_s, begin_http_s,
+                0.0, 0.0, 0.0
+            )
             return result
 
         update_result = None
         update_exc: Exception | None = None
+        t_http = time.perf_counter()
         try:
             update_result = self._make_request(
                 "update_weights_from_tensor",
@@ -314,11 +328,15 @@ class SglangEngine(RolloutWorker):
             )
         except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
             update_exc = exc
+        update_http_s = time.perf_counter() - t_http
 
         # end_weight_update errors propagate (never swallowed by finally).
+        t_http = time.perf_counter()
         end_result = self._make_request("end_weight_update", {}, timeout=600.0)
+        end_http_s = time.perf_counter() - t_http
         self._cache_flushed = False
         result.recv_apply_seconds = time.perf_counter() - recv_start
+        finalize_start = time.perf_counter()
 
         update_ok = (
             update_exc is None
@@ -348,7 +366,43 @@ class SglangEngine(RolloutWorker):
             )
             if part
         )
+        finalize_s = time.perf_counter() - finalize_start
+        self._log_ws_engine_timing(
+            result, ws_start, ws_wall_start, prep_s, begin_http_s,
+            update_http_s, end_http_s, finalize_s,
+        )
         return result
+
+    def _log_ws_engine_timing(
+        self,
+        result: EngineUpdateResult,
+        ws_start: float,
+        ws_wall_start: float,
+        prep_s: float,
+        begin_http_s: float,
+        update_http_s: float,
+        end_http_s: float,
+        finalize_s: float,
+    ) -> None:
+        total_s = time.perf_counter() - ws_start
+        measured = prep_s + begin_http_s + update_http_s + end_http_s + finalize_s
+        logger.info(
+            "[ws_timing] engine=%s rank_base=%s target=%s total=%.4f prep=%.4f "
+            "begin_http=%.4f update_http=%.4f end_http=%.4f finalize=%.4f other=%.4f "
+            "t_start_wall=%.3f t_end_wall=%.3f",
+            result.engine_id,
+            result.rank_base,
+            result.target_version,
+            total_s,
+            prep_s,
+            begin_http_s,
+            update_http_s,
+            end_http_s,
+            finalize_s,
+            max(total_s - measured, 0.0),
+            ws_wall_start,
+            time.time(),
+        )
 
     @override
     def release_memory_occupation(self, tags: list[str] = None):
