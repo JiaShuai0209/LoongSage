@@ -821,6 +821,163 @@ def qkv_regions(
     return tuple(q_regions), k_regions, v_regions
 
 
+def gdn_linear_separate_regions(
+    *,
+    rank: int,
+    local_bit_offset: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    num_key_heads: int,
+    num_value_heads: int,
+    hidden_size: int,
+    tp_rank: int,
+    tp_size: int,
+) -> tuple[tuple[BitRegion, ...], ...]:
+    """Regions for one TP shard of Megatron's GDN ``in_proj`` mapped to the
+    four separate HF tensors (``in_proj_qkv``, ``in_proj_z``, ``in_proj_b``,
+    ``in_proj_a``) of :class:`GDNLinearMappingSeparate`.
+
+    Local row order per TP rank mirrors ``split_gdn_linear_weights``:
+    ``[q; k; v; z; b; a]`` with ``qk_dim/tp`` rows each for q and k,
+    ``v_dim/tp`` for v and z, and ``num_value_heads/tp`` for b and a.
+    """
+    qk_dim = key_head_dim * num_key_heads
+    v_dim = value_head_dim * num_value_heads
+    qk_local = qk_dim // tp_size
+    v_local = v_dim // tp_size
+    nvh_local = num_value_heads // tp_size
+    hidden = hidden_size
+
+    def box(local_row: int, hf_row: int, rows: int) -> BitRegion:
+        return BitRegion(
+            rank=rank,
+            local_bit_offset=local_bit_offset + local_row * hidden,
+            hf_bit_offset=hf_row * hidden,
+            dims=(rows, hidden),
+            local_strides=(hidden, 1),
+            hf_strides=(hidden, 1),
+        )
+
+    qkv = (
+        box(0, tp_rank * qk_local, qk_local),
+        box(qk_local, qk_dim + tp_rank * qk_local, qk_local),
+        box(2 * qk_local, 2 * qk_dim + tp_rank * v_local, v_local),
+    )
+    z = (box(2 * qk_local + v_local, tp_rank * v_local, v_local),)
+    b = (box(2 * qk_local + 2 * v_local, tp_rank * nvh_local, nvh_local),)
+    a = (box(2 * qk_local + 2 * v_local + nvh_local, tp_rank * nvh_local, nvh_local),)
+    return qkv, z, b, a
+
+
+def gdn_linear_regions(
+    *,
+    rank: int,
+    local_bit_offset: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    num_key_heads: int,
+    num_value_heads: int,
+    hidden_size: int,
+    tp_rank: int,
+    tp_size: int,
+) -> tuple[tuple[BitRegion, ...], tuple[BitRegion, ...]]:
+    """Regions for one TP shard of Megatron's GDN ``in_proj`` mapped to the
+    head-grouped fused HF tensors (``in_proj_qkvz``, ``in_proj_ba``) of
+    :class:`GDNLinearMapping`.
+
+    Each HF tensor interleaves per key head: ``qkvz`` holds
+    ``[q_head; k_head; v_group; z_group]`` and ``ba`` holds ``[b_group; a_group]``.
+    """
+    qk_dim = key_head_dim * num_key_heads
+    v_dim = value_head_dim * num_value_heads
+    qk_local = qk_dim // tp_size
+    v_local = v_dim // tp_size
+    nvh_local = num_value_heads // tp_size
+    nqh_local = num_key_heads // tp_size
+    v_per_group = num_value_heads // num_key_heads
+    v_group_rows = v_per_group * value_head_dim
+    head_rows = 2 * key_head_dim + 2 * v_group_rows
+    hidden = hidden_size
+
+    def qkvz_box(local_row: int, within_head: int, rows: int) -> BitRegion:
+        return BitRegion(
+            rank=rank,
+            local_bit_offset=local_bit_offset + local_row * hidden,
+            hf_bit_offset=(tp_rank * nqh_local * head_rows + within_head) * hidden,
+            dims=(nqh_local, rows, hidden),
+            local_strides=(rows * hidden, hidden, 1),
+            hf_strides=(head_rows * hidden, hidden, 1),
+        )
+
+    qkvz = (
+        qkvz_box(0, 0, key_head_dim),
+        qkvz_box(qk_local, key_head_dim, key_head_dim),
+        qkvz_box(2 * qk_local, 2 * key_head_dim, v_group_rows),
+        qkvz_box(2 * qk_local + v_local, 2 * key_head_dim + v_group_rows, v_group_rows),
+    )
+
+    def ba_box(local_row: int, within_head: int) -> BitRegion:
+        return BitRegion(
+            rank=rank,
+            local_bit_offset=local_bit_offset + local_row * hidden,
+            hf_bit_offset=(
+                tp_rank * nqh_local * 2 * v_per_group + within_head
+            ) * hidden,
+            dims=(nqh_local, v_per_group, hidden),
+            local_strides=(v_per_group * hidden, hidden, 1),
+            hf_strides=(2 * v_per_group * hidden, hidden, 1),
+        )
+
+    ba = (
+        ba_box(2 * qk_local + 2 * v_local, 0),
+        ba_box(2 * qk_local + 2 * v_local + nvh_local, v_per_group),
+    )
+    return qkvz, ba
+
+
+def gdn_conv1d_regions(
+    *,
+    rank: int,
+    local_bit_offset: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    num_key_heads: int,
+    num_value_heads: int,
+    tail_shape: Sequence[int],
+    tp_rank: int,
+    tp_size: int,
+) -> tuple[BitRegion, ...]:
+    """Regions for one TP shard of the GDN conv1d weight/bias (ChunkedMapping).
+
+    Local rows are ``[q; k; v]`` for this TP rank; the HF tensor concatenates
+    each component across TP ranks before ``[q; k; v]``.
+    """
+    qk_dim = key_head_dim * num_key_heads
+    v_dim = value_head_dim * num_value_heads
+    qk_local = qk_dim // tp_size
+    v_local = v_dim // tp_size
+    tail = tuple(int(d) for d in tail_shape)
+    tail_numel = math.prod(tail) if tail else 1
+    hf_strides = _contiguous_strides((2 * qk_dim + v_dim, *tail))
+
+    def box(local_row: int, hf_row: int, rows: int) -> BitRegion:
+        dims = (rows, *tail)
+        return BitRegion(
+            rank=rank,
+            local_bit_offset=local_bit_offset + local_row * tail_numel,
+            hf_bit_offset=hf_row * tail_numel,
+            dims=dims,
+            local_strides=_contiguous_strides(dims),
+            hf_strides=hf_strides,
+        )
+
+    return (
+        box(0, tp_rank * qk_local, qk_local),
+        box(qk_local, qk_dim + tp_rank * qk_local, qk_local),
+        box(2 * qk_local, 2 * qk_dim + tp_rank * v_local, v_local),
+    )
+
+
 def gated_mlp_regions(
     *,
     rank: int,

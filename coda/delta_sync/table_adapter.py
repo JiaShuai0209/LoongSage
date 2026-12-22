@@ -21,6 +21,9 @@ from coda.delta_sync.contribution import (
     fused_expert_regions,
     fused_gated_expert_regions,
     gated_mlp_regions,
+    gdn_conv1d_regions,
+    gdn_linear_regions,
+    gdn_linear_separate_regions,
     qkv_hf_shapes,
     qkv_regions,
     replicated_regions,
@@ -190,6 +193,9 @@ _MAPPING_KINDS = {
     "FusedGatedExpertMapping": "fused_gated_expert",
     "FusedExpertMapping": "fused_expert",
     "TruncatedVocabMapping": "truncated_vocab",
+    "GDNLinearMappingSeparate": "gdn_linear_separate",
+    "GDNLinearMapping": "gdn_linear",
+    "GDNConv1dMapping": "gdn_conv1d",
 }
 
 _GROUPED_KINDS = frozenset({"fused_gated_expert", "fused_expert"})
@@ -249,6 +255,46 @@ def _mapping_rank(mapping: Any, task: Any, name: str) -> int:
             f"mapping {type(mapping).__name__} has no {name} attribute"
         )
     return int(value)
+
+
+def _gdn_config_dims(mapping: Any, task: Any) -> Optional[dict]:
+    """GDN layout dims from Bridge's Megatron TransformerConfig on this rank."""
+    module = _attr(task, "megatron_module", None)
+    get_config = _attr(mapping, "_get_config", None)
+    if module is None or not callable(get_config):
+        return None
+    try:
+        config = get_config(module)
+        hidden_size = int(_attr(config, "hidden_size", 0) or 0)
+        key_head_dim = int(_attr(config, "linear_key_head_dim", 0) or 0)
+        value_head_dim = int(_attr(config, "linear_value_head_dim", 0) or 0)
+        num_key_heads = int(_attr(config, "linear_num_key_heads", 0) or 0)
+        num_value_heads = int(_attr(config, "linear_num_value_heads", 0) or 0)
+        tp_size = _mapping_rank(mapping, task, "tp_size")
+        tp_rank = _mapping_rank(mapping, task, "tp_rank")
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if min(
+        hidden_size, key_head_dim, value_head_dim, num_key_heads, num_value_heads, tp_size
+    ) <= 0:
+        return None
+    if not (0 <= tp_rank < tp_size):
+        return None
+    if (
+        num_key_heads % tp_size
+        or num_value_heads % tp_size
+        or num_value_heads % num_key_heads
+    ):
+        return None
+    return {
+        "hidden_size": hidden_size,
+        "key_head_dim": key_head_dim,
+        "value_head_dim": value_head_dim,
+        "num_key_heads": num_key_heads,
+        "num_value_heads": num_value_heads,
+        "tp_size": tp_size,
+        "tp_rank": tp_rank,
+    }
 
 
 def _parse_expert_number(global_param_name: str) -> Optional[int]:
@@ -411,6 +457,118 @@ def describe_task_outputs(
             _attr(mapping, "megatron_param", ""),
         )
     )
+    if kind in ("gdn_linear_separate", "gdn_linear"):
+        keys = (
+            ("qkv", "z", "b", "a")
+            if kind == "gdn_linear_separate"
+            else ("qkvz", "ba")
+        )
+        dims = _gdn_config_dims(mapping, task)
+        if (
+            dims is None
+            or not isinstance(hf_param, Mapping)
+            or not all(key in hf_param for key in keys)
+        ):
+            return static_outputs(
+                task=task,
+                mapping=mapping,
+                task_index=task_index,
+                reason=FullSendReason.OWNER_UNKNOWN,
+                geometry=geometry,
+                local_shape=local_shape,
+                dtype=dtype,
+                mapping_type=mapping_type,
+            )
+        tp_size = dims["tp_size"]
+        qk_dim = dims["key_head_dim"] * dims["num_key_heads"]
+        v_dim = dims["value_head_dim"] * dims["num_value_heads"]
+        nvh = dims["num_value_heads"]
+        hidden = dims["hidden_size"]
+        local_rows = (
+            2 * (qk_dim // tp_size)
+            + 2 * (v_dim // tp_size)
+            + 2 * (nvh // tp_size)
+        )
+        if local_shape != (local_rows, hidden):
+            return static_outputs(
+                task=task,
+                mapping=mapping,
+                task_index=task_index,
+                reason=FullSendReason.OWNER_UNKNOWN,
+                geometry=geometry,
+                local_shape=local_shape,
+                dtype=dtype,
+                mapping_type=mapping_type,
+            )
+        if kind == "gdn_linear_separate":
+            shapes = (
+                (str(hf_param["qkv"]), (2 * qk_dim + v_dim, hidden)),
+                (str(hf_param["z"]), (v_dim, hidden)),
+                (str(hf_param["b"]), (nvh, hidden)),
+                (str(hf_param["a"]), (nvh, hidden)),
+            )
+        else:
+            shapes = (
+                (str(hf_param["qkvz"]), (2 * qk_dim + 2 * v_dim, hidden)),
+                (str(hf_param["ba"]), (2 * nvh, hidden)),
+            )
+        return tuple(
+            _OutputDesc(
+                task_index=task_index,
+                output_index=index,
+                hf_name=name,
+                shape=shape,
+                dtype=dtype,
+                mapping_type=mapping_type,
+                kind=kind,
+                full_send_reason=None,
+                params=dims,
+            )
+            for index, (name, shape) in enumerate(shapes)
+        )
+    if kind == "gdn_conv1d":
+        dims = _gdn_config_dims(mapping, task)
+        if dims is None or not isinstance(hf_param, str) or not local_shape:
+            return static_outputs(
+                task=task,
+                mapping=mapping,
+                task_index=task_index,
+                reason=FullSendReason.OWNER_UNKNOWN,
+                geometry=geometry,
+                local_shape=local_shape,
+                dtype=dtype,
+                mapping_type=mapping_type,
+            )
+        tp_size = dims["tp_size"]
+        qk_dim = dims["key_head_dim"] * dims["num_key_heads"]
+        v_dim = dims["value_head_dim"] * dims["num_value_heads"]
+        local_rows = 2 * (qk_dim // tp_size) + v_dim // tp_size
+        if local_shape[0] != local_rows:
+            return static_outputs(
+                task=task,
+                mapping=mapping,
+                task_index=task_index,
+                reason=FullSendReason.OWNER_UNKNOWN,
+                geometry=geometry,
+                local_shape=local_shape,
+                dtype=dtype,
+                mapping_type=mapping_type,
+            )
+        params = dict(dims)
+        params["tail"] = tuple(local_shape[1:])
+        return (
+            _OutputDesc(
+                task_index=task_index,
+                output_index=0,
+                hf_name=hf_param,
+                shape=(2 * qk_dim + v_dim, *local_shape[1:]),
+                dtype=dtype,
+                mapping_type=mapping_type,
+                kind=kind,
+                full_send_reason=None,
+                params=params,
+            ),
+        )
     if kind in ("direct", "replicated"):
         if not local_shape:
             return static_outputs(
@@ -876,6 +1034,44 @@ def _build_regions(desc: _OutputDesc, rank: int, coords: ParallelCoords) -> tupl
             is_bias=bool(params["is_bias"]),
         )
         return (q_regions, k_regions, v_regions)[desc.output_index]
+    if kind == "gdn_linear_separate":
+        qkv, z, b, a = gdn_linear_separate_regions(
+            rank=rank,
+            local_bit_offset=0,
+            key_head_dim=int(params["key_head_dim"]),
+            value_head_dim=int(params["value_head_dim"]),
+            num_key_heads=int(params["num_key_heads"]),
+            num_value_heads=int(params["num_value_heads"]),
+            hidden_size=int(params["hidden_size"]),
+            tp_rank=int(params["tp_rank"]),
+            tp_size=int(params["tp_size"]),
+        )
+        return (qkv, z, b, a)[desc.output_index]
+    if kind == "gdn_linear":
+        qkvz, ba = gdn_linear_regions(
+            rank=rank,
+            local_bit_offset=0,
+            key_head_dim=int(params["key_head_dim"]),
+            value_head_dim=int(params["value_head_dim"]),
+            num_key_heads=int(params["num_key_heads"]),
+            num_value_heads=int(params["num_value_heads"]),
+            hidden_size=int(params["hidden_size"]),
+            tp_rank=int(params["tp_rank"]),
+            tp_size=int(params["tp_size"]),
+        )
+        return (qkvz, ba)[desc.output_index]
+    if kind == "gdn_conv1d":
+        return gdn_conv1d_regions(
+            rank=rank,
+            local_bit_offset=0,
+            key_head_dim=int(params["key_head_dim"]),
+            value_head_dim=int(params["value_head_dim"]),
+            num_key_heads=int(params["num_key_heads"]),
+            num_value_heads=int(params["num_value_heads"]),
+            tail_shape=params["tail"],
+            tp_rank=int(params["tp_rank"]),
+            tp_size=int(params["tp_size"]),
+        )
     if kind == "gated_mlp":
         gate_regions, up_regions = gated_mlp_regions(
             rank=rank,

@@ -398,6 +398,7 @@ _VIEW_OPS = {
     "as_strided",
     "narrow",
     "split",
+    "split_with_sizes",
     "chunk",
 }
 _METADATA_INPLACE_OPS = {"detach_", "requires_grad_", "retain_grad"}

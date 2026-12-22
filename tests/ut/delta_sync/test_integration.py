@@ -1088,6 +1088,235 @@ def test_model_geometry_reads_attn_output_gate_under_text_config():
     ).output_gate is True
 
 
+def _gdn_config(hidden, qk_hd, v_hd, nqh, nvh):
+    return SimpleNamespace(
+        hidden_size=hidden,
+        linear_key_head_dim=qk_hd,
+        linear_value_head_dim=v_hd,
+        linear_num_key_heads=nqh,
+        linear_num_value_heads=nvh,
+    )
+
+
+def _gdn_mapping(cls_name, config, tp_rank, tp_size, hf_param):
+    cls = type(cls_name, (), {})
+    obj = cls()
+    obj.tp_rank = tp_rank
+    obj.tp_size = tp_size
+    obj.hf_param = hf_param
+    obj._get_config = lambda module: config
+    return obj
+
+
+_GDN_CASES = [
+    (2, 128, 128, 16, 48, 1),
+    (2, 128, 128, 16, 48, 2),
+    (2, 128, 128, 16, 48, 4),
+    (3, 2, 3, 4, 8, 1),
+    (3, 2, 3, 4, 8, 2),
+    (3, 2, 3, 4, 8, 4),
+]
+
+
+@pytest.mark.parametrize("hidden,qk_hd,v_hd,nqh,nvh,tp", _GDN_CASES)
+def test_adapter_gdn_linear_separate_matches_bridge_reference(
+    hidden, qk_hd, v_hd, nqh, nvh, tp
+):
+    config = _gdn_config(hidden, qk_hd, v_hd, nqh, nvh)
+    qk_dim = qk_hd * nqh
+    v_dim = v_hd * nvh
+    local_rows = 2 * (qk_dim // tp) + 2 * (v_dim // tp) + 2 * (nvh // tp)
+    gen = torch.Generator().manual_seed(110 + tp)
+    shards = [
+        torch.randint(0, 2, (local_rows, hidden), generator=gen, dtype=torch.uint8).bool()
+        for _ in range(tp)
+    ]
+    ref_qkv, ref_z, ref_b, ref_a = bridge_ref.gdn_linear_separate_export_shards(
+        config, shards
+    )
+    prefix = "model.language_model.layers.0.linear_attn."
+    hf_param = {
+        "qkv": prefix + "in_proj_qkv.weight",
+        "z": prefix + "in_proj_z.weight",
+        "b": prefix + "in_proj_b.weight",
+        "a": prefix + "in_proj_a.weight",
+    }
+    tasks, coords, bools = {}, {}, {}
+    for rank in range(tp):
+        mapping = _gdn_mapping("GDNLinearMappingSeparate", config, rank, tp, hf_param)
+        local = shards[rank].contiguous()
+        tasks[rank] = [
+            _task(
+                mapping,
+                tuple(local.shape),
+                "decoder.layers.0.self_attention.in_proj.weight",
+                megatron_module=object(),
+            )
+        ]
+        coords[rank] = ParallelCoords(tp_rank=rank, pp_rank=0)
+        bools[rank] = {0: local.reshape(-1)}
+    local_map = {}
+    result = _build_table(
+        tasks, ModelGeometry(), coords, rank_bools=bools, local_out=local_map
+    )
+    assert [spec.hf_name for spec in result.table.tensors] == [
+        hf_param["qkv"], hf_param["z"], hf_param["b"], hf_param["a"],
+    ]
+    assert result.table.tensor(0).shape == (2 * qk_dim + v_dim, hidden)
+    assert result.table.tensor(1).shape == (v_dim, hidden)
+    assert result.table.tensor(2).shape == (nvh, hidden)
+    assert result.table.tensor(3).shape == (nvh, hidden)
+    for tid, ref in enumerate((ref_qkv, ref_z, ref_b, ref_a)):
+        assert torch.equal(
+            _assemble_bools(result.table, tid, local_map), ref.reshape(-1)
+        )
+
+
+@pytest.mark.parametrize("hidden,qk_hd,v_hd,nqh,nvh,tp", _GDN_CASES)
+def test_adapter_gdn_linear_fused_matches_bridge_reference(
+    hidden, qk_hd, v_hd, nqh, nvh, tp
+):
+    config = _gdn_config(hidden, qk_hd, v_hd, nqh, nvh)
+    qk_dim = qk_hd * nqh
+    v_dim = v_hd * nvh
+    local_rows = 2 * (qk_dim // tp) + 2 * (v_dim // tp) + 2 * (nvh // tp)
+    gen = torch.Generator().manual_seed(120 + tp)
+    shards = [
+        torch.randint(0, 2, (local_rows, hidden), generator=gen, dtype=torch.uint8).bool()
+        for _ in range(tp)
+    ]
+    ref_qkvz, ref_ba = bridge_ref.gdn_linear_export_shards(config, shards)
+    prefix = "model.layers.0.linear_attn."
+    hf_param = {
+        "qkvz": prefix + "in_proj_qkvz.weight",
+        "ba": prefix + "in_proj_ba.weight",
+    }
+    tasks, coords, bools = {}, {}, {}
+    for rank in range(tp):
+        mapping = _gdn_mapping("GDNLinearMapping", config, rank, tp, hf_param)
+        local = shards[rank].contiguous()
+        tasks[rank] = [
+            _task(
+                mapping,
+                tuple(local.shape),
+                "decoder.layers.0.self_attention.in_proj.weight",
+                megatron_module=object(),
+            )
+        ]
+        coords[rank] = ParallelCoords(tp_rank=rank, pp_rank=0)
+        bools[rank] = {0: local.reshape(-1)}
+    local_map = {}
+    result = _build_table(
+        tasks, ModelGeometry(), coords, rank_bools=bools, local_out=local_map
+    )
+    assert [spec.hf_name for spec in result.table.tensors] == [
+        hf_param["qkvz"], hf_param["ba"],
+    ]
+    assert result.table.tensor(0).shape == (2 * qk_dim + 2 * v_dim, hidden)
+    assert result.table.tensor(1).shape == (2 * nvh, hidden)
+    for tid, ref in enumerate((ref_qkvz, ref_ba)):
+        assert torch.equal(
+            _assemble_bools(result.table, tid, local_map), ref.reshape(-1)
+        )
+
+
+@pytest.mark.parametrize("hidden,qk_hd,v_hd,nqh,nvh,tp", _GDN_CASES)
+def test_adapter_gdn_conv1d_matches_bridge_reference(
+    hidden, qk_hd, v_hd, nqh, nvh, tp
+):
+    config = _gdn_config(hidden, qk_hd, v_hd, nqh, nvh)
+    qk_dim = qk_hd * nqh
+    v_dim = v_hd * nvh
+    kernel = 4
+    local_rows = 2 * (qk_dim // tp) + v_dim // tp
+    gen = torch.Generator().manual_seed(130 + tp)
+    shards = [
+        torch.randint(
+            0, 2, (local_rows, 1, kernel), generator=gen, dtype=torch.uint8
+        ).bool()
+        for _ in range(tp)
+    ]
+    ref = bridge_ref.gdn_conv1d_export_shards(config, shards)
+    hf_name = "model.language_model.layers.0.linear_attn.conv1d.weight"
+    tasks, coords, bools = {}, {}, {}
+    for rank in range(tp):
+        mapping = _gdn_mapping("GDNConv1dMapping", config, rank, tp, hf_name)
+        local = shards[rank].contiguous()
+        tasks[rank] = [
+            _task(
+                mapping,
+                tuple(local.shape),
+                "decoder.layers.0.self_attention.conv1d.weight",
+                megatron_module=object(),
+            )
+        ]
+        coords[rank] = ParallelCoords(tp_rank=rank, pp_rank=0)
+        bools[rank] = {0: local.reshape(-1)}
+    local_map = {}
+    result = _build_table(
+        tasks, ModelGeometry(), coords, rank_bools=bools, local_out=local_map
+    )
+    assert [spec.hf_name for spec in result.table.tensors] == [hf_name]
+    assert result.table.tensor(0).shape == (2 * qk_dim + v_dim, 1, kernel)
+    assert torch.equal(_assemble_bools(result.table, 0, local_map), ref.reshape(-1))
+
+
+def test_adapter_gdn_without_config_stays_static_full():
+    config = _gdn_config(3, 2, 3, 4, 8)
+    prefix = "model.language_model.layers.0.linear_attn."
+    hf_param = {
+        "qkv": prefix + "in_proj_qkv.weight",
+        "z": prefix + "in_proj_z.weight",
+        "b": prefix + "in_proj_b.weight",
+        "a": prefix + "in_proj_a.weight",
+    }
+    mapping = _gdn_mapping("GDNLinearMappingSeparate", config, 0, 1, hf_param)
+    task = _task(mapping, (2 * 8 + 2 * 24 + 2 * 8, 3), "decoder.layers.0.self_attention.in_proj.weight")
+    header = _FakeHeader({name: ((3, 3), torch.float32) for name in hf_param.values()})
+    descs = describe_task_outputs(task, ModelGeometry(), 0, checkpoint_header=header)
+    assert len(descs) == 4
+    assert all(d.full_send_reason is FullSendReason.OWNER_UNKNOWN for d in descs)
+    assert all(d.shape == (3, 3) for d in descs)
+    # module present but local shape inconsistent with config -> static FULL
+    task_bad = _task(
+        mapping, (7, 3), "decoder.layers.0.self_attention.in_proj.weight",
+        megatron_module=object(),
+    )
+    descs_bad = describe_task_outputs(task_bad, ModelGeometry(), 0, checkpoint_header=header)
+    assert all(d.full_send_reason is FullSendReason.OWNER_UNKNOWN for d in descs_bad)
+
+
+def test_bridge_reference_gdn_matches_real_bridge():
+    pm = pytest.importorskip("megatron.bridge.models.conversion.param_mapping")
+    config = _gdn_config(4, 2, 3, 4, 8)
+    tp = 2
+    qk_dim = 2 * 4
+    v_dim = 3 * 8
+    local_rows = 2 * (qk_dim // tp) + 2 * (v_dim // tp) + 2 * (8 // tp)
+    gen = torch.Generator().manual_seed(140)
+    in_proj = torch.randn(tp * local_rows, 4, generator=gen)
+    qkvz_ref, ba_ref = bridge_ref.split_gdn_linear_weights(config, in_proj, tp_size=tp)
+    qkvz_real, ba_real = pm.split_gdn_linear_weights(config, in_proj, tp_size=tp)
+    assert torch.equal(qkvz_ref, qkvz_real) and torch.equal(ba_ref, ba_real)
+    sep_ref = bridge_ref._split_gdn_grouped_to_separate(config, qkvz_ref, ba_ref)
+    sep_real = pm._split_gdn_grouped_to_separate(config, qkvz_real, ba_real)
+    for a, b in zip(sep_ref, sep_real):
+        assert torch.equal(a, b)
+    merged_ref = bridge_ref.merge_gdn_linear_weights(config, qkvz_ref, ba_ref, tp_size=tp)
+    merged_real = pm.merge_gdn_linear_weights(config, qkvz_ref, ba_ref, tp_size=tp)
+    assert torch.equal(merged_ref, merged_real)
+    # GDNConv1dMapping.get_shard_idx local slices match the [q; k; v] layout
+    mapping = SimpleNamespace(tp_size=tp)
+    qk_local = qk_dim // tp
+    v_local = v_dim // tp
+    idx = pm.GDNConv1dMapping.get_shard_idx(mapping, config, local_tp=True)
+    assert [t.tolist() for t in idx] == [
+        list(range(qk_local)),
+        list(range(qk_local, 2 * qk_local)),
+        list(range(2 * qk_local, 2 * qk_local + v_local)),
+    ]
+
+
 def test_adapter_permute_mapping_is_static_full_from_header():
     geometry = ModelGeometry()
     mapping = _mapping(

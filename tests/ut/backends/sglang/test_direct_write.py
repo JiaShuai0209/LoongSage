@@ -1459,3 +1459,70 @@ def test_delta_index_rejects_out_of_range_unsorted_and_count_mismatch():
         apply_with_indices([good[1], good[0]])
     with pytest.raises((StreamError, ProtocolError)):
         apply_with_indices(good, value_count=len(good) + 1)
+
+
+class _PackedTupleSplitModel(torch.nn.Module):
+    """Mimics SGLang's packed loader: tuple split -> narrow -> copy_."""
+
+    def __init__(self, *, non_view_mul: bool = False):
+        super().__init__()
+        self.fused = torch.nn.Module()
+        self.fused.weight = torch.nn.Parameter(torch.zeros(10, 4))
+        self.non_view_mul = non_view_mul
+
+    def load_weights(self, weights):
+        for name, tensor in weights:
+            if name == "qkv.weight":
+                chunks = tensor.split([2, 2, 3], dim=0)
+                for start, chunk in zip((0, 2, 4), chunks):
+                    if self.non_view_mul:
+                        chunk = chunk * 1.0
+                    self.fused.weight.data.narrow(0, start, chunk.shape[0]).copy_(chunk)
+            elif name == "z.weight":
+                self.fused.weight.data.narrow(0, 7, 3).copy_(tensor)
+
+
+_PACKED_MANIFEST = [
+    ManifestEntry(0, "qkv.weight", (7, 4), "torch.float32"),
+    ManifestEntry(1, "z.weight", (3, 4), "torch.float32"),
+]
+
+
+def _record_packed(non_view_mul: bool = False):
+    model = _PackedTupleSplitModel(non_view_mul=non_view_mul)
+    sources = [
+        ("qkv.weight", torch.randn(7, 4, generator=torch.Generator().manual_seed(0))),
+        ("z.weight", torch.randn(3, 4, generator=torch.Generator().manual_seed(1))),
+    ]
+    rec = record_full_load(
+        model,
+        sources,
+        manifest=_PACKED_MANIFEST,
+        table_epoch=1,
+        expected_device="cpu",
+    )
+    return model, rec
+
+
+def test_recording_packed_split_with_sizes_is_direct():
+    model, rec = _record_packed()
+    assert rec.coverage_ok, rec.invalid_reasons
+    assert rec.non_direct_names == frozenset()
+    by_name = {entry.hf_name: entry.tensor_id for entry in rec.manifest}
+    qkv_targets = rec.targets_by_tensor_id[by_name["qkv.weight"]]
+    z_targets = rec.targets_by_tensor_id[by_name["z.weight"]]
+    assert len(qkv_targets) == 3
+    assert len(z_targets) == 1
+    assert len(rec.targets_by_param["fused.weight"]) == 4
+    assert torch.equal(
+        model.fused.weight[7:],
+        torch.randn(3, 4, generator=torch.Generator().manual_seed(1)),
+    )
+
+
+def test_recording_split_then_non_view_op_stays_non_direct():
+    _, rec = _record_packed(non_view_mul=True)
+    assert "qkv.weight" in rec.non_direct_names
+    assert "fused.weight" not in rec.targets_by_param
+    by_name = {entry.hf_name: entry.tensor_id for entry in rec.manifest}
+    assert rec.targets_by_tensor_id.get(by_name["qkv.weight"], ()) == ()
