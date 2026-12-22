@@ -298,7 +298,7 @@ class Trainer:
         configure_tracking(self.config)
         if _weight_sync_audit_run(self.config):
             set_run_tag("audit", "true")
-            logger.info("[weight_sync] audit run: tagging mlflow audit=true, skipping weight_sync metrics")
+            logger.info("[weight_sync] audit run: tagging mlflow audit=true, metrics still logged")
 
     def _weight_sync_settings(self) -> WeightSyncSettings:
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes

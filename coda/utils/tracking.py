@@ -53,7 +53,16 @@ def set_run_tag(key: str, value: str):
     for logger_inst in tracker.logger.values():
         setter = getattr(logger_inst, "set_tag", None)
         if callable(setter):
-            setter(key, value)
+            try:
+                setter(key, value)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to set run tag %s=%s: %s: %s",
+                    key,
+                    value,
+                    type(exc).__name__,
+                    exc,
+                )
 
 
 def track(metrics, step):
@@ -415,10 +424,19 @@ class _MlflowLoggingAdapter:
         mlflow.log_metrics(metrics=results, step=step, run_id=self.run_id)
 
     def set_tag(self, key, value):
-        """Set a tag on this MLflow run."""
-        from mlflow.tracking import MlflowClient
+        """Set a tag on this MLflow run; failures warn instead of aborting."""
+        try:
+            from mlflow.tracking import MlflowClient
 
-        MlflowClient().set_tag(self.run_id, str(key), str(value))
+            MlflowClient().set_tag(self.run_id, str(key), str(value))
+        except Exception as exc:
+            self.logger.warning(
+                "[MLflow] failed to set tag %s=%s: %s: %s",
+                key,
+                value,
+                type(exc).__name__,
+                exc,
+            )
 
 
 def time_tracker(func=None, func_name: Optional[str] = None):

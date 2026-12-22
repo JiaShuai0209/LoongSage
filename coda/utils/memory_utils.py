@@ -1,6 +1,7 @@
 """ Memory utils """
 import gc
 import logging
+import time
 
 import torch
 import torch.distributed as dist
@@ -16,6 +17,37 @@ def clear_memory():
     # Synchronize all CUDA streams to ensure pending ops complete before releasing memory
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
+
+
+def clear_memory_timed() -> dict:
+    """Same steps as :func:`clear_memory`, returning per-step timings/stats."""
+    gc_count_before = gc.get_count()
+    reserved_before = (
+        int(torch.cuda.memory_reserved()) if torch.cuda.is_available() else 0
+    )
+    start = time.perf_counter()
+    collected = gc.collect()
+    gc_seconds = time.perf_counter() - start
+    start = time.perf_counter()
+    torch.cuda.synchronize()
+    sync_seconds = time.perf_counter() - start
+    start = time.perf_counter()
+    torch.cuda.empty_cache()
+    empty_cache_seconds = time.perf_counter() - start
+    gc_count_after = gc.get_count()
+    reserved_after = (
+        int(torch.cuda.memory_reserved()) if torch.cuda.is_available() else 0
+    )
+    return {
+        "gc_seconds": gc_seconds,
+        "gc_collected": int(collected),
+        "sync_seconds": sync_seconds,
+        "empty_cache_seconds": empty_cache_seconds,
+        "gc_count_before": gc_count_before,
+        "gc_count_after": gc_count_after,
+        "reserved_before_bytes": reserved_before,
+        "reserved_after_bytes": reserved_after,
+    }
 
 
 def available_memory():

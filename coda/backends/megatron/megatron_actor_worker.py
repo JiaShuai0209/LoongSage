@@ -49,7 +49,11 @@ from coda.transfer_mesh import (
 from coda.backends.megatron.megatron_train_worker import MegatronTrainWorker
 from coda.backends.megatron.checkpoint import async_calls, load_model_weights
 from coda.utils.tensor_backuper import TensorBackuper
-from coda.utils.memory_utils import print_memory, clear_memory
+from coda.utils.memory_utils import (
+    clear_memory,
+    clear_memory_timed,
+    print_memory,
+)
 from coda.utils.checkpoint_utils import resolve_dist_ckpt_dir, get_hf_dir
 from coda.utils.types import RolloutBatch
 from coda.algorithms.advantage import compute_advantages_and_returns
@@ -434,8 +438,25 @@ class MegatronActorWorker(MegatronTrainWorker):
         if self.offloaded:
             self._offload_model(move_params=True, move_grads=False)
             self.params_offloaded = True
-        clear_memory()
+        clear_stats = clear_memory_timed()
+        print_start = time.perf_counter()
         print_memory("after send huggingface weights")
+        print_seconds = time.perf_counter() - print_start
+        logger.info(
+            "[ws_timing] clear_mem rank=%s gc=%.4f gc_collected=%d sync=%.4f "
+            "empty_cache=%.4f print_mem=%.4f gc_count_before=%s "
+            "gc_count_after=%s reserved_before_GB=%.3f reserved_after_GB=%.3f",
+            self.rank,
+            clear_stats["gc_seconds"],
+            clear_stats["gc_collected"],
+            clear_stats["sync_seconds"],
+            clear_stats["empty_cache_seconds"],
+            print_seconds,
+            tuple(clear_stats["gc_count_before"]),
+            tuple(clear_stats["gc_count_after"]),
+            clear_stats["reserved_before_bytes"] / 1_000_000_000.0,
+            clear_stats["reserved_after_bytes"] / 1_000_000_000.0,
+        )
         return report
 
     def commit_weight_version(
