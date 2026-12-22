@@ -1131,14 +1131,14 @@ def _decode_index_spec(
     return indices, values
 
 
-def _compact_changed_indices(
+def _compact_changed_indices_reference(
     packed: torch.Tensor,
     bit_length: int,
     value_count: int,
     *,
     tile_bits: int | None = None,
 ) -> torch.Tensor:
-    """Compact changed HF indices into a fixed ``value_count`` buffer on device."""
+    """Pure-PyTorch reference: compact changed HF indices tile by tile."""
     if tile_bits is None:
         tile_bits = DELTA_TILE_BITS
     if tile_bits <= 0:
@@ -1175,6 +1175,39 @@ def _compact_changed_indices(
         )
         output.scatter_(0, dest, indices)
     return output[:value_count]
+
+
+def _compact_changed_indices(
+    packed: torch.Tensor,
+    bit_length: int,
+    value_count: int,
+    *,
+    tile_bits: int | None = None,
+) -> torch.Tensor:
+    """Compact changed HF indices into a fixed ``value_count`` buffer on device.
+
+    Uses the sender's single-launch Triton ``bitmap_to_indices_into`` (width 8)
+    on CUDA; the byte-aligned packed view works for any ``bitmap_offset``.
+    ``_decode_delta_spec`` validated ``popcount == value_count`` with a zero
+    tail, so the kernel never exceeds ``value_count``.
+    """
+    from coda.delta_sync import kernels
+
+    if (
+        value_count > 0
+        and packed.is_cuda
+        and packed.dtype is torch.uint8
+        and packed.is_contiguous()
+        and kernels.triton_available()
+    ):
+        output = torch.empty(value_count, dtype=torch.int64, device=packed.device)
+        kernels.bitmap_to_indices_into(
+            packed, bit_length, value_count, output.view(torch.uint8), 8
+        )
+        return output
+    return _compact_changed_indices_reference(
+        packed, bit_length, value_count, tile_bits=tile_bits
+    )
 
 
 def _decode_full_spec(

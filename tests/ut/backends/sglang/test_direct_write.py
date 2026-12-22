@@ -20,7 +20,7 @@ from coda.backends.sglang.direct_write import (
     audit_model,
     record_full_load,
 )
-from coda.delta_sync import bitmap
+from coda.delta_sync import bitmap, kernels
 from coda.delta_sync.types import TensorEncoding
 from coda.transfer_mesh.channel import ChannelMeta
 from coda.transfer_mesh.protocol import (
@@ -871,6 +871,61 @@ def test_audit_host_snapshot_budget_check():
             lambda target: None,
             max_snapshot_bytes=required - 1,
         )
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_apply_stream_bitmap_delta_matches_cpu_reference(monkeypatch):
+    model_cpu, old_sources, recording_cpu = _record()
+    new_cpu = clone_sources(old_sources)
+    new_map = sources_to_dict(new_cpu)
+    new_map["col.weight"][0, 0] += 3.0
+    new_map["embed.weight"][3, 1] -= 2.0
+    new_map["compressor.wkv"][1, 2] += 7.0
+    encodings = (
+        TensorEncoding.DELTA,
+        TensorEncoding.SKIP,
+        TensorEncoding.DELTA,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+    )
+    frames_cpu = _build_frames(old_sources, new_cpu, encodings, 7)
+    control_cpu = _control_for(recording_cpu, encodings)
+    apply_stream(
+        model_cpu, frames_cpu, recording_cpu, control=control_cpu, expected_device="cpu"
+    )
+
+    def never_reference(*a, **kw):
+        raise AssertionError("CUDA compact must use the Triton kernel")
+
+    model_gpu = FakeSGLangModelV4(tp_rank=0, tp_size=2).to("cuda")
+    sources_gpu = [(name, t.cuda()) for name, t in make_fake_sources(0)]
+    recording_gpu = record_full_load(
+        model_gpu,
+        sources_gpu,
+        manifest=MANIFEST_ENTRIES,
+        table_epoch=7,
+        static_excluded=STATIC_EXCLUDED,
+        expected_device="cuda",
+    )
+    frames_gpu = [(payload.cuda(), meta) for payload, meta in frames_cpu]
+    control_gpu = _control_for(recording_gpu, encodings)
+    monkeypatch.setattr(kernels, "bitmap_to_indices_reference", never_reference)
+    apply_stream(
+        model_gpu, frames_gpu, recording_gpu, control=control_gpu, expected_device="cuda"
+    )
+    assert torch.equal(
+        model_gpu.col.weight.cpu(), model_cpu.col.weight
+    )
+    assert torch.equal(
+        model_gpu.embed.weight.cpu(), model_cpu.embed.weight
+    )
+    assert torch.equal(
+        model_gpu.compressor.weight.cpu(), model_cpu.compressor.weight
+    )
+
 
 def test_tiled_delta_unpack_matches_full_order_and_is_bounded():
     mask = torch.zeros(11, dtype=torch.bool)

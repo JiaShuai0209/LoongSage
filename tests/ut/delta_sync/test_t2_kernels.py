@@ -464,6 +464,64 @@ def _cuda_unit_bitmap(bit_offset, bit_length, device):
     return storage, storage[:nbytes], end
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.triton_available(),
+    reason="Triton CUDA path requires CUDA and triton",
+)
+def test_gpu_compact_changed_indices_triton_matches_reference(monkeypatch):
+    from coda.backends.sglang import direct_write
+
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(51)
+
+    def payload_view(bitmap_bytes, bit_offset):
+        # Mimic payload[bitmap_offset:bitmap_end]: byte-aligned storage offset.
+        prefix = torch.randint(0, 256, (bit_offset,), generator=gen, dtype=torch.uint8)
+        return torch.cat([prefix, bitmap_bytes]).to(device)
+
+    def never_reference(*a, **kw):
+        raise AssertionError("CUDA compact must use the Triton kernel")
+
+    monkeypatch.setattr(kernels, "bitmap_to_indices_reference", never_reference)
+    cases = [
+        (0, 0),
+        (1, 1),
+        (37, 3),
+        (64, 64),
+        (1000, 17),
+        (4097, 2000),
+        (1 << 16, 300),
+    ]
+    for bit_length, value_count in cases:
+        nbytes = bitmap.packed_bytes(bit_length)
+        mask = torch.zeros(nbytes * 8, dtype=torch.bool)
+        if value_count:
+            pos = torch.randperm(max(bit_length, 1), generator=gen)[:value_count]
+            pos = torch.sort(pos).values
+            mask[pos] = True
+            mask = mask[:bit_length]
+        packed = bitmap.pack_bools(mask.to(device))
+        for bit_offset in (0, 1, 2, 3, 7):
+            payload = payload_view(packed.cpu(), bit_offset)
+            view = payload[bit_offset : bit_offset + packed.numel()]
+            new_idx = direct_write._compact_changed_indices(view, bit_length, value_count)
+            ref_idx = direct_write._compact_changed_indices_reference(packed, bit_length, value_count)
+            assert torch.equal(new_idx.cpu(), ref_idx.cpu())
+            assert new_idx.numel() == value_count
+    # bit_length crossing 2^31 (sparse bits)
+    big_len = (1 << 31) + 4096
+    nbytes = bitmap.packed_bytes(big_len)
+    raw = torch.zeros(nbytes, dtype=torch.uint8)
+    positions = [0, 7, 4095, (1 << 31) - 1, 1 << 31, (1 << 31) + 10, big_len - 1]
+    for pos in positions:
+        raw[pos >> 3] |= 1 << (pos & 7)
+    payload_cpu = torch.cat([torch.zeros(5, dtype=torch.uint8), raw])
+    payload = payload_cpu.to(device)
+    view = payload[5 : 5 + raw.numel()]
+    new_idx = direct_write._compact_changed_indices(view, big_len, len(positions))
+    assert new_idx.cpu().tolist() == positions
+
+
 def test_channel_stats_are_per_round_diff_and_reset_after_rebuild():
     from coda.delta_sync.round_runner import (
         _channel_stats_snapshot,
