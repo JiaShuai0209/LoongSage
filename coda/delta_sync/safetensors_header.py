@@ -117,6 +117,21 @@ class SafetensorsHeaderIndex:
             self._headers[path] = _read_safetensors_header(path)
         return self._headers[path]
 
+    def total_bytes(self) -> int:
+        """Total tensor bytes across all shards described by the headers."""
+        if self._weight_map is not None:
+            files = sorted({self.checkpoint_path / rel for rel in self._weight_map.values()})
+        else:
+            files = list(self._all_files)
+        total = 0
+        for path in files:
+            for shape, dtype in self._header_for(path).values():
+                numel = 1
+                for dim in shape:
+                    numel *= int(dim)
+                total += numel * torch.empty((), dtype=dtype).element_size()
+        return int(total)
+
     def lookup(self, name: str) -> Optional[tuple[tuple[int, ...], torch.dtype]]:
         if self._weight_map is not None:
             shard = self._weight_map.get(name)

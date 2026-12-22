@@ -478,6 +478,19 @@ class DeltaBitmapTracker:
         """Single packed bitmap covering all buckets for this rank."""
         return self._rank_bitmap
 
+    def resident_memory_bytes(self) -> tuple[int, int]:
+        """Return (bitmap_bytes, scratch_upper_bound_bytes) for this rank."""
+        bitmap_bytes = int(self._rank_bitmap_storage.numel())
+        if self.snapshot_budget_bytes is not None:
+            return bitmap_bytes, int(self.snapshot_budget_bytes)
+        scratch_total = 0
+        for entry in self.entries:
+            shard = entry.optimizer_shard
+            scratch_total = _align4(
+                scratch_total + shard.numel() * shard.element_size()
+            )
+        return bitmap_bytes, int(scratch_total)
+
     def rank_bit_offset(self, bucket_key: BucketKey, local_bit: int) -> int:
         """Convert a bucket-local bit index to the rank-local bitmap bit index."""
         key = _normalize_bucket_key(bucket_key)

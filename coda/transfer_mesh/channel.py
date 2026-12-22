@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import pickle
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -74,6 +75,8 @@ class ByteStats:
     metadata_bytes: int = 0
     control_bytes: int = 0
     frames: int = 0
+    delta_pos_bytes: int = 0
+    delta_val_bytes: int = 0
 
     def payload_for(self, encoding) -> int:
         return int(self.logical_payload_bytes.get(TensorEncoding(encoding), 0))
@@ -106,6 +109,8 @@ class ByteStats:
             metadata_bytes=self.metadata_bytes,
             control_bytes=self.control_bytes,
             frames=self.frames,
+            delta_pos_bytes=self.delta_pos_bytes,
+            delta_val_bytes=self.delta_val_bytes,
         )
 
 
@@ -260,6 +265,7 @@ class TransferMeshChannel:
         self._pipeline_active: int = 0
         self._pipeline_pending: dict[int, tuple[object, torch.cuda.Event]] = {}
         self._comm_stream: torch.cuda.Stream | None = None
+        self._wait_seconds: float = 0.0
 
         if mode is None:
             self.mode = TransferMode.C if reuse_buffer else TransferMode.A
@@ -568,9 +574,10 @@ class TransferMeshChannel:
         meta_list: list[bytes | None] = (
             [meta_bytes] if self.rank == self.src_rank else [None]
         )
-        dist.broadcast_object_list(
-            meta_list, src=self.src_rank, group=self._nccl_meta_group
-        )
+        with self._wait_timer():
+            dist.broadcast_object_list(
+                meta_list, src=self.src_rank, group=self._nccl_meta_group
+            )
 
     def _send_ipc(self, tensor: torch.Tensor | None, receiver_ranks: list[int], meta: MetaFrame) -> None:
         """Send tensor (or end marker) to same-card receivers via IPC handle.
@@ -597,8 +604,9 @@ class TransferMeshChannel:
         header = torch.tensor([len(handle_bytes)], dtype=torch.int64)
 
         for recv_rank in receiver_ranks:
-            _ = dist.send(header, dst=recv_rank, group=self._gloo_group)
-            _ = dist.send(payload, dst=recv_rank, group=self._gloo_group)
+            with self._wait_timer():
+                _ = dist.send(header, dst=recv_rank, group=self._gloo_group)
+                _ = dist.send(payload, dst=recv_rank, group=self._gloo_group)
 
     def _send_nccl(self, tensor: torch.Tensor) -> None:
         """Broadcast tensor to cross-card receivers via NCCL data group."""
@@ -648,12 +656,34 @@ class TransferMeshChannel:
         """Receive tensor via broadcast from the data group."""
         tensor = torch.empty(numel, dtype=dtype, device=self._torch_device)
         if self._nccl_data_group is not None:
-            _ = dist.broadcast(tensor, src=self.src_rank, group=self._nccl_data_group)
+            with self._wait_timer():
+                _ = dist.broadcast(
+                    tensor, src=self.src_rank, group=self._nccl_data_group
+                )
         return tensor
 
     def _synchronize_device(self) -> None:
         if self._torch_device.type == "cuda":
             torch.cuda.synchronize(self._local_device)
+
+    @contextmanager
+    def _wait_timer(self):
+        """Account host time blocked waiting on a transfer operation."""
+        from coda.delta_sync.timing import maybe_synchronize
+
+        # With WEIGHT_SYNC_PRECISE_TIMING=1, drain queued GPU work before
+        # starting the wait clock so encode/apply GPU time is not charged to
+        # the wait segment.  Default mode has no extra synchronize.
+        maybe_synchronize()
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._wait_seconds += time.perf_counter() - start
+
+    def get_wait_seconds(self) -> float:
+        """Cumulative host seconds blocked in transfer waits on this channel."""
+        return float(self._wait_seconds)
 
     def _pipeline_capable(self) -> bool:
         return (
@@ -676,12 +706,13 @@ class TransferMeshChannel:
         if pending is None:
             return
         work, event = pending
-        if work is not None:
-            try:
-                work.wait()
-            except Exception:
-                pass
-        event.synchronize()
+        with self._wait_timer():
+            if work is not None:
+                try:
+                    work.wait()
+                except Exception:
+                    pass
+            event.synchronize()
 
     def _wait_all_pipeline(self) -> None:
         for slot in list(self._pipeline_pending):
@@ -905,6 +936,8 @@ class TransferMeshChannel:
             )
         )
         self._byte_stats.logical_payload_bytes[encoding] += nbytes
+        self._byte_stats.delta_pos_bytes += mask_len
+        self._byte_stats.delta_val_bytes += int(value_count) * tensor.element_size()
         if self._buffer_offset >= self._bucket_limit():
             self._flush_bucket()
 
@@ -1063,6 +1096,8 @@ class TransferMeshChannel:
             )
         )
         self._byte_stats.logical_payload_bytes[TensorEncoding.DELTA] += total_bytes
+        self._byte_stats.delta_pos_bytes += bitmap_raw.numel()
+        self._byte_stats.delta_val_bytes += values_raw.numel()
         if self._buffer_offset >= self._bucket_limit():
             self._flush_bucket()
 
@@ -1147,9 +1182,10 @@ class TransferMeshChannel:
         payload = control.serialize() if self.rank == self.src_rank else None
         if self._gloo_group is not None:
             objects: list[bytes | None] = [payload]
-            dist.broadcast_object_list(
-                objects, src=self.src_rank, group=self._gloo_group
-            )
+            with self._wait_timer():
+                dist.broadcast_object_list(
+                    objects, src=self.src_rank, group=self._gloo_group
+                )
             raw = objects[0]
             if raw is None:
                 raise ProtocolError("round control broadcast returned None")
@@ -1189,9 +1225,10 @@ class TransferMeshChannel:
         if self._gloo_group is None:
             raise RuntimeError("Gloo group is not initialized")
         objects: list[bytes | None] = [None]
-        dist.broadcast_object_list(
-            objects, src=self.src_rank, group=self._gloo_group
-        )
+        with self._wait_timer():
+            dist.broadcast_object_list(
+                objects, src=self.src_rank, group=self._gloo_group
+            )
         raw = objects[0]
         if raw is None:
             raise ProtocolError("round control broadcast returned None")
@@ -1254,7 +1291,8 @@ class TransferMeshChannel:
                 "receiver must send a RolloutRankReport to exchange_rollout_reports"
             )
         gathered: list[object] = [None] * self.world_size
-        dist.all_gather_object(gathered, local_report, group=self._gloo_group)
+        with self._wait_timer():
+            dist.all_gather_object(gathered, local_report, group=self._gloo_group)
         reports: list[RolloutRankReport] = []
         seen: set[int] = set()
         for item in gathered:
@@ -1291,16 +1329,18 @@ class TransferMeshChannel:
         while True:
             if use_ipc:
                 try:
-                    payload, meta = self._recv_ipc(my_sender)
+                    with self._wait_timer():
+                        payload, meta = self._recv_ipc(my_sender)
                 except RuntimeError as e:
                     if "Closed" in str(e) or "EOF" in str(e):
                         break
                     raise
             else:
                 meta_list: list[bytes | None] = [None]
-                dist.broadcast_object_list(
-                    meta_list, src=self.src_rank, group=self._nccl_meta_group
-                )
+                with self._wait_timer():
+                    dist.broadcast_object_list(
+                        meta_list, src=self.src_rank, group=self._nccl_meta_group
+                    )
                 raw_meta = meta_list[0]
                 if raw_meta is None:
                     raise RuntimeError(

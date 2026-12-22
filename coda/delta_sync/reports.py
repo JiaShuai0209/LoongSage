@@ -43,6 +43,10 @@ class RolloutRankReport:
     receiver_rules: Optional["ReceiverRules"] = None
     direct_stats: RolloutDirectStats = field(default_factory=RolloutDirectStats)
     peak_memory_bytes: int = 0
+    extra_memory_bytes: int = 0
+    wait_seconds: float = 0.0
+    delta_seconds: float = 0.0
+    raw_tensor_seconds: float = 0.0
 
 
 @dataclass
@@ -76,6 +80,8 @@ class WeightSyncReport:
     bucket_only_payload_bytes: int = 0
     full_bytes_sent: int = 0
     delta_bytes_sent: int = 0
+    delta_pos_bytes_sent: int = 0
+    delta_val_bytes_sent: int = 0
     delta_index_tensors: int = 0
     delta_index_bytes: int = 0
     metadata_bytes: int = 0
@@ -83,6 +89,10 @@ class WeightSyncReport:
     frames: int = 0
     segment_seconds: dict[str, float] = field(default_factory=dict)
     memory_peak_bytes: int = 0
+    extra_memory_bytes: int = 0
+    send_export_seconds: float = 0.0
+    send_encode_seconds: float = 0.0
+    send_transfer_wait_seconds: float = 0.0
     rollout_reports: list[RolloutRankReport] = field(default_factory=list)
     receiver_rules_digest: str = ""
 

@@ -199,6 +199,7 @@ class MegatronActorWorker(MegatronTrainWorker):
             logger.info(
                 "[Rank %s] delta sync disabled for mode %s", self.rank, mode.value
             )
+            self._log_delta_startup_full_model()
             return
         self._delta_geometry = self._delta_model_geometry()
         self._delta_tasks_cache = self._delta_task_list()
@@ -234,11 +235,18 @@ class MegatronActorWorker(MegatronTrainWorker):
         if init.tracker is not None:
             self._delta_attached = init.attached
             self._delta_tracker = init.tracker
+            bitmap_bytes, scratch_bytes = init.tracker.resident_memory_bytes()
             logger.info(
-                "[Rank %s] delta sync tracker attached (%d shards)",
+                "[Rank %s] delta sync tracker attached (%d shards): "
+                "tracker_bitmap_bytes=%d tracker_scratch_bound_bytes=%d "
+                "tracker_resident_GB=%.6f",
                 self.rank,
                 len(init.tracker.entries),
+                bitmap_bytes,
+                scratch_bytes,
+                (bitmap_bytes + scratch_bytes) / 1_000_000_000.0,
             )
+            self._log_delta_startup_full_model()
         else:
             self._delta_tracker_reason = init.reason
             logger.info(
@@ -247,6 +255,29 @@ class MegatronActorWorker(MegatronTrainWorker):
                 init.reason,
                 init.detail,
             )
+
+    def _log_delta_startup_full_model(self) -> None:
+        """Log the full-model byte size once at startup when available."""
+        header = self._delta_checkpoint_header
+        full_bytes = None
+        try:
+            if header is None:
+                header = SafetensorsHeaderIndex(self.config.hf_model_path)
+                self._delta_checkpoint_header = header
+            full_bytes = header.total_bytes()
+        except (CheckpointHeaderError, OSError, ValueError, KeyError, TypeError) as exc:
+            logger.info(
+                "[Rank %s] delta startup: full_model_bytes unavailable (%s)",
+                self.rank,
+                exc,
+            )
+            return
+        logger.info(
+            "[Rank %s] delta startup: full_model_bytes=%d full_model_GB=%.3f",
+            self.rank,
+            full_bytes,
+            full_bytes / 1_000_000_000.0,
+        )
 
     def weight_sync_capability(self) -> WeightSyncCapability:
         if self._delta_capability is None:

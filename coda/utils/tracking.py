@@ -45,6 +45,17 @@ def configure_tracking(config):
     config.tracking.wandb_run_id = tracker.wandb_run_id
     config.tracking.mlflow_run_id = tracker.mlflow_run_id
 
+def set_run_tag(key: str, value: str):
+    """Attach a tag to the active tracking runs that support tags (mlflow)."""
+    tracker = Tracking.get_instance()
+    if tracker is None:
+        return
+    for logger_inst in tracker.logger.values():
+        setter = getattr(logger_inst, "set_tag", None)
+        if callable(setter):
+            setter(key, value)
+
+
 def track(metrics, step):
     """Log a dictionary of metrics to all configured tracking backends.
 
@@ -402,6 +413,12 @@ class _MlflowLoggingAdapter:
         # Sanitize all keys before logging to prevent MLflow validation errors
         results = {self._sanitize_key(k): v for k, v in data.items()}
         mlflow.log_metrics(metrics=results, step=step, run_id=self.run_id)
+
+    def set_tag(self, key, value):
+        """Set a tag on this MLflow run."""
+        from mlflow.tracking import MlflowClient
+
+        MlflowClient().set_tag(self.run_id, str(key), str(value))
 
 
 def time_tracker(func=None, func_name: Optional[str] = None):

@@ -29,6 +29,7 @@ from coda.delta_sync.reorder import (
     plan_tensor_windows,
 )
 from coda.delta_sync.types import TensorEncoding, is_delta
+from coda.delta_sync.timing import precise_timing_enabled
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
     ProtocolError,
@@ -888,16 +889,27 @@ class StreamingWeightPacker:
         self._admit_round()
         self.segment_seconds["delta_decision"] = time.perf_counter() - admit_start
         pack_seconds = 0.0
+        export_seconds = 0.0
         stats = PackStats()
         round_started = False
         mismatch_flag: Optional[torch.Tensor] = None
+        exporter = iter(exported_weights)
         try:
             if self.control is not None:
                 self.sender.broadcast_round_control(self.control)
                 round_started = True
             specs = list(self.table.tensors)
             position = 0
-            for name, tensor in exported_weights:
+            while True:
+                export_start = time.perf_counter()
+                try:
+                    name, tensor = next(exporter)
+                    if precise_timing_enabled() and torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                except StopIteration:
+                    export_seconds += time.perf_counter() - export_start
+                    break
+                export_seconds += time.perf_counter() - export_start
                 if position >= len(specs):
                     raise PlanMismatchError(
                         f"export yielded extra tensor {name!r} after the "
@@ -1019,6 +1031,7 @@ class StreamingWeightPacker:
                 getattr(self.source, "gather_seconds", 0.0)
             )
             self.segment_seconds["delta_pack"] = pack_seconds
+            self.segment_seconds["send_export"] = export_seconds
             # Validate accumulated device-side mismatch flags with one host read
             # before emitting the end frame; a mismatch aborts the round so the
             # receiver never commits.

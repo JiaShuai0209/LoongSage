@@ -18,6 +18,7 @@ once iff the recorded full load did (M2).  Full-round rules are converted to
 from __future__ import annotations
 
 import math
+import time
 import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional, Sequence
@@ -28,6 +29,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from coda.delta_sync import bitmap
 from coda.delta_sync.plan import Plan
 from coda.delta_sync.types import TensorEncoding, is_delta
+from coda.delta_sync.timing import precise_timing_enabled
 from coda.transfer_mesh.protocol import (
     ManifestEntry,
     MetaFrame,
@@ -1025,6 +1027,7 @@ class ApplyResult:
     end_seen: bool = False
     post_load_weights_called: bool = False
     post_load_weights_calls: int = 0
+    delta_seconds: float = 0.0
     audit: Optional[AuditResult] = None
 
 
@@ -1471,6 +1474,7 @@ def apply_stream(
     validate_manifest_entries(manifest_entries)
     manifest_by_id = {entry.tensor_id: entry for entry in manifest_entries}
     result = ApplyResult()
+    delta_seconds = 0.0
     element_acc = torch.zeros((), dtype=torch.int64, device=expected)
     seen_ids: set[int] = set()
     last_tensor_id = -1
@@ -1505,7 +1509,7 @@ def apply_stream(
         seen_ids.add(spec.tensor_id)
 
     def handle_frame(payload: torch.Tensor, meta: MetaFrame):
-        nonlocal last_tensor_id
+        nonlocal last_tensor_id, delta_seconds
         validate_frame_identity(
             meta,
             RoundIdentity(
@@ -1524,6 +1528,7 @@ def apply_stream(
             meta, manifest_by_id, payload_numel=payload.numel()
         )
         full_items = []
+        frame_had_delta = False
         for spec in meta.tensor_specs:
             check_spec(spec)
             last_tensor_id = spec.tensor_id
@@ -1531,16 +1536,24 @@ def apply_stream(
                 result.skipped_tensors += 1
                 continue
             if is_delta(spec.encoding):
+                frame_had_delta = True
+                delta_start = time.perf_counter()
                 _apply_direct_tensor(
                     params, recording, spec, payload, expected, result,
                     element_acc,
                 )
+                delta_seconds += time.perf_counter() - delta_start
             elif spec.encoding is TensorEncoding.FULL:
                 tensor = _decode_full_spec(payload, spec, expected)
                 result.loader_tensors += 1
                 full_items.append((spec.name, tensor))
             else:
                 raise ProtocolError(f"unknown spec encoding {spec.encoding}")
+        if frame_had_delta and precise_timing_enabled():
+            sync_start = time.perf_counter()
+            if expected.type == "cuda":
+                torch.cuda.synchronize(expected)
+            delta_seconds += time.perf_counter() - sync_start
         return full_items
 
     has_full = any(enc is TensorEncoding.FULL for enc in encodings)
@@ -1556,6 +1569,8 @@ def apply_stream(
                     full_items = handle_frame(payload, meta)
                     for item in full_items:
                         yield item
+                    if full_items and precise_timing_enabled() and expected.type == "cuda":
+                        torch.cuda.synchronize(expected)
                     if meta.is_end:
                         result.end_seen = True
                         break
@@ -1597,7 +1612,10 @@ def apply_stream(
     result.post_load_weights_called = post_counter.count > 0
 
     if expected.type == "cuda":
+        sync_start = time.perf_counter()
         torch.cuda.current_stream(expected).synchronize()
+        delta_seconds += time.perf_counter() - sync_start
+    result.delta_seconds = float(delta_seconds)
     return result
 
 

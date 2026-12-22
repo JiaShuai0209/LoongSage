@@ -1,18 +1,38 @@
-"""T8 metric merge tests (dataclass reports, explicit broadcast source)."""
+"""weight_sync metric merge tests (13 compact metrics + INFO log details)."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from coda.delta_sync.metrics import (
+    GB,
+    format_weight_sync_log,
+    merge_weight_sync_metrics,
+)
 from coda.delta_sync.receiver_rules import ReceiverRules
 from coda.delta_sync.reports import (
     EngineUpdateResult,
     RolloutRankReport,
     WeightSyncReport,
 )
-from coda.delta_sync.metrics import merge_weight_sync_metrics
 from coda.delta_sync.types import FullSendReason
-from coda.transfer_mesh.protocol import SyncMode
+from coda.transfer_mesh.protocol import SyncMode, TransferMode
+
+EXPECTED_KEYS = {
+    "weight_sync/send_export_time_s",
+    "weight_sync/send_encode_time_s",
+    "weight_sync/send_transfer_wait_time_s",
+    "weight_sync/recv_wait_time_s",
+    "weight_sync/recv_delta_time_s",
+    "weight_sync/recv_raw_tensor_time_s",
+    "weight_sync/sent_GB",
+    "weight_sync/sent_raw_tensor_GB",
+    "weight_sync/sent_delta_pos_GB",
+    "weight_sync/sent_delta_val_GB",
+    "weight_sync/param_changed_ratio",
+}
 
 
 def _report(**overrides):
@@ -22,7 +42,7 @@ def _report(**overrides):
         attempt_id=3,
         base_version=2,
         target_version=3,
-        mode="C",
+        mode=TransferMode.C,
         sync_mode=SyncMode.DELTA,
         protocol_version=3,
         train_success=True,
@@ -46,7 +66,7 @@ def _receiver(rank=2, **overrides):
     return RolloutRankReport(**base)
 
 
-def test_merged_metrics_uses_explicit_source_and_dataclass_reports():
+def test_merged_metrics_has_exact_13_weight_sync_keys_and_values():
     rules = ReceiverRules(manifest_digest="d")
     source = _report(
         rank=0,
@@ -55,129 +75,79 @@ def test_merged_metrics_uses_explicit_source_and_dataclass_reports():
         planned_full=1,
         changed_count=5,
         total_elements=100,
-        group_stats={
-            "ColumnParallelMapping": {
-                "tensors": 2,
-                "skip_tensors": 0,
-                "delta_tensors": 2,
-                "full_tensors": 0,
-                "total_elements": 60,
-                "changed_count": 5,
-            },
-            "GatedMLPMapping": {
-                "tensors": 4,
-                "skip_tensors": 3,
-                "delta_tensors": 0,
-                "full_tensors": 1,
-                "total_elements": 40,
-                "changed_count": 0,
-            },
-        },
+        full_bytes_sent=500,
+        delta_pos_bytes_sent=120,
+        delta_val_bytes_sent=80,
+        send_export_seconds=0.2,
+        send_encode_seconds=0.5,
+        send_transfer_wait_seconds=0.3,
+        extra_memory_bytes=2_000_000_000,
+        memory_peak_bytes=4_000_000_000,
         full_send_reason=FullSendReason.RECEIVER_NON_DIRECT,
         full_reason_counts={"RECEIVER_NON_DIRECT": 1},
-        payload_bytes_sent=1234,
-        full_bytes_sent=500,
-        delta_bytes_sent=700,
-        metadata_bytes=30,
-        control_bytes=40,
-        frames=3,
-        bucket_only_payload_bytes=0,
         segment_seconds={
             "delta_hook": 0.01,
             "delta_gather": 0.02,
             "delta_reorder": 0.03,
             "delta_pack": 0.04,
-            "sync_send": 0.5,
+            "send_export": 0.2,
+            "sync_send": 1.0,
         },
-        memory_peak_bytes=4096,
-        rollout_reports=[_receiver(2, receiver_rules=rules)],
+        rollout_reports=[
+            _receiver(
+                2,
+                receiver_rules=rules,
+                wait_seconds=0.4,
+                delta_seconds=0.3,
+                raw_tensor_seconds=0.1,
+                extra_memory_bytes=3_000_000_000,
+                peak_memory_bytes=5_000_000_000,
+            ),
+            _receiver(
+                3,
+                wait_seconds=0.7,
+                delta_seconds=0.2,
+                raw_tensor_seconds=0.05,
+                extra_memory_bytes=1_000_000_000,
+            ),
+        ],
     )
     non_source = _report(
         rank=1,
         is_broadcast_source=False,
-        planned_skip=3,
-        planned_delta=2,
-        planned_full=1,
         changed_count=5,
         total_elements=100,
-        segment_seconds={"sync_send": 0.9, "delta_hook": 0.08},
-        memory_peak_bytes=8192,
-        bucket_only_payload_bytes=111,
+        extra_memory_bytes=1_500_000_000,
+        memory_peak_bytes=9_000_000_000,
+        segment_seconds={"sync_send": 0.9},
     )
-    rollout_results = [
-        EngineUpdateResult(
-            engine_id=0,
-            rank_base=0,
-            attempt_id=3,
-            target_version=3,
-            success=True,
-            update_success=True,
-            end_success=True,
-            recv_apply_seconds=0.6,
-        ),
-        EngineUpdateResult(
-            engine_id=1,
-            rank_base=2,
-            attempt_id=3,
-            target_version=3,
-            success=True,
-            update_success=True,
-            end_success=True,
-            recv_apply_seconds=1.1,
-        ),
-    ]
     metrics = merge_weight_sync_metrics(
-        [non_source, source], rollout_results, recovery_seconds=0.25
+        [non_source, source],
+        [
+            EngineUpdateResult(
+                engine_id=0,
+                rank_base=0,
+                attempt_id=3,
+                target_version=3,
+                success=True,
+                update_success=True,
+                end_success=True,
+                recv_apply_seconds=0.8,
+            )
+        ],
     )
-    required = {
-        "delta/sync_mode",
-        "delta/fallback_full",
-        "delta/changed_ratio",
-        "delta/changed_ratio/ColumnParallelMapping",
-        "delta/changed_ratio/GatedMLPMapping",
-        "delta/changed_count",
-        "delta/total_elements",
-        "delta/payload_bytes",
-        "delta/full_bytes",
-        "delta/delta_bytes",
-        "delta/metadata_bytes",
-        "delta/control_bytes",
-        "delta/frames",
-        "delta/bucket_only_bytes",
-        "delta/skip_tasks",
-        "delta/delta_tasks",
-        "delta/full_tasks",
-        "delta/full_reason/RECEIVER_NON_DIRECT",
-        "timing/delta_hook",
-        "timing/delta_gather",
-        "timing/delta_reorder",
-        "timing/delta_pack",
-        "timing/sync_send",
-        "timing/sync_recv_apply",
-        "timing/sync_recovery",
-        "mem/delta_peak_train",
-        "mem/delta_peak_rollout",
-    }
-    assert required <= set(metrics)
-    assert metrics["delta/sync_mode"] == 1.0
-    assert metrics["delta/changed_ratio"] == 0.05
-    assert metrics["delta/changed_ratio/ColumnParallelMapping"] == 5 / 60
-    assert metrics["delta/changed_ratio/GatedMLPMapping"] == 0.0
-    assert metrics["delta/payload_bytes"] == 1234.0
-    assert metrics["delta/full_bytes"] == 500.0
-    assert metrics["delta/delta_bytes"] == 700.0
-    assert metrics["delta/metadata_bytes"] == 30.0
-    assert metrics["delta/control_bytes"] == 40.0
-    assert metrics["delta/skip_tasks"] == 3.0
-    assert metrics["delta/delta_tasks"] == 2.0
-    assert metrics["delta/full_tasks"] == 1.0
-    assert metrics["delta/bucket_only_bytes"] == 111.0
-    assert metrics["timing/sync_send"] == 0.9
-    assert metrics["timing/delta_hook"] == 0.08
-    assert metrics["timing/sync_recv_apply"] == 1.1
-    assert metrics["timing/sync_recovery"] == 0.25
-    assert metrics["mem/delta_peak_train"] == 8192.0
-    assert metrics["mem/delta_peak_rollout"] == 2048.0
+    assert set(metrics) == EXPECTED_KEYS
+    assert metrics["weight_sync/send_export_time_s"] == 0.2
+    assert metrics["weight_sync/send_encode_time_s"] == 0.5
+    assert metrics["weight_sync/send_transfer_wait_time_s"] == 0.3
+    assert metrics["weight_sync/recv_wait_time_s"] == 0.7
+    assert metrics["weight_sync/recv_delta_time_s"] == 0.3
+    assert metrics["weight_sync/recv_raw_tensor_time_s"] == 0.1
+    assert metrics["weight_sync/sent_GB"] == (500 + 120 + 80) / GB
+    assert metrics["weight_sync/sent_raw_tensor_GB"] == 500 / GB
+    assert metrics["weight_sync/sent_delta_pos_GB"] == 120 / GB
+    assert metrics["weight_sync/sent_delta_val_GB"] == 80 / GB
+    assert metrics["weight_sync/param_changed_ratio"] == 0.05
 
 
 def test_metrics_require_exactly_one_broadcast_source():
@@ -189,98 +159,83 @@ def test_metrics_require_exactly_one_broadcast_source():
     with pytest.raises(ValueError, match="exactly one"):
         merge_weight_sync_metrics([_report(rank=0, is_broadcast_source=True), c])
     metrics = merge_weight_sync_metrics([a, c])
-    assert "delta/payload_bytes" in metrics
+    assert set(metrics) == EXPECTED_KEYS
 
 
-def test_skip_only_round_payload_zero_but_metadata_counted():
+def test_full_mode_a_metrics_zero_delta_and_raw_only():
     source = _report(
         rank=0,
-        attempt_id=4,
-        target_version=4,
-        planned_skip=6,
-        planned_delta=0,
-        planned_full=0,
-        payload_bytes_sent=0,
-        full_bytes_sent=0,
-        delta_bytes_sent=0,
-        metadata_bytes=1,
-        control_bytes=60,
-        frames=1,
-        rollout_reports=[
-            _receiver(
-                attempt_id=4,
-                target_version=4,
-                sync_mode=SyncMode.DELTA,
-                peak_memory_bytes=0,
-            )
-        ],
-    )
-    metrics = merge_weight_sync_metrics(
-        [source],
-        [
-            EngineUpdateResult(
-                engine_id=0,
-                rank_base=0,
-                attempt_id=4,
-                target_version=4,
-                success=True,
-                update_success=True,
-                end_success=True,
-                recv_apply_seconds=0.2,
-            )
-        ],
-    )
-    assert metrics["delta/payload_bytes"] == 0.0
-    assert metrics["delta/full_bytes"] == 0.0
-    assert metrics["delta/delta_bytes"] == 0.0
-    assert metrics["delta/metadata_bytes"] > 0.0
-    assert metrics["delta/control_bytes"] > 0.0
-    assert metrics["delta/frames"] == 1.0
-    assert metrics["delta/skip_tasks"] == 6.0
-    assert metrics["delta/delta_tasks"] == 0.0
-    assert metrics["delta/full_tasks"] == 0.0
-
-
-def test_full_round_reason_reported():
-    source = _report(
-        rank=0,
-        attempt_id=1,
-        target_version=1,
+        mode=TransferMode.A,
         sync_mode=SyncMode.FULL,
         planned_skip=0,
         planned_delta=0,
         planned_full=6,
-        full_send_reason=FullSendReason.MANDATORY_RELOAD,
-        payload_bytes_sent=100,
+        full_send_reason=FullSendReason.DELTA_DISABLED,
+        full_bytes_sent=1000,
+        send_export_seconds=0.4,
+        send_encode_seconds=0.6,
+        send_transfer_wait_seconds=0.0,
         rollout_reports=[
             _receiver(
-                attempt_id=1,
-                target_version=1,
                 sync_mode=SyncMode.FULL,
-                receiver_rules=ReceiverRules(manifest_digest="d"),
+                wait_seconds=0.1,
+                delta_seconds=0.0,
+                raw_tensor_seconds=1.2,
+                extra_memory_bytes=0,
             )
         ],
     )
     metrics = merge_weight_sync_metrics([source], [])
-    assert metrics["delta/sync_mode"] == 0.0
-    assert metrics["delta/fallback_full"] == 1.0
-    assert metrics["delta/full_reason/MANDATORY_RELOAD"] == 1.0
+    assert metrics["weight_sync/sent_GB"] == 1000 / GB
+    assert metrics["weight_sync/sent_raw_tensor_GB"] == 1000 / GB
+    assert metrics["weight_sync/sent_delta_pos_GB"] == 0.0
+    assert metrics["weight_sync/sent_delta_val_GB"] == 0.0
+    assert metrics["weight_sync/recv_delta_time_s"] == 0.0
+    assert metrics["weight_sync/recv_wait_time_s"] == 0.1
+    assert metrics["weight_sync/recv_raw_tensor_time_s"] == 1.2
 
 
-def test_missing_rollout_metrics_are_absent_not_zero_and_true_zero_kept():
+def test_missing_rollout_reports_yield_zero_receiver_metrics():
     source = _report(rollout_reports=[])
     metrics = merge_weight_sync_metrics([source], [])
-    assert "mem/delta_peak_rollout" not in metrics
-    assert "timing/sync_recv_apply" not in metrics
-    source_zero = _report(rollout_reports=[_receiver(peak_memory_bytes=0)])
-    metrics_zero = merge_weight_sync_metrics([source_zero], [])
-    assert metrics_zero["mem/delta_peak_rollout"] == 0.0
-    source_multi = _report(
+    assert set(metrics) == EXPECTED_KEYS
+    assert metrics["weight_sync/recv_wait_time_s"] == 0.0
+    assert metrics["weight_sync/recv_delta_time_s"] == 0.0
+    assert metrics["weight_sync/recv_raw_tensor_time_s"] == 0.0
+
+
+def test_format_weight_sync_log_contains_details():
+    source = _report(
+        planned_skip=6,
+        planned_delta=2,
+        planned_full=1,
+        full_reason_counts={"UNSUPPORTED_MAPPING": 2, "RECEIVER_NON_DIRECT": 1},
+        full_bytes_sent=500_000_000,
+        delta_pos_bytes_sent=120_000_000,
+        delta_val_bytes_sent=80_000_000,
+        extra_memory_bytes=1_000_000_000,
+        memory_peak_bytes=2_000_000_000,
+        segment_seconds={"delta_hook": 0.01, "delta_pack": 0.02, "sync_send": 0.5},
         rollout_reports=[
-            _receiver(rank=2, peak_memory_bytes=1024),
-            _receiver(rank=3, peak_memory_bytes=4096),
-        ]
+            _receiver(
+                peak_memory_bytes=3_000_000_000,
+                wait_seconds=0.1,
+                delta_seconds=0.2,
+                raw_tensor_seconds=0.3,
+            )
+        ],
     )
-    assert merge_weight_sync_metrics([source_multi], [])[
-        "mem/delta_peak_rollout"
-    ] == 4096.0
+    details = json.loads(format_weight_sync_log([source], [], recovery_seconds=0.25))
+    assert details["sync_mode"] == "delta"
+    assert details["full_reason"] == {"UNSUPPORTED_MAPPING": 2, "RECEIVER_NON_DIRECT": 1}
+    assert details["skip_tensors"] == 6
+    assert details["delta_tensors"] == 2
+    assert details["raw_tensors"] == 1
+    assert details["segments"]["delta_pack"] == 0.02
+    assert details["tracker_hook_s"] == 0.01
+    assert details["train_peak_mem_GB"] == 2.0
+    assert details["rollout_peak_mem_GB"] == 3.0
+    assert details["train_sync_extra_mem_GB"] == 1.0
+    assert details["rollout_sync_extra_mem_GB"] == 0.0
+    assert details["recovery_s"] == 0.25
+    assert details["sent_GB"] == 0.7

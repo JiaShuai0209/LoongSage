@@ -23,11 +23,14 @@ import dataclasses
 import json
 import logging
 import pickle
+import time
 from collections.abc import Iterable
+from typing import Optional
 
 import torch
 
 from coda.delta_sync.types import TensorEncoding
+from coda.delta_sync.timing import precise_timing_enabled
 from dataclasses import dataclass
 
 from coda.delta_sync.reports import (
@@ -57,13 +60,39 @@ class FullLoadResult:
 
 def _peak_memory_bytes() -> int:
     if torch.cuda.is_available():
-        return int(torch.cuda.max_memory_allocated())
+        return max(
+            int(torch.cuda.max_memory_allocated()),
+            int(torch.cuda.memory_allocated()),
+        )
     return 0
 
 
-def _reset_peak_memory() -> None:
+def _start_memory_accounting() -> int:
     if torch.cuda.is_available():
+        start = int(torch.cuda.memory_allocated())
         torch.cuda.reset_peak_memory_stats()
+        return start
+    return 0
+
+
+def _extra_memory_bytes(start_allocated: int) -> int:
+    if torch.cuda.is_available():
+        return max(0, int(torch.cuda.max_memory_allocated()) - int(start_allocated))
+    return 0
+
+
+def _wait_snapshot(channel) -> Optional[float]:
+    getter = getattr(channel, "get_wait_seconds", None)
+    if not callable(getter):
+        return None
+    return float(getter())
+
+
+def _wait_delta(channel, before: Optional[float]) -> float:
+    getter = getattr(channel, "get_wait_seconds", None)
+    if before is None or not callable(getter):
+        return 0.0
+    return max(0.0, float(getter()) - float(before))
 
 
 def encode_channel_meta(meta_dict: dict, tp_size: int) -> list[str]:
@@ -116,6 +145,8 @@ def _full_tensors_from_frames(channel, meta, control, state: dict):
             raw = payload[spec.value_offset : end].clone()
             tensor = raw.view(dtype).reshape(spec.shape)
             yield (spec.name, tensor)
+        if precise_timing_enabled() and torch.cuda.is_available():
+            torch.cuda.synchronize()
         if frame.is_end:
             state["end_seen"] = True
     state["exhausted"] = True
@@ -244,17 +275,73 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
     exchange after loading (including a failure report, before re-raising the
     original error).  Returns ``(load_result, report)``.
     """
-    if not getattr(meta, "delta_enabled", False):
-        model.load_weights(channel.get_iterator())
-        return None, None
+    rank = int(channel.rank)
     sync_mode = meta.sync_mode
     if not isinstance(sync_mode, SyncMode):
-        raise ProtocolError(f"invalid sync_mode {sync_mode!r}")
-    rank = int(channel.rank)
-    _reset_peak_memory()
+        sync_mode = SyncMode(sync_mode)
+    if not getattr(meta, "delta_enabled", False):
+        # Mode A legacy full load: still report receiver timing and memory.
+        mem_start = _start_memory_accounting()
+        wait_before = _wait_snapshot(channel)
+        wall_start = time.perf_counter()
+        try:
+            model.load_weights(channel.get_iterator())
+        except (ProtocolError, RuntimeError, ValueError, KeyError, OSError) as exc:
+            wall = time.perf_counter() - wall_start
+            wait = _wait_delta(channel, wait_before)
+            report = RolloutRankReport(
+                rank=rank,
+                attempt_id=int(getattr(meta, "attempt_id", 0)),
+                target_version=int(getattr(meta, "target_version", 0)),
+                success=False,
+                error=f"{type(exc).__name__}: {exc}",
+                sync_mode=sync_mode,
+                receiver_rules=None,
+                direct_stats=RolloutDirectStats(),
+                peak_memory_bytes=_peak_memory_bytes(),
+                extra_memory_bytes=_extra_memory_bytes(mem_start),
+                wait_seconds=wait,
+                delta_seconds=0.0,
+                raw_tensor_seconds=max(wall - wait, 0.0),
+            )
+            try:
+                channel.exchange_rollout_reports(report)
+            except (ProtocolError, RuntimeError, TimeoutError, OSError):
+                logger.exception("failed to exchange rollout failure report")
+            raise
+        if precise_timing_enabled() and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        wall = time.perf_counter() - wall_start
+        wait = _wait_delta(channel, wait_before)
+        report = RolloutRankReport(
+            rank=rank,
+            attempt_id=int(getattr(meta, "attempt_id", 0)),
+            target_version=int(getattr(meta, "target_version", 0)),
+            success=True,
+            sync_mode=sync_mode,
+            receiver_rules=None,
+            direct_stats=RolloutDirectStats(),
+            peak_memory_bytes=_peak_memory_bytes(),
+            extra_memory_bytes=_extra_memory_bytes(mem_start),
+            wait_seconds=wait,
+            delta_seconds=0.0,
+            raw_tensor_seconds=max(wall - wait, 0.0),
+        )
+        channel.exchange_rollout_reports(report)
+        return None, report
+    mem_start = _start_memory_accounting()
+    wait_before = _wait_snapshot(channel)
+    wall_start = time.perf_counter()
     try:
         if sync_mode is SyncMode.DELTA:
             result = load_delta_round(model, channel, meta)
+            wall = time.perf_counter() - wall_start
+            wait = _wait_delta(channel, wait_before)
+            delta_seconds = min(
+                float(getattr(result, "delta_seconds", 0.0)),
+                max(wall - wait, 0.0),
+            )
+            raw_seconds = max(wall - wait - delta_seconds, 0.0)
             report = RolloutRankReport(
                 rank=rank,
                 attempt_id=int(meta.attempt_id),
@@ -270,9 +357,17 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
                     post_load_weights_calls=int(result.post_load_weights_calls),
                 ),
                 peak_memory_bytes=_peak_memory_bytes(),
+                extra_memory_bytes=_extra_memory_bytes(mem_start),
+                wait_seconds=wait,
+                delta_seconds=delta_seconds,
+                raw_tensor_seconds=raw_seconds,
             )
         else:
             load_result = load_full_round(model, channel, meta)
+            if precise_timing_enabled() and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            wall = time.perf_counter() - wall_start
+            wait = _wait_delta(channel, wait_before)
             recording = getattr(model, "_coda_delta_recording", None)
             rules = (
                 recording.receiver_rules()
@@ -299,9 +394,14 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
                     ),
                 ),
                 peak_memory_bytes=_peak_memory_bytes(),
+                extra_memory_bytes=_extra_memory_bytes(mem_start),
+                wait_seconds=wait,
+                delta_seconds=0.0,
+                raw_tensor_seconds=max(wall - wait, 0.0),
             )
             result = load_result
     except (ProtocolError, RuntimeError, ValueError, KeyError, OSError) as exc:
+        wall = time.perf_counter() - wall_start
         report = RolloutRankReport(
             rank=rank,
             attempt_id=int(meta.attempt_id),
@@ -312,6 +412,10 @@ def receive_round_with_report(model: torch.nn.Module, channel, meta):
             receiver_rules=None,
             direct_stats=RolloutDirectStats(),
             peak_memory_bytes=_peak_memory_bytes(),
+            extra_memory_bytes=_extra_memory_bytes(mem_start),
+            wait_seconds=_wait_delta(channel, wait_before),
+            delta_seconds=0.0,
+            raw_tensor_seconds=max(wall, 0.0),
         )
         try:
             channel.exchange_rollout_reports(report)

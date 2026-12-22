@@ -27,6 +27,7 @@ from coda.delta_sync.reports import (
     WeightSyncReport,
     validate_rollout_reports,
 )
+from coda.delta_sync.timing import precise_timing_enabled
 from coda.delta_sync.tracker import DeltaBitmapTracker
 from coda.delta_sync.tracker_attach import _attr
 from coda.delta_sync.types import FullSendReason, TensorEncoding, is_delta
@@ -244,44 +245,39 @@ def build_round_control(
     )
 
 
-class _SegmentTimer:
-    """Measure overlapping phase durations independently (never summed)."""
-
-    def __init__(self) -> None:
-        self.segments: dict[str, float] = {}
-
-    def run(self, name: str, fn: Callable[[], Any]) -> Any:
-        cuda = torch.cuda.is_available()
-        if cuda:
-            start_event = torch.cuda.Event(enable_timing=True)
-            end_event = torch.cuda.Event(enable_timing=True)
-            start_event.record()
-            try:
-                return fn()
-            finally:
-                end_event.record()
-                end_event.synchronize()
-                self.segments[name] = self.segments.get(name, 0.0) + (
-                    start_event.elapsed_time(end_event) / 1000.0
-                )
-        start = time.perf_counter()
-        try:
-            return fn()
-        finally:
-            self.segments[name] = self.segments.get(name, 0.0) + (
-                time.perf_counter() - start
-            )
-
-
-def _reset_peak_memory() -> None:
+def _start_memory_accounting() -> int:
+    """Reset the CUDA peak counter and return starting allocated bytes."""
     if torch.cuda.is_available():
+        start = int(torch.cuda.memory_allocated())
         torch.cuda.reset_peak_memory_stats()
+        return start
+    return 0
 
 
 def _peak_memory_bytes() -> int:
     if torch.cuda.is_available():
         return int(torch.cuda.max_memory_allocated())
     return 0
+
+
+def _extra_memory_bytes(start_allocated: int) -> int:
+    if torch.cuda.is_available():
+        return max(0, int(torch.cuda.max_memory_allocated()) - int(start_allocated))
+    return 0
+
+
+def _channel_wait_snapshot(channel):
+    getter = getattr(channel, "get_wait_seconds", None)
+    if not callable(getter):
+        return None
+    return float(getter())
+
+
+def _diff_wait_seconds(channel, before) -> float:
+    getter = getattr(channel, "get_wait_seconds", None)
+    if before is None or not callable(getter):
+        return 0.0
+    return max(0.0, float(getter()) - float(before))
 
 
 def _channel_stats_snapshot(channel):
@@ -314,6 +310,8 @@ def _fill_channel_stats(
         control_bytes = _diff_stats(stats, before, "control_bytes")
         frames = _diff_stats(stats, before, "frames")
         total_payload = _diff_stats(stats, before, "total_payload_bytes")
+        delta_pos_bytes = _diff_stats(stats, before, "delta_pos_bytes")
+        delta_val_bytes = _diff_stats(stats, before, "delta_val_bytes")
     else:
         full_bytes = int(stats.full_bytes)
         delta_bytes = int(stats.delta_bytes)
@@ -321,8 +319,12 @@ def _fill_channel_stats(
         control_bytes = int(stats.control_bytes)
         frames = int(stats.frames)
         total_payload = int(stats.total_payload_bytes)
+        delta_pos_bytes = int(getattr(stats, "delta_pos_bytes", 0))
+        delta_val_bytes = int(getattr(stats, "delta_val_bytes", 0))
     report.full_bytes_sent = full_bytes
     report.delta_bytes_sent = delta_bytes
+    report.delta_pos_bytes_sent = delta_pos_bytes
+    report.delta_val_bytes_sent = delta_val_bytes
     report.metadata_bytes = metadata_bytes
     report.control_bytes = control_bytes
     report.frames = frames
@@ -334,6 +336,8 @@ def _fill_channel_stats(
         report.bucket_only_payload_bytes = total_payload
         report.full_bytes_sent = 0
         report.delta_bytes_sent = 0
+        report.delta_pos_bytes_sent = 0
+        report.delta_val_bytes_sent = 0
 
 
 def _make_report(
@@ -376,7 +380,6 @@ def run_legacy_full_round(
     full_send_reason: Optional[FullSendReason] = None,
 ) -> tuple[WeightSyncReport, set[str]]:
     """Mode A legacy full round (legacy frames)."""
-    timer = _SegmentTimer()
     raw_mode = _attr(meta, "mode", TransferMode.A)
     if isinstance(raw_mode, TransferMode):
         mode_enum = raw_mode
@@ -395,28 +398,55 @@ def run_legacy_full_round(
         group_epoch=int(_attr(meta, "group_epoch", 0) or 0),
         full_send_reason=full_send_reason or FullSendReason.DELTA_DISABLED,
     )
-    _reset_peak_memory()
+    mem_start = _start_memory_accounting()
     stats_before = _channel_stats_snapshot(channel)
+    wait_before = _channel_wait_snapshot(channel)
     names: set[str] = set()
+    export_seconds = 0.0
 
     def send_all():
-        hf_weights = export_fn()
-        for name, tensor in hf_weights:
+        nonlocal export_seconds
+        exporter = iter(export_fn())
+        while True:
+            export_start = time.perf_counter()
+            try:
+                name, tensor = next(exporter)
+                if precise_timing_enabled() and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except StopIteration:
+                export_seconds += time.perf_counter() - export_start
+                break
+            export_seconds += time.perf_counter() - export_start
             names.add(name)
             channel.send((name, tensor))
         channel.send(None, flush=True)
 
-    timer.run("sync_send", send_all)
+    sync_start = time.perf_counter()
+    send_all()
+    total = time.perf_counter() - sync_start
+    wait_seconds = _diff_wait_seconds(channel, wait_before)
+    encode_seconds = max(total - export_seconds - wait_seconds, 0.0)
     report.planned_full = len(names)
-    report.segment_seconds = dict(timer.segments)
-    report.segment_seconds.setdefault("delta_hook", 0.0)
+    report.send_export_seconds = float(export_seconds)
+    report.send_encode_seconds = float(encode_seconds)
+    report.send_transfer_wait_seconds = float(wait_seconds)
+    report.segment_seconds = {
+        "sync_send": float(total),
+        "send_export": float(export_seconds),
+        "delta_hook": 0.0,
+    }
     _fill_channel_stats(
         report,
         channel,
         is_broadcast_source=is_broadcast_source,
         before=stats_before,
     )
+    if hasattr(channel, "exchange_rollout_reports"):
+        reports = channel.exchange_rollout_reports(None)
+        if is_broadcast_source:
+            report.rollout_reports = list(reports)
     report.memory_peak_bytes = _peak_memory_bytes()
+    report.extra_memory_bytes = _extra_memory_bytes(mem_start)
     return report, names
 
 
@@ -440,7 +470,6 @@ def run_packed_round(
     """Mode C round: decision -> streaming reorder -> packer -> channel."""
     from coda.delta_sync.pack import DEFAULT_TILE_BITS, DEFAULT_WINDOW_BYTES
 
-    timer = _SegmentTimer()
     report = _make_report(
         rank=rank,
         is_broadcast_source=is_broadcast_source,
@@ -454,8 +483,9 @@ def run_packed_round(
         group_epoch=control.group_epoch,
         receiver_rules_digest=control.receiver_rules_digest,
     )
-    _reset_peak_memory()
+    mem_start = _start_memory_accounting()
     stats_before = _channel_stats_snapshot(channel)
+    wait_before = _channel_wait_snapshot(channel)
     _populate_table_report(report, table, plan, mapping_types)
     stats = PackStats()
     names: set[str] = set()
@@ -493,8 +523,17 @@ def run_packed_round(
         nonlocal stats
         stats = packer.run(export_stream())
 
-    timer.run("sync_send", run_pack)
+    sync_start = time.perf_counter()
+    run_pack()
+    total = time.perf_counter() - sync_start
+    wait_seconds = _diff_wait_seconds(channel, wait_before)
+    export_seconds = float(packer.segment_seconds.get("send_export", 0.0))
+    encode_seconds = max(total - export_seconds - wait_seconds, 0.0)
     report.segment_seconds.update(packer.segment_seconds)
+    report.segment_seconds["sync_send"] = float(total)
+    report.send_export_seconds = export_seconds
+    report.send_encode_seconds = float(encode_seconds)
+    report.send_transfer_wait_seconds = float(wait_seconds)
     if tracker is not None and hasattr(tracker, "consume_hook_seconds"):
         report.segment_seconds["delta_hook"] = tracker.consume_hook_seconds()
     else:
@@ -527,7 +566,7 @@ def run_packed_round(
         is_broadcast_source=is_broadcast_source,
         before=stats_before,
     )
-    report.segment_seconds.update(timer.segments)
     report.memory_peak_bytes = _peak_memory_bytes()
+    report.extra_memory_bytes = _extra_memory_bytes(mem_start)
     report.success = bool(report.train_success and not report.receiver_failure)
     return report, stats, names

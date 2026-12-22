@@ -33,19 +33,42 @@ from coda.controller.weight_sync_commit import (
     collect_with_timeout,
 )
 from coda.delta_sync.config import parse_delta_sync_config
-from coda.delta_sync.metrics import merge_weight_sync_metrics
+from coda.delta_sync.metrics import (
+    format_weight_sync_log,
+    merge_weight_sync_metrics,
+)
 from coda.delta_sync.table_adapter import resolve_global_weight_sync_mode
 from coda.delta_sync.receiver_rules import merge_receiver_rules
 from coda.delta_sync.reports import WeightSyncReport
 from coda.delta_sync.types import FullSendReason
 from coda.transfer_mesh import ChannelMeta, TransferMode
 from coda.utils.checkpoint_utils import get_tracker_file, resolve_dist_ckpt_dir, should_save
-from coda.utils.tracking import configure_tracking, time_marker, TimeMarkerAcc, track
+from coda.utils.tracking import (
+    TimeMarkerAcc,
+    configure_tracking,
+    set_run_tag,
+    time_marker,
+    track,
+)
 from coda.utils import logging_utils
 from coda.utils import replica_utils
 from coda.utils.multimodal_config import validate_multimodal_config
 
 logger = logging.getLogger(__name__)
+
+
+def _weight_sync_audit_run(config: DictConfig) -> bool:
+    """Whether this run dumps audit snapshots (AUDIT_DIR/AUDIT_FULL_DIR)."""
+    if os.environ.get("AUDIT_DIR") or os.environ.get("AUDIT_FULL_DIR"):
+        return True
+    for section in ("rollout", "trainer"):
+        try:
+            env_vars = config[section].get("env_vars") or {}
+            if env_vars.get("AUDIT_DIR") or env_vars.get("AUDIT_FULL_DIR"):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def normalize_data_sources(config: DictConfig) -> DictConfig:
@@ -272,6 +295,9 @@ class Trainer:
         attach to these runs instead of creating their own.
         """
         configure_tracking(self.config)
+        if _weight_sync_audit_run(self.config):
+            set_run_tag("audit", "true")
+            logger.info("[weight_sync] audit run: tagging mlflow audit=true, skipping weight_sync metrics")
 
     def _weight_sync_settings(self) -> WeightSyncSettings:
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
@@ -404,19 +430,24 @@ class Trainer:
         self._update_merged_receiver_rules(train_values)
         total_seconds = time.perf_counter() - total_start
         steady_seconds = max(total_seconds - recovery_seconds, 0.0)
+        track_step = step if step is not None else plan.round_number
         sync_metrics = merge_weight_sync_metrics(
             train_values,
             rollout_values,
             recovery_seconds=recovery_seconds,
         )
         sync_metrics["timing/update_weights"] = round(steady_seconds, 4)
-        track_step = step if step is not None else plan.round_number
         track(sync_metrics, track_step)
         logger.info(
-            "[step %s] weight sync target=%s metrics=%s",
+            "[step %s] weight sync target=%s update_weights=%.4fs %s",
             track_step,
             plan.target_version,
-            sync_metrics,
+            steady_seconds,
+            format_weight_sync_log(
+                train_values,
+                rollout_values,
+                recovery_seconds=recovery_seconds,
+            ),
         )
         return plan.target_version
 

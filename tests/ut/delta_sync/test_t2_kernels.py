@@ -697,6 +697,8 @@ def test_send_delta_inplace_delta_index_two_tensors_across_two_buckets():
     stats = ch.get_byte_stats()
     assert stats.delta_bytes == size0 + size1
     assert stats.delta_index_bytes == size0 + size1
+    assert stats.delta_pos_bytes == 3 * 4 + 2 * 4
+    assert stats.delta_val_bytes == 3 * 2 + 2 * 2
 
 
 def test_round_runner_reports_index_metrics_for_delta_index_round():
@@ -714,12 +716,13 @@ def test_round_runner_reports_index_metrics_for_delta_index_round():
     from coda.transfer_mesh.protocol import TransferMode
     report = WeightSyncReport(
         rank=0, is_broadcast_source=True, planned_delta=1, mode=TransferMode.C,
-        delta_index_tensors=1, delta_index_bytes=24, delta_bytes_sent=24,
+        delta_pos_bytes_sent=24, delta_val_bytes_sent=16, delta_bytes_sent=40,
+        extra_memory_bytes=0,
     )
     metrics = merge_weight_sync_metrics([report], [])
-    assert metrics["delta/index_tensors"] == 1.0
-    assert metrics["delta/index_bytes"] == 24.0
-    assert metrics["delta/delta_bytes"] == 24.0
+    assert metrics["weight_sync/sent_delta_pos_GB"] == 24 / 1_000_000_000
+    assert metrics["weight_sync/sent_delta_val_GB"] == 16 / 1_000_000_000
+    assert metrics["weight_sync/sent_GB"] == 40 / 1_000_000_000
 
 
 def test_packer_rejects_delta_index_without_inplace_sender():

@@ -26,6 +26,7 @@ from coda.backends.sglang.channel_loader import (
 )
 from coda.delta_sync.contribution import ParallelCoords
 from coda.delta_sync.receiver_rules import receiver_rules_digest
+from coda.delta_sync.reports import RolloutRankReport
 from coda.delta_sync.round_runner import (
     build_delta_plan,
     build_full_plan,
@@ -551,6 +552,14 @@ def _receiver_worker(rank, mode_name, dist_file, channel_port, queue):
                 else:
                     gen = lambda: channel.get_iterator()
                 model.load_weights(gen())
+                channel.exchange_rollout_reports(
+                    RolloutRankReport(
+                        rank=rank,
+                        attempt_id=round_index + 1,
+                        target_version=round_index + 1,
+                        sync_mode=SyncMode.FULL,
+                    )
+                )
                 reference = FakeSGLangModelV4(tp_rank=0, tp_size=2)
                 reference.load_weights(_sources_for_round(round_index))
                 received_state = _state_bytes(model)
