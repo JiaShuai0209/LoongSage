@@ -17,7 +17,9 @@ once iff the recorded full load did (M2).  Full-round rules are converted to
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -49,6 +51,9 @@ from coda.transfer_mesh.protocol import (
     PROTOCOL_VERSION,
     index_width,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class DirectWriteError(RuntimeError):
@@ -189,6 +194,202 @@ def normalize_device(device) -> torch.device:
         if torch.cuda.is_available():
             return torch.device("cuda", torch.cuda.current_device())
     return resolved
+
+
+def _env_bool(name: str, default: bool) -> Optional[bool]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _is_deepseek_v4_model(model: torch.nn.Module) -> bool:
+    config = getattr(model, "config", None)
+    model_type = str(getattr(config, "model_type", "") or "").lower()
+    if "deepseek_v4" in model_type or "deepseekv4" in model_type:
+        return True
+    archs = getattr(config, "architectures", ()) or ()
+    if any("deepseekv4" in str(arch).lower() for arch in archs):
+        return True
+    return "deepseekv4" in type(model).__name__.lower()
+
+
+def _derived_cache_errors(model: torch.nn.Module) -> list[str]:
+    errors: list[str] = []
+    try:
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+    except Exception:
+        _unsupported_derived_weight_cache_error = None
+    if callable(_unsupported_derived_weight_cache_error):
+        try:
+            reason = _unsupported_derived_weight_cache_error(model)
+        except Exception as exc:  # pragma: no cover - defensive
+            reason = f"derived cache check raised {type(exc).__name__}: {exc}"
+        if reason:
+            errors.append(f"derived weight cache: {reason}")
+    for name, module in model.named_modules():
+        for attr in (
+            "_hc_attn_tf32_parts",
+            "_hc_ffn_tf32_parts",
+            "_hc_attn_bf16_parts",
+            "_hc_ffn_bf16_parts",
+        ):
+            if getattr(module, attr, None) is not None:
+                errors.append(
+                    f"derived weight cache: module {name or '<root>'} has {attr}"
+                )
+                break
+        reason = getattr(module, "_derived_weight_cache_error", None)
+        if reason is not None:
+            errors.append(
+                f"derived weight cache: module {name or '<root>'} reports {reason}"
+            )
+    return errors
+
+
+def _dsv4_receiver_errors(model: torch.nn.Module) -> list[str]:
+    errors: list[str] = []
+    required_env = (
+        ("SGLANG_DSV4_FP4_EXPERTS", False, True),
+        ("SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED", False, False),
+        ("SGLANG_OPT_FUSE_WQA_WKV", False, True),
+        ("SGLANG_OPT_FP8_WO_A_GEMM", False, True),
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", False, True),
+        ("SGLANG_OPT_USE_TILELANG_MHC_PRE", False, True),
+    )
+    for name, required, default in required_env:
+        actual = _env_bool(name, default)
+        if actual is None or actual is not required:
+            errors.append(
+                f"env {name}={os.environ.get(name)!r} (effective {actual}) "
+                f"must be {'1' if required else '0'} for direct writes"
+            )
+    found_moe = 0
+    for name, module in model.named_modules():
+        if not (hasattr(module, "w13_weight") or hasattr(module, "w2_weight")):
+            continue
+        found_moe += 1
+        label = name or "<root>"
+        quant_method = getattr(module, "quant_method", None)
+        if (
+            quant_method is None
+            or type(quant_method).__name__ != "UnquantizedFusedMoEMethod"
+        ):
+            errors.append(
+                f"backend: module {label} quant_method="
+                f"{type(quant_method).__name__ if quant_method is not None else None} "
+                "is not UnquantizedFusedMoEMethod"
+            )
+        if getattr(module, "quant_config", None) is not None:
+            errors.append(
+                f"backend: module {label} has quant_config="
+                f"{type(getattr(module, 'quant_config')).__name__}"
+            )
+        for attr in (
+            "use_flashinfer_trtllm_moe",
+            "use_deep_gemm",
+            "use_flashinfer_mxfp4_moe",
+        ):
+            if bool(getattr(module, attr, False)):
+                errors.append(f"backend: module {label} has {attr}=True")
+        if quant_method is not None:
+            for attr in (
+                "use_flashinfer_cutlass",
+                "use_flashinfer_trtllm_moe",
+                "use_deep_gemm",
+                "w13_swiglu_interleaved",
+                "load_up_proj_weight_first",
+            ):
+                if bool(getattr(quant_method, attr, False)):
+                    errors.append(
+                        f"backend: module {label} quant_method has {attr}=True"
+                    )
+        weight_loader = getattr(module, "weight_load_method", None) or quant_method
+        if weight_loader is not None and bool(
+            getattr(weight_loader, "load_up_proj_weight_first", False)
+        ):
+            errors.append(
+                f"backend: module {label} weight loader has "
+                "load_up_proj_weight_first=True"
+            )
+        runner_backend = getattr(module, "runner_backend", None)
+        logger.info(
+            "receiver preflight DSv4 MoE module %s: runner_backend=%r "
+            "quant_method=%s",
+            label,
+            runner_backend,
+            type(quant_method).__name__ if quant_method is not None else None,
+        )
+        if runner_backend is None:
+            errors.append(
+                f"backend: module {label} runner_backend is unresolved"
+            )
+        else:
+            backend_name = str(runner_backend).lower()
+            if "triton" not in backend_name:
+                errors.append(
+                    f"backend: module {label} runner_backend={runner_backend!r} "
+                    "is not Triton"
+                )
+        # Note: moe_runner_config.gate_up_interleaved is a runner flag (True by
+        # default), not evidence that weights were permuted; the actual layout
+        # mutation is tracked by quant_method.w13_swiglu_interleaved and the
+        # SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED env check above.
+    if found_moe == 0:
+        errors.append("backend: no FusedMoE modules with w13_weight/w2_weight found")
+    return errors
+
+
+def _env_backend_preflight_errors(model: torch.nn.Module) -> tuple[str, ...]:
+    """Env/backend checks are startup-static and cached on the model."""
+    cached = getattr(model, "_coda_env_backend_preflight_errors", None)
+    if cached is not None:
+        return tuple(cached)
+    errors: list[str] = []
+    if _is_deepseek_v4_model(model):
+        errors.extend(_dsv4_receiver_errors(model))
+    result = tuple(dict.fromkeys(errors))
+    try:
+        setattr(model, "_coda_env_backend_preflight_errors", result)
+    except (AttributeError, TypeError):
+        pass
+    return result
+
+
+def preflight_receiver(
+    model: torch.nn.Module,
+    *,
+    expected_device: str | torch.device | None = None,
+) -> tuple[str, ...]:
+    """Return reasons why direct writes must be disabled (static FULL fallback).
+
+    Checks DSv4.1 backend/env layout assumptions (cached) and derived-weight
+    caches (re-checked every round, since caches may be built lazily during a
+    forward after the full recording round).  CPU payloads are rejected
+    separately when source tensors are observed.
+    """
+    errors: list[str] = []
+    errors.extend(_derived_cache_errors(model))
+    errors.extend(_env_backend_preflight_errors(model))
+    if expected_device is not None:
+        expected = normalize_device(expected_device)
+        if expected.type == "cpu":
+            logger.debug("receiver preflight running with CPU expected device")
+    return tuple(dict.fromkeys(errors))
+
+
+def _receiver_preflight_errors(
+    model: torch.nn.Module,
+    expected_device: str | torch.device | None = None,
+) -> tuple[str, ...]:
+    return preflight_receiver(model, expected_device=expected_device)
 
 
 def _storage_key(tensor: torch.Tensor):
@@ -417,12 +618,14 @@ class LoadRecorder(TorchDispatchMode):
         table_epoch: int,
         static_excluded: Iterable[str] = (),
         expected_device: str | torch.device = "cuda",
+        force_all_non_direct_reason: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.model = model
         self.manifest = tuple(manifest)
         self.table_epoch = table_epoch
         self.static_excluded = frozenset(static_excluded)
+        self.force_all_non_direct_reason = force_all_non_direct_reason
         self.expected_device = normalize_device(expected_device)
         self._manifest_by_name = {
             entry.hf_name: entry for entry in self.manifest
@@ -797,6 +1000,14 @@ class LoadRecorder(TorchDispatchMode):
             invalid_reasons.append(
                 f"manifest sources not observed: {missing}"
             )
+        if self.force_all_non_direct_reason:
+            for entry in manifest:
+                if entry.hf_name not in self.static_excluded:
+                    self._non_direct_names.add(entry.hf_name)
+            invalid_reasons.append(
+                f"receiver preflight disabled direct writes: "
+                f"{self.force_all_non_direct_reason}"
+            )
 
         # Drop targets whose source became non-direct.
         filtered_targets: dict[str, list[SliceTarget]] = {}
@@ -976,16 +1187,34 @@ def record_full_load(
     expected_device: str | torch.device = "cuda",
 ) -> Recording:
     """Run one full ``model.load_weights`` under the recording dispatcher."""
+    preflight_errors = _receiver_preflight_errors(model, expected_device)
+    if preflight_errors:
+        logger.warning(
+            "receiver preflight disabled direct writes (static FULL fallback): %s",
+            "; ".join(preflight_errors),
+        )
     recorder = LoadRecorder(
         model,
         manifest,
         table_epoch=table_epoch,
         static_excluded=static_excluded,
         expected_device=expected_device,
+        force_all_non_direct_reason=(
+            "; ".join(preflight_errors) if preflight_errors else None
+        ),
     )
 
     def observed_iter():
+        expected = normalize_device(expected_device)
         for name, tensor in named_tensors:
+            if (
+                expected.type != "cpu"
+                and normalize_device(tensor.device).type == "cpu"
+            ):
+                raise RecordingError(
+                    f"preflight CPU payload for {name!r}: source is on "
+                    f"{tensor.device}, expected {expected}"
+                )
             recorder.observe_source(name, tensor)
             yield (name, tensor)
 
@@ -1468,6 +1697,12 @@ def apply_stream(
     if encodings is None:
         raise ValueError(
             "apply_stream requires a RoundControl, plan encodings, or M-A Plan"
+        )
+    preflight_errors = _receiver_preflight_errors(model, expected)
+    if preflight_errors and any(is_delta(enc) for enc in encodings):
+        raise DirectWriteError(
+            "receiver preflight failed for direct delta writes: "
+            + "; ".join(preflight_errors)
         )
     params = _validate_layout(model, recording)
     manifest_entries = list(recording.manifest)

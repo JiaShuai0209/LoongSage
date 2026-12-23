@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass, field, replace
@@ -45,6 +46,8 @@ from coda.delta_sync.tracker_attach import (
 )
 from coda.delta_sync.types import FullSendReason
 from coda.transfer_mesh.protocol import TransferMode
+
+logger = logging.getLogger(__name__)
 
 
 def select_weight_sync_capability(
@@ -158,6 +161,7 @@ class ModelGeometry:
             _first_not_none(
                 _attr(config, "num_moe_experts", None),
                 _attr(config, "num_experts", None),
+                _attr(config, "n_routed_experts", None),
                 0,
             )
         )
@@ -217,6 +221,13 @@ def _mapping_kind(mapping: Any, task: Any = None) -> str:
         name = name[: -len("Reference")]
     if name == "_LooseGatedMLPMapping":
         name = "GatedMLPMapping"
+    if name == "_ReplicatedOptional":
+        name = "ReplicatedMapping"
+    if name == "_AutoOptional":
+        name = "AutoMapping"
+    if name == "_HCAlphaSecondaryMapping":
+        # Bridge returns {} on export; primary _HCAlphaMapping emits the tensor.
+        return "no_output"
     if name == "AutoMapping":
         inner = _first_not_none(
             _attr(mapping, "_mapping", None),
@@ -249,12 +260,47 @@ def _mapping_kind(mapping: Any, task: Any = None) -> str:
 
 
 def _mapping_rank(mapping: Any, task: Any, name: str) -> int:
-    value = _first_not_none(_attr(task, name, None), _attr(mapping, name, None))
+    value = _mapping_rank_optional(mapping, task, name)
     if value is None:
         raise AttributeError(
             f"mapping {type(mapping).__name__} has no {name} attribute"
         )
     return int(value)
+
+
+def _mapping_rank_optional(mapping: Any, task: Any, name: str) -> Optional[int]:
+    """Read a rank/size attribute from task, mapping, or AutoMapping delegate."""
+    candidates = [task, mapping, _attr(mapping, "_mapping", None)]
+    for obj in candidates:
+        if obj is None:
+            continue
+        try:
+            value = _attr(obj, name, None)
+        except (AttributeError, ValueError, RuntimeError, TypeError):
+            continue
+        if value is not None:
+            return int(value)
+    return None
+
+
+def _mapping_is_expert(mapping: Any) -> bool:
+    """Whether Bridge treats this mapping as an expert-parallel mapping."""
+    value = _attr(mapping, "is_expert", None)
+    if value is not None:
+        return bool(value)
+    inner = _attr(mapping, "_mapping", None)
+    if inner is not None:
+        value = _attr(inner, "is_expert", None)
+        if value is not None:
+            return bool(value)
+    megatron_param = str(_attr(mapping, "megatron_param", "") or "")
+    return ".experts.linear_fc" in megatron_param or ".experts.local_experts." in megatron_param
+
+
+def _replace_expert_id(name: str, expert_id: int) -> Optional[str]:
+    """Mirror Bridge gather_from_ep_ranks' experts.<id> substitution."""
+    new_name, count = re.subn(r"experts\.(\d+)", f"experts.{expert_id}", str(name))
+    return new_name if count else None
 
 
 def _gdn_config_dims(mapping: Any, task: Any) -> Optional[dict]:
@@ -298,8 +344,17 @@ def _gdn_config_dims(mapping: Any, task: Any) -> Optional[dict]:
 
 
 def _parse_expert_number(global_param_name: str) -> Optional[int]:
-    match = re.search(r"experts\.(\d+)", str(global_param_name))
-    return int(match.group(1)) if match else None
+    """Match Bridge extract_expert_number_from_param's three patterns/order."""
+    patterns = (
+        r"local_experts\.(\d+)",
+        r"(?:weight|bias)(\d+)",
+        r"experts\.(\d+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, str(global_param_name))
+        if match:
+            return int(match.group(1))
+    return None
 
 
 @dataclass(frozen=True)
@@ -398,6 +453,60 @@ def _static_outputs(
     )
 
 
+def _expert_common_params(
+    mapping: Any,
+    task: Any,
+    geometry: ModelGeometry,
+    global_param: str,
+) -> tuple[Optional[dict], Optional[FullSendReason]]:
+    """Common EP layout for per-expert Bridge mappings; ETP>1 falls back FULL."""
+    ep_size = _mapping_rank_optional(mapping, task, "ep_size")
+    ep_rank = _mapping_rank_optional(mapping, task, "ep_rank")
+    # Bridge exposes expert TP through tp_size/tp_rank (tp_group returns the
+    # ETP group for expert mappings); etp_size/etp_rank may not be defined on
+    # every Bridge version, so fall back to tp_* for expert mappings.
+    etp_size = _mapping_rank_optional(mapping, task, "etp_size")
+    if etp_size is None:
+        etp_size = _mapping_rank_optional(mapping, task, "tp_size")
+    etp_rank = _mapping_rank_optional(mapping, task, "etp_rank")
+    if etp_rank is None:
+        etp_rank = _mapping_rank_optional(mapping, task, "tp_rank")
+    num_experts = int(
+        _first_not_none(_attr(task, "num_experts", None), geometry.num_experts, 0)
+    )
+    expert_param_name = str(_attr(mapping, "megatron_param", "") or global_param)
+    expert_number = _parse_expert_number(expert_param_name)
+    if (
+        ep_size is None
+        or ep_rank is None
+        or etp_size is None
+        or etp_rank is None
+        or ep_size <= 0
+        or not (0 <= ep_rank < ep_size)
+        or etp_size <= 0
+        or not (0 <= etp_rank < etp_size)
+        or num_experts <= 0
+        or num_experts % ep_size != 0
+        or expert_number is None
+    ):
+        return None, FullSendReason.EP_ORDER_UNKNOWN
+    # First EP implementation supports ETP=1 only; ETP>1 is sent static FULL.
+    if etp_size != 1 or etp_rank != 0:
+        return None, FullSendReason.EP_ORDER_UNKNOWN
+    local_experts = num_experts // ep_size
+    if local_experts <= 0:
+        return None, FullSendReason.EP_ORDER_UNKNOWN
+    return {
+        "num_experts": num_experts,
+        "ep_rank": ep_rank,
+        "ep_size": ep_size,
+        "etp_rank": etp_rank,
+        "etp_size": etp_size,
+        "local_expert_id": expert_number % local_experts,
+        "local_experts": local_experts,
+    }, None
+
+
 def describe_task_outputs(
     task: Any,
     geometry: ModelGeometry,
@@ -418,6 +527,8 @@ def describe_task_outputs(
     mapping = _attr(task, "mapping", None)
     mapping_type = type(mapping).__name__ if mapping is not None else "None"
     kind = _mapping_kind(mapping, task) if mapping is not None else "unsupported"
+    if kind == "no_output":
+        return ()
     param = _attr(task, "param_weight", None)
     local_shape = (
         tuple(int(d) for d in param.shape)
@@ -457,6 +568,7 @@ def describe_task_outputs(
             _attr(mapping, "megatron_param", ""),
         )
     )
+    is_expert = _mapping_is_expert(mapping)
     if kind in ("gdn_linear_separate", "gdn_linear"):
         keys = (
             ("qkv", "z", "b", "a")
@@ -581,6 +693,56 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
+        if is_expert and kind == "replicated":
+            common, reason = _expert_common_params(mapping, task, geometry, global_param)
+            if common is None or not isinstance(hf_param, str):
+                return static_outputs(
+                    task=task,
+                    mapping=mapping,
+                    task_index=task_index,
+                    reason=reason or FullSendReason.OWNER_UNKNOWN,
+                    geometry=geometry,
+                    local_shape=local_shape,
+                    dtype=dtype,
+                    mapping_type=mapping_type,
+                )
+            descs = []
+            for i in range(common["ep_size"]):
+                global_id = common["local_expert_id"] + common["local_experts"] * i
+                name = _replace_expert_id(hf_param, global_id)
+                if name is None:
+                    return static_outputs(
+                        task=task,
+                        mapping=mapping,
+                        task_index=task_index,
+                        reason=FullSendReason.EP_ORDER_UNKNOWN,
+                        geometry=geometry,
+                        local_shape=local_shape,
+                        dtype=dtype,
+                        mapping_type=mapping_type,
+                    )
+                params = dict(common)
+                params.update(
+                    {
+                        "is_expert": True,
+                        "owner_ep_rank": i,
+                        "global_expert_id": global_id,
+                    }
+                )
+                descs.append(
+                    _OutputDesc(
+                        task_index=task_index,
+                        output_index=i,
+                        hf_name=name,
+                        shape=local_shape,
+                        dtype=dtype,
+                        mapping_type=mapping_type,
+                        kind="replicated",
+                        full_send_reason=None,
+                        params=params,
+                    )
+                )
+            return tuple(descs)
         name = str(hf_param)
         return (
             _OutputDesc(
@@ -610,6 +772,72 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
+        if is_expert:
+            common, reason = _expert_common_params(mapping, task, geometry, global_param)
+            if common is None:
+                return static_outputs(
+                    task=task,
+                    mapping=mapping,
+                    task_index=task_index,
+                    reason=reason or FullSendReason.EP_ORDER_UNKNOWN,
+                    geometry=geometry,
+                    local_shape=local_shape,
+                    dtype=dtype,
+                    mapping_type=mapping_type,
+                )
+            descs = []
+            expert_replicated = kind == "row" and len(local_shape) == 1
+            shard_dim = 0 if kind == "column" else 1
+            if not expert_replicated and shard_dim >= len(local_shape):
+                return static_outputs(
+                    task=task,
+                    mapping=mapping,
+                    task_index=task_index,
+                    reason=FullSendReason.OWNER_UNKNOWN,
+                    geometry=geometry,
+                    local_shape=local_shape,
+                    dtype=dtype,
+                    mapping_type=mapping_type,
+                )
+            for i in range(common["ep_size"]):
+                global_id = common["local_expert_id"] + common["local_experts"] * i
+                name = _replace_expert_id(hf_param, global_id)
+                if name is None:
+                    return static_outputs(
+                        task=task,
+                        mapping=mapping,
+                        task_index=task_index,
+                        reason=FullSendReason.EP_ORDER_UNKNOWN,
+                        geometry=geometry,
+                        local_shape=local_shape,
+                        dtype=dtype,
+                        mapping_type=mapping_type,
+                    )
+                params = dict(common)
+                params.update(
+                    {
+                        "is_expert": True,
+                        "owner_ep_rank": i,
+                        "global_expert_id": global_id,
+                        "shard_dim": shard_dim,
+                        "tp_rank": 0,
+                        "tp_size": 1,
+                    }
+                )
+                descs.append(
+                    _OutputDesc(
+                        task_index=task_index,
+                        output_index=i,
+                        hf_name=name,
+                        shape=local_shape,
+                        dtype=dtype,
+                        mapping_type=mapping_type,
+                        kind="replicated" if expert_replicated else kind,
+                        full_send_reason=None,
+                        params=params,
+                    )
+                )
+            return tuple(descs)
         tp_size = _mapping_rank(mapping, task, "tp_size")
         tp_rank = _mapping_rank(mapping, task, "tp_rank")
         if kind == "row" and len(local_shape) == 1:
@@ -783,6 +1011,65 @@ def describe_task_outputs(
                 dtype=dtype,
                 mapping_type=mapping_type,
             )
+        if is_expert:
+            common, reason = _expert_common_params(mapping, task, geometry, global_param)
+            if common is None:
+                return static_outputs(
+                    task=task,
+                    mapping=mapping,
+                    task_index=task_index,
+                    reason=reason or FullSendReason.EP_ORDER_UNKNOWN,
+                    geometry=geometry,
+                    local_shape=local_shape,
+                    dtype=dtype,
+                    mapping_type=mapping_type,
+                )
+            gate_shape = (local_shape[0] // 2, *local_shape[1:])
+            descs = []
+            output_index = 0
+            for part in ("gate", "up"):
+                for i in range(common["ep_size"]):
+                    global_id = common["local_expert_id"] + common["local_experts"] * i
+                    name = _replace_expert_id(str(hf_param[part]), global_id)
+                    if name is None:
+                        return static_outputs(
+                            task=task,
+                            mapping=mapping,
+                            task_index=task_index,
+                            reason=FullSendReason.EP_ORDER_UNKNOWN,
+                            geometry=geometry,
+                            local_shape=local_shape,
+                            dtype=dtype,
+                            mapping_type=mapping_type,
+                        )
+                    params = dict(common)
+                    params.update(
+                        {
+                            "gate_shape": gate_shape,
+                            "up_shape": gate_shape,
+                            "tp_rank": 0,
+                            "tp_size": 1,
+                            "is_expert": True,
+                            "part": part,
+                            "owner_ep_rank": i,
+                            "global_expert_id": global_id,
+                        }
+                    )
+                    descs.append(
+                        _OutputDesc(
+                            task_index=task_index,
+                            output_index=output_index,
+                            hf_name=name,
+                            shape=gate_shape,
+                            dtype=dtype,
+                            mapping_type=mapping_type,
+                            kind="gated_mlp",
+                            full_send_reason=None,
+                            params=params,
+                        )
+                    )
+                    output_index += 1
+            return tuple(descs)
         tp_size = _mapping_rank(mapping, task, "tp_size")
         tp_rank = _mapping_rank(mapping, task, "tp_rank")
         gate_shape = (local_shape[0] // 2 * tp_size, *local_shape[1:])
@@ -997,6 +1284,13 @@ def _build_regions(desc: _OutputDesc, rank: int, coords: ParallelCoords) -> tupl
     kind = desc.kind
     params = desc.params
     if kind in ("direct", "replicated"):
+        if params.get("is_expert"):
+            if (
+                coords.ep_size != int(params["ep_size"])
+                or coords.ep_rank != int(params["owner_ep_rank"])
+            ):
+                return ()
+            return sharded_regions(rank, 0, desc.shape, 0, 0, 1)
         numel = math.prod(desc.shape)
         owner_pp = params.get("owner_pp_rank")
         owner = ReplicatedOwner(
@@ -1012,6 +1306,20 @@ def _build_regions(desc: _OutputDesc, rank: int, coords: ParallelCoords) -> tupl
             local_range=(0, numel),
         )
     if kind in ("column", "row"):
+        if params.get("is_expert"):
+            if (
+                coords.ep_size != int(params["ep_size"])
+                or coords.ep_rank != int(params["owner_ep_rank"])
+            ):
+                return ()
+            return sharded_regions(
+                rank,
+                0,
+                desc.shape,
+                int(params["shard_dim"]),
+                int(params["tp_rank"]),
+                int(params["tp_size"]),
+            )
         return sharded_regions(
             rank,
             0,
@@ -1073,6 +1381,21 @@ def _build_regions(desc: _OutputDesc, rank: int, coords: ParallelCoords) -> tupl
             tp_size=int(params["tp_size"]),
         )
     if kind == "gated_mlp":
+        if params.get("is_expert"):
+            if (
+                coords.ep_size != int(params["ep_size"])
+                or coords.ep_rank != int(params["owner_ep_rank"])
+            ):
+                return ()
+            gate_regions, up_regions = gated_mlp_regions(
+                rank=rank,
+                local_bit_offset=0,
+                gate_shape=params["gate_shape"],
+                up_shape=params["up_shape"],
+                tp_rank=0,
+                tp_size=1,
+            )
+            return gate_regions if params["part"] == "gate" else up_regions
         gate_regions, up_regions = gated_mlp_regions(
             rank=rank,
             local_bit_offset=0,
@@ -1135,6 +1458,98 @@ class TaskOutputContribution:
     regions: tuple[BitRegion, ...] = ()
 
 
+def preflight_static_task_reasons(
+    tasks: Sequence[Any],
+    bindings_by_task: Mapping[int, LocalBitBinding],
+    *,
+    buffer_param_ids: Sequence[int] = (),
+    geometry: Optional[ModelGeometry] = None,
+    checkpoint_header: Any = None,
+    rank: Optional[int] = None,
+    log: Optional[logging.Logger] = None,
+) -> dict[int, tuple[FullSendReason, str]]:
+    """Startup preflight: module-structure buffers (``expert_bias``) are static FULL.
+
+    Only buffers are classified per rank here (their module structure is
+    identical on all ranks).  A task missing an optimizer binding on some rank
+    is legitimate under DP>1 and is not marked here; no-binding-on-all-ranks is
+    handled globally and consistently by the combine demote step.
+    """
+    log = log or logger
+    buffer_ids = {int(value) for value in buffer_param_ids}
+    reasons: dict[int, tuple[FullSendReason, str]] = {}
+    reason_counts: dict[str, int] = {}
+    output_count = 0
+    total_bytes = 0
+    for task_index, task in enumerate(tasks):
+        param = _attr(task, "param_weight", None)
+        if param is None or task_index in bindings_by_task:
+            continue
+        # Only module-structure-identical buffers are marked here.  A missing
+        # optimizer binding can be legitimate on some DP ranks (small params
+        # live on one DP shard); no-binding-on-any-rank is handled globally by
+        # the combine zero-region degrade.
+        if id(param) not in buffer_ids:
+            continue
+        reason = FullSendReason.PERSISTENT_BUFFER
+        detail = "buffer"
+        reasons[task_index] = (reason, detail)
+        global_name = str(
+            _first_not_none(
+                _attr(task, "global_param_name", None),
+                _attr(task, "param_name", None),
+                _attr(_attr(task, "mapping", None), "megatron_param", ""),
+            )
+        )
+        descs = []
+        if geometry is not None:
+            try:
+                descs = list(
+                    describe_task_outputs(
+                        task, geometry, task_index, checkpoint_header=checkpoint_header
+                    )
+                )
+            except (ContributionError, MappingShapeUnavailable, CheckpointHeaderError):
+                descs = []
+        names: list[str] = []
+        if descs:
+            for desc in descs:
+                names.append(desc.hf_name)
+                output_count += 1
+                elem = torch.empty((), dtype=desc.dtype).element_size()
+                total_bytes += math.prod(desc.shape) * elem
+                reason_counts[reason.name] = reason_counts.get(reason.name, 0) + 1
+        else:
+            hf_param = _attr(_attr(task, "mapping", None), "hf_param", None)
+            name = str(hf_param) if hf_param is not None else global_name
+            names.append(name)
+            output_count += 1
+            total_bytes += int(param.numel()) * int(param.element_size())
+            reason_counts[reason.name] = reason_counts.get(reason.name, 0) + 1
+        for name in names:
+            log.info(
+                "[delta preflight] static FULL hf_name=%s task=%d reason=%s "
+                "detail=%s global_param=%s is_buffer=%s rank=%s",
+                name,
+                task_index,
+                reason.name,
+                detail,
+                global_name,
+                True,
+                rank,
+            )
+    log.info(
+        "[delta preflight] summary rank=%s static_full_tasks=%d "
+        "static_full_outputs=%d static_full_bytes=%d reasons=%s",
+        rank,
+        len(reasons),
+        output_count,
+        total_bytes,
+        reason_counts,
+    )
+    return reasons
+
+
 def build_local_task_contributions(
     tasks: Sequence[Any],
     geometry: ModelGeometry,
@@ -1145,6 +1560,7 @@ def build_local_task_contributions(
     static_excluded: Sequence[str] = (),
     checkpoint_header: Any = None,
     static_full_reason: Optional[FullSendReason] = None,
+    static_task_reasons: Optional[Mapping[int, tuple[FullSendReason, str]]] = None,
 ) -> tuple[TaskOutputContribution, ...]:
     """Build one rank's contribution entries for every final HF output.
 
@@ -1155,12 +1571,56 @@ def build_local_task_contributions(
     export.
     """
     excluded = set(static_excluded)
+    task_reasons = static_task_reasons or {}
     grouped: dict[tuple[str, str], list[_OutputDesc]] = {}
     ungrouped: dict[tuple[int, int], _OutputDesc] = {}
+    no_output_names: set[str] = set()
     for task_index, task in enumerate(tasks):
-        for desc in describe_task_outputs(
+        mapping = _attr(task, "mapping", None)
+        if mapping is not None and _mapping_kind(mapping, task) == "no_output":
+            hf_param = _attr(mapping, "hf_param", None)
+            if isinstance(hf_param, Mapping):
+                no_output_names.update(str(value) for value in hf_param.values())
+            elif hf_param is not None:
+                no_output_names.add(str(hf_param))
+        descs = describe_task_outputs(
             task, geometry, task_index, checkpoint_header=checkpoint_header
-        ):
+        )
+        checked = []
+        for desc in descs:
+            if desc.full_send_reason is None and desc.params.get("is_expert"):
+                desc_ep = int(desc.params.get("ep_size", coords.ep_size))
+                desc_etp = int(desc.params.get("etp_size", coords.etp_size))
+                if desc_ep != coords.ep_size or desc_etp != coords.etp_size:
+                    logger.warning(
+                        "[delta table] static FULL hf_name=%s task=%d "
+                        "reason=%s detail=EP/ETP coords mismatch "
+                        "(mapping ep=%d etp=%d, coords ep=%d etp=%d)",
+                        desc.hf_name,
+                        task_index,
+                        FullSendReason.EP_ORDER_UNKNOWN.name,
+                        desc_ep,
+                        desc_etp,
+                        coords.ep_size,
+                        coords.etp_size,
+                    )
+                    desc = replace(
+                        desc,
+                        full_send_reason=FullSendReason.EP_ORDER_UNKNOWN,
+                        params={},
+                    )
+            checked.append(desc)
+        descs = tuple(checked)
+        reason_entry = task_reasons.get(task_index)
+        if reason_entry is not None:
+            reason, detail = reason_entry
+            forced = []
+            for desc in descs:
+                if desc.full_send_reason is None:
+                    desc = replace(desc, full_send_reason=reason, params={})
+                forced.append(desc)
+            descs = tuple(forced)
+        for desc in descs:
             if desc.hf_name in excluded:
                 continue
             if desc.grouped:
@@ -1207,6 +1667,28 @@ def build_local_task_contributions(
             _make_contribution((emission_task, 0), first, tuple(regions))
         )
     entries.sort(key=lambda item: item.position)
+    # A mapping that emits no output (e.g. _HCAlphaSecondaryMapping) shares its
+    # hf_param with a primary composite output.  If that primary output is ever
+    # countable/delta-capable while the no-output sibling exists, demote it to
+    # static FULL so the shared HF tensor cannot be sent as delta without the
+    # sibling's data.
+    if no_output_names:
+        guarded = []
+        for entry in entries:
+            if entry.hf_name in no_output_names and entry.full_send_reason is None:
+                logger.warning(
+                    "[delta table] static FULL hf_name=%s reason=%s "
+                    "detail=no_output task shares hf_param",
+                    entry.hf_name,
+                    FullSendReason.UNSUPPORTED_MAPPING.name,
+                )
+                entry = replace(
+                    entry,
+                    full_send_reason=FullSendReason.UNSUPPORTED_MAPPING,
+                    regions=(),
+                )
+            guarded.append(entry)
+        entries = guarded
     if static_full_reason is not None:
         entries = [
             replace(
@@ -1330,6 +1812,18 @@ def combine_rank_contributions(
                 continue
             if entry.regions:
                 builder.add_regions(tid, entry.regions)
+    # Any countable output with no regions on any rank cannot be a delta;
+    # degrade it globally via the builder method and log each tensor.
+    demoted = builder.demote_uncovered_to_full(
+        FullSendReason.TRACKER_UNAVAILABLE
+    )
+    for hf_name in demoted:
+        logger.warning(
+            "[delta table] static FULL hf_name=%s reason=%s detail=%s",
+            hf_name,
+            FullSendReason.TRACKER_UNAVAILABLE.name,
+            "zero regions across all ranks (no binding or EP owner mismatch)",
+        )
     table = builder.build(
         local_bit_lengths={int(k): int(v) for k, v in local_bit_lengths.items()},
         local_valid_ranges={
@@ -1368,6 +1862,7 @@ def build_table_collectively(
     static_excluded: Sequence[str] = (),
     checkpoint_header: Any = None,
     static_full_reason: Optional[FullSendReason] = None,
+    static_task_reasons: Optional[Mapping[int, tuple[FullSendReason, str]]] = None,
 ) -> ContributionBuildResult:
     """Exchange per-rank contributions on ``group`` and build an identical table.
 
@@ -1383,6 +1878,7 @@ def build_table_collectively(
         static_excluded=static_excluded,
         checkpoint_header=checkpoint_header,
         static_full_reason=static_full_reason,
+        static_task_reasons=static_task_reasons,
     )
     payload = RankContributionInput(
         rank=rank,
@@ -1447,6 +1943,7 @@ def build_table_or_fallback(
     static_excluded: Sequence[str] = (),
     checkpoint_header: Any = None,
     static_full_reason: Optional[FullSendReason] = None,
+    static_task_reasons: Optional[Mapping[int, tuple[FullSendReason, str]]] = None,
 ) -> tuple[Optional[ContributionBuildResult], Optional[str]]:
     """Collective table build that turns unknown-mapping header failures into
     a consistent fallback signal on every training rank."""
@@ -1462,6 +1959,7 @@ def build_table_or_fallback(
             static_excluded=static_excluded,
             checkpoint_header=checkpoint_header,
             static_full_reason=static_full_reason,
+            static_task_reasons=static_task_reasons,
         )
         payload = RankContributionInput(
             rank=rank,

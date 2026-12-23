@@ -292,6 +292,33 @@ def test_full_recording_then_delta_apply_matches_full_reload_bitwise():
     assert torch.equal(model.row.weight, reference.row.weight)
 
 
+def test_apply_stream_rechecks_derived_cache_each_delta_round():
+    model, old_sources, recording = _record()
+    new_sources = clone_sources(old_sources)
+    new_map = sources_to_dict(new_sources)
+    new_map["col.weight"][0, 0] += 7.0
+    encodings = (
+        TensorEncoding.DELTA,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+        TensorEncoding.SKIP,
+    )
+    frames = _build_frames(old_sources, new_sources, encodings, recording.table_epoch)
+    control = _control_for(recording, encodings)
+    # A cache created lazily after recording must be detected before delta writes.
+    model.col._hc_attn_tf32_parts = torch.zeros(1)
+    with pytest.raises(direct_write.DirectWriteError, match="receiver preflight failed"):
+        apply_stream(
+            model,
+            frames,
+            recording,
+            control=control,
+            expected_device="cpu",
+        )
+
+
 def test_pure_direct_round_still_calls_post_load_weights_and_refreshes_cache():
     model, old_sources, recording = _record()
     new_sources = clone_sources(old_sources)
@@ -510,7 +537,8 @@ def _full_frames(sources, *, table_epoch, attempt_id):
     return [(payload, data_meta), (torch.empty(0, dtype=torch.uint8), end_meta)]
 
 
-def test_channel_loader_full_recording_then_delta_round():
+def test_channel_loader_full_recording_then_delta_round(monkeypatch):
+    monkeypatch.setattr(channel_loader, "default_expected_device", lambda: torch.device("cpu"))
     old_sources = make_fake_sources(0)
     new_sources = clone_sources(old_sources)
     sources_to_dict(new_sources)["col.weight"][0, 0] += 11.0
@@ -985,7 +1013,8 @@ def test_apply_rejects_short_bit_length_spec_before_any_write():
     assert model.post_load_calls == before_post
 
 
-def test_full_round_missing_end_frame_does_not_replace_recording():
+def test_full_round_missing_end_frame_does_not_replace_recording(monkeypatch):
+    monkeypatch.setattr(channel_loader, "default_expected_device", lambda: torch.device("cpu"))
     old_sources = make_fake_sources(0)
     manifest = list(MANIFEST_ENTRIES)
     digest = manifest_digest(manifest)

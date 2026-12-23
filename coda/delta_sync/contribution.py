@@ -35,7 +35,7 @@ import hashlib
 import itertools
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Iterator, Mapping, Optional, Sequence
 
 import torch
@@ -122,6 +122,9 @@ class ParallelCoords:
     pp_rank: int = 0
     dp_cp_rank: int = 0
     dp_cp_size: int = 1
+    ep_rank: int = 0
+    ep_size: int = 1
+    etp_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,6 +561,21 @@ class ContributionTableBuilder:
 
     def add_regions(self, tensor_id: int, regions: Iterable[BitRegion]) -> None:
         self._regions[tensor_id].extend(regions)
+
+    def demote_uncovered_to_full(
+        self, reason: FullSendReason = FullSendReason.TRACKER_UNAVAILABLE
+    ) -> tuple[str, ...]:
+        """Mark countable outputs with no non-empty regions as static FULL."""
+        demoted: list[str] = []
+        for tid, spec in enumerate(list(self._specs)):
+            if spec.full_send_reason is not None:
+                continue
+            if any(region.bit_length for region in self._regions[tid]):
+                continue
+            self._specs[tid] = replace(spec, full_send_reason=reason)
+            self._regions[tid] = []
+            demoted.append(spec.hf_name)
+        return tuple(demoted)
 
     def build(
         self,

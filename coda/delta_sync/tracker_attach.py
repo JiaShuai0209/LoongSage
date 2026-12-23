@@ -211,11 +211,28 @@ def initialize_delta_tracker(
 def delta_coords(parallel_state: Any, dist_module: Any) -> ParallelCoords:
     """Build ParallelCoords from Megatron parallel state; never falls back."""
     dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+    ep_rank_getter = getattr(parallel_state, "get_expert_model_parallel_rank", None)
+    ep_size_getter = getattr(
+        parallel_state, "get_expert_model_parallel_world_size", None
+    )
+    if not callable(ep_size_getter):
+        ep_size_getter = getattr(
+            parallel_state, "get_expert_model_parallel_size", None
+        )
+    ep_rank = int(ep_rank_getter()) if callable(ep_rank_getter) else 0
+    ep_size = int(ep_size_getter()) if callable(ep_size_getter) else 1
+    etp_size_getter = getattr(
+        parallel_state, "get_expert_tensor_parallel_world_size", None
+    )
+    etp_size = int(etp_size_getter()) if callable(etp_size_getter) else 1
     return ParallelCoords(
         tp_rank=int(parallel_state.get_tensor_model_parallel_rank()),
         pp_rank=int(parallel_state.get_pipeline_model_parallel_rank()),
         dp_cp_rank=int(dist_module.get_rank(group=dp_cp_group)),
         dp_cp_size=int(dist_module.get_world_size(group=dp_cp_group)),
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        etp_size=etp_size,
     )
 
 class TrackerUnavailable(RuntimeError):

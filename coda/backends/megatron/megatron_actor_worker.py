@@ -26,6 +26,7 @@ from coda.delta_sync.round_runner import (
 from coda.delta_sync.table_adapter import (
     ModelGeometry,
     build_table_or_fallback,
+    preflight_static_task_reasons,
     select_weight_sync_capability,
 )
 from coda.delta_sync.tracker_attach import delta_coords, initialize_delta_tracker
@@ -193,6 +194,7 @@ class MegatronActorWorker(MegatronTrainWorker):
         self._delta_geometry: ModelGeometry | None = None
         self._delta_tasks_cache = None
         self._delta_checkpoint_header = None
+        self._delta_static_task_reasons = {}
         mode = self._delta_config.mode
         if mode is not TransferMode.C:
             self._delta_tracker_reason = FullSendReason.DELTA_DISABLED
@@ -252,6 +254,7 @@ class MegatronActorWorker(MegatronTrainWorker):
                 (bitmap_bytes + scratch_bytes) / 1_000_000_000.0,
             )
             self._log_delta_startup_full_model()
+            self._run_delta_startup_preflight()
         else:
             self._delta_tracker_reason = init.reason
             logger.info(
@@ -260,6 +263,36 @@ class MegatronActorWorker(MegatronTrainWorker):
                 init.reason,
                 init.detail,
             )
+
+    def _delta_buffer_param_ids(self) -> set[int]:
+        """Ids of model buffers (e.g. router expert_bias) for static FULL preflight."""
+        ids: set[int] = set()
+        models = self.model if isinstance(self.model, (list, tuple)) else [self.model]
+        for model in models:
+            try:
+                for _name, buffer in model.named_buffers():
+                    ids.add(id(buffer))
+            except (AttributeError, RuntimeError):
+                continue
+        return ids
+
+    def _run_delta_startup_preflight(self) -> None:
+        if self._delta_tracker is None or self._delta_attached is None:
+            return
+        tasks = self._delta_tasks_cache
+        if tasks is None:
+            tasks = self._delta_tasks_cache = self._delta_task_list()
+        bindings = self._delta_attached.bindings_for_tasks(tasks)
+        reasons = preflight_static_task_reasons(
+            tasks,
+            bindings,
+            buffer_param_ids=self._delta_buffer_param_ids(),
+            geometry=self._delta_model_geometry(),
+            checkpoint_header=self._delta_checkpoint_header,
+            rank=self.rank,
+            log=logger,
+        )
+        self._delta_static_task_reasons = reasons
 
     def _log_delta_startup_full_model(self) -> None:
         """Log the full-model byte size once at startup when available."""
@@ -408,6 +441,7 @@ class MegatronActorWorker(MegatronTrainWorker):
                     or FullSendReason.TRACKER_UNAVAILABLE
                 )
             ),
+            static_task_reasons=self._delta_static_task_reasons,
         )
         if result is None:
             raise RuntimeError(f"delta contribution table unavailable: {error}")
