@@ -69,6 +69,7 @@ class WeightSyncReport:
     receiver_failure: str = ""
     receiver_failed_ranks: tuple[int, ...] = ()
     full_send_reason: Optional[FullSendReason] = None
+    round_force_reason: Optional[str] = None
     full_reason_counts: dict[str, int] = field(default_factory=dict)
     planned_skip: int = 0
     planned_delta: int = 0

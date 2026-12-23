@@ -52,6 +52,7 @@ def _settings(**overrides):
         use_fault_tolerance=True,
         dense_fallback_byte_ratio=0.8,
         index_encoding=True,
+        periodic_full_interval=10,
     )
     base.update(overrides)
     return WeightSyncSettings(**base)
@@ -188,6 +189,16 @@ def _commit_items(plan, *, success=True, attempt=None, target=None):
 
 def _post_commit_plan(plan):
     return plan
+
+
+def _complete_round(state, plan):
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(plan, reports=_receiver_reports(plan)),
+        rollout_results=_engine_items(plan),
+    )
+    assert outcome.success, outcome.error
+    assert state.commit_round(plan, _commit_items(plan)) is True
 
 
 def _ready_state(**settings):
@@ -476,6 +487,186 @@ def test_non_delta_config_always_full():
     assert plan.force_full_reason is FullSendReason.DELTA_DISABLED
 
 
+@pytest.mark.parametrize(
+    "interval, expected",
+    [
+        (0, ["FULL", "DELTA", "DELTA", "DELTA", "DELTA", "DELTA"]),
+        (1, ["FULL", "DELTA", "FULL", "DELTA", "FULL", "DELTA"]),
+        (
+            3,
+            [
+                "FULL",
+                "DELTA",
+                "DELTA",
+                "DELTA",
+                "FULL",
+                "DELTA",
+                "DELTA",
+                "DELTA",
+                "FULL",
+            ],
+        ),
+    ],
+)
+def test_periodic_full_interval_session_sequences(interval, expected):
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=interval)
+    )
+    for index, mode_name in enumerate(expected):
+        plan = state.begin_round()
+        expected_mode = SyncMode.FULL if mode_name == "FULL" else SyncMode.DELTA
+        assert plan.sync_mode is expected_mode
+        if index == 0:
+            assert plan.force_full_reason is FullSendReason.MANDATORY_RELOAD
+        elif expected_mode is SyncMode.FULL:
+            assert plan.force_full_reason is FullSendReason.PERIODIC_RESYNC
+        else:
+            assert plan.force_full_reason is None
+        _complete_round(state, plan)
+
+
+def test_periodic_resync_other_reasons_win_and_full_resets_counter():
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=3)
+    )
+    _complete_round(state, state.begin_round())
+    assert state._delta_commits_since_full == 0
+    for count in (1, 2, 3):
+        plan = state.begin_round()
+        assert plan.sync_mode is SyncMode.DELTA
+        _complete_round(state, plan)
+        assert state._delta_commits_since_full == count
+
+    plan = state.begin_round(new_engines=True)
+    assert plan.sync_mode is SyncMode.FULL
+    assert plan.force_full_reason is FullSendReason.MANDATORY_RELOAD
+    _complete_round(state, plan)
+    assert state._delta_commits_since_full == 0
+    plan = state.begin_round()
+    assert plan.sync_mode is SyncMode.DELTA
+    _complete_round(state, plan)
+    for _ in range(2):
+        _complete_round(state, state.begin_round())
+    assert state._delta_commits_since_full == 3
+
+    rules = _rules().to_dict()
+    plan = state.begin_round(receiver_rules=rules)
+    assert plan.sync_mode is SyncMode.FULL
+    assert plan.force_full_reason is FullSendReason.RECEIVER_RULES_CHANGED
+    _complete_round(state, plan)
+    assert state._delta_commits_since_full == 0
+    plan = state.begin_round()
+    assert plan.sync_mode is SyncMode.DELTA
+    _complete_round(state, plan)
+    for _ in range(2):
+        _complete_round(state, state.begin_round())
+    assert state._delta_commits_since_full == 3
+
+    plan = state.begin_round()
+    assert plan.sync_mode is SyncMode.FULL
+    assert plan.force_full_reason is FullSendReason.PERIODIC_RESYNC
+    meta = _mod.build_weight_sync_channel_meta(
+        plan,
+        state.settings,
+        world_size=4,
+        train_world_size=2,
+        master_addr="127.0.0.1",
+        gloo_port=29500,
+        recreate=False,
+    )
+    assert meta.force_full_reason == "PERIODIC_RESYNC"
+
+
+def test_periodic_counter_unchanged_when_round_fails():
+    # FULL round failure.
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=3)
+    )
+    plan = state.begin_round()
+    outcome = state.evaluate_round(
+        plan,
+        train_results=_train_items(
+            plan,
+            reports=_receiver_reports(plan),
+            train_success=False,
+            error="boom",
+        ),
+        rollout_results=_engine_items(plan),
+    )
+    assert not outcome.success
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(plan, outcome)
+    assert state._delta_commits_since_full == 0
+
+    # DELTA round evaluation failure after one committed DELTA.
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=3)
+    )
+    _complete_round(state, state.begin_round())
+    delta = state.begin_round()
+    assert delta.sync_mode is SyncMode.DELTA
+    _complete_round(state, delta)
+    assert state._delta_commits_since_full == 1
+    failed_delta = state.begin_round()
+    assert failed_delta.sync_mode is SyncMode.DELTA
+    outcome = state.evaluate_round(
+        failed_delta,
+        train_results=_train_items(
+            failed_delta,
+            reports=_receiver_reports(failed_delta),
+            train_success=False,
+            error="boom",
+        ),
+        rollout_results=_engine_items(failed_delta),
+    )
+    assert not outcome.success
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(failed_delta, outcome)
+    assert state._delta_commits_since_full == 1
+
+    # DELTA commit failure.
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=3)
+    )
+    _complete_round(state, state.begin_round())
+    delta = state.begin_round()
+    outcome = state.evaluate_round(
+        delta,
+        train_results=_train_items(delta, reports=_receiver_reports(delta)),
+        rollout_results=_engine_items(delta),
+    )
+    assert outcome.success
+    with pytest.raises(WeightSyncFailStop):
+        state.commit_round(delta, _commit_items(delta, success=False))
+    assert state._delta_commits_since_full == 0
+
+    # Periodic FULL round failure keeps the count at K.
+    state = WeightSyncCommitStateMachine(
+        _settings(periodic_full_interval=3)
+    )
+    _complete_round(state, state.begin_round())
+    for _ in range(3):
+        _complete_round(state, state.begin_round())
+    assert state._delta_commits_since_full == 3
+    periodic = state.begin_round()
+    assert periodic.sync_mode is SyncMode.FULL
+    assert periodic.force_full_reason is FullSendReason.PERIODIC_RESYNC
+    outcome = state.evaluate_round(
+        periodic,
+        train_results=_train_items(
+            periodic,
+            reports=_receiver_reports(periodic),
+            train_success=False,
+            error="boom",
+        ),
+        rollout_results=_engine_items(periodic),
+    )
+    assert not outcome.success
+    with pytest.raises(WeightSyncFailStop):
+        state.fail_round(periodic, outcome)
+    assert state._delta_commits_since_full == 3
+
+
 def test_collect_with_timeout_separates_pending_errors_and_values():
     refs = ["a", "b", "c"]
     calls = []
@@ -725,3 +916,4 @@ def test_channel_meta_carries_configured_timeout():
     assert meta.target_version == plan.target_version
     assert meta.mode is plan.mode
     assert meta.sync_mode is plan.sync_mode
+    assert meta.force_full_reason == plan.force_full_reason.name == "MANDATORY_RELOAD"

@@ -405,3 +405,130 @@ def test_actor_advantages_source(monkeypatch, critic_enable):
     else:
         assert calls == ["estimator", ("train", own_advs)]
         assert rollout_data["adv_metrics"] == {"train/adv_zero_ratio": 0.0}
+
+def test_actor_update_weights_round_force_reason(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch as _torch
+
+    from coda.delta_sync.reports import WeightSyncReport
+    from coda.delta_sync.types import FullSendReason, TensorEncoding
+    from coda.transfer_mesh import ChannelMeta, SyncMode, TransferMode
+
+    monkeypatch.setattr(_torch.distributed, "get_rank", lambda *a, **k: 0)
+    monkeypatch.setattr(_torch.distributed, "get_world_size", lambda *a, **k: 1)
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.print_memory",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.create_sender_channel",
+        lambda meta: SimpleNamespace(rank=0, src_rank=0),
+    )
+
+    def make_worker(*, tracker, tracker_reason):
+        worker = MegatronActorWorker.__new__(MegatronActorWorker)
+        worker.rank = 0
+        worker.params_offloaded = False
+        worker.offloaded = False
+        worker._delta_tracker = tracker
+        worker._delta_tracker_reason = tracker_reason
+        worker._delta_rules_seen_digest = ""
+        worker._delta_config = SimpleNamespace(
+            dense_fallback_byte_ratio=0.8, index_encoding=True
+        )
+        worker._hf_export_names = None
+        worker._ensure_delta_table = lambda meta: (
+            SimpleNamespace(table=object(), groups=(), mapping_types=()),
+            None,
+            "",
+        )
+        worker._finish_weight_sync = lambda report: report
+        worker._log_ws_timing = lambda *a, **k: None
+        return worker
+
+    reported = []
+    plans = []
+
+    def fake_full_plan(table, meta, *, reason=None, groups=None):
+        plans.append(("full", reason))
+        reported.append(("full_meta", meta))
+        return SimpleNamespace(
+            reasons=[FullSendReason.UNSUPPORTED_MAPPING],
+            encodings=[TensorEncoding.FULL],
+        )
+
+    def fake_delta_plan(table, tracker, meta, **kwargs):
+        plans.append(("delta", kwargs.get("force_full_reason")))
+        return SimpleNamespace(
+            reasons=[FullSendReason.UNSUPPORTED_MAPPING],
+            encodings=[TensorEncoding.FULL] * 2,
+        )
+
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.build_full_plan",
+        fake_full_plan,
+    )
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.build_delta_plan",
+        fake_delta_plan,
+    )
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.build_round_control",
+        lambda *a, **k: SimpleNamespace(),
+    )
+
+    def fake_run_packed(
+        export_fn,
+        table,
+        plan,
+        tracker,
+        channel,
+        control,
+        **kwargs,
+    ):
+        report = WeightSyncReport(
+            rank=0,
+            sync_mode=kwargs.get("sync_mode", SyncMode.FULL),
+            success=True,
+        )
+        return report, SimpleNamespace(), set()
+
+    monkeypatch.setattr(
+        "coda.backends.megatron.megatron_actor_worker.run_packed_round",
+        fake_run_packed,
+    )
+
+    full_meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=2,
+        train_world_size=1,
+        mode=TransferMode.C,
+        protocol_version=3,
+        sync_mode=SyncMode.FULL,
+        delta_enabled=True,
+        force_full_reason="PERIODIC_RESYNC",
+    )
+    worker = make_worker(tracker=object(), tracker_reason=None)
+    report = worker.update_weights(full_meta)
+    assert plans[-1] == ("full", FullSendReason.PERIODIC_RESYNC)
+    assert report.round_force_reason == "PERIODIC_RESYNC"
+    assert report.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+
+    delta_meta = ChannelMeta(
+        master_addr="127.0.0.1",
+        world_size=2,
+        train_world_size=1,
+        mode=TransferMode.C,
+        protocol_version=3,
+        sync_mode=SyncMode.DELTA,
+        delta_enabled=True,
+    )
+    worker = make_worker(
+        tracker=None, tracker_reason=FullSendReason.TRACKER_UNAVAILABLE
+    )
+    report = worker.update_weights(delta_meta)
+    assert plans[-1] == ("delta", FullSendReason.TRACKER_UNAVAILABLE)
+    assert report.round_force_reason == "TRACKER_UNAVAILABLE"
+    assert report.full_send_reason is FullSendReason.UNSUPPORTED_MAPPING
+

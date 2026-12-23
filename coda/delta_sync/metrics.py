@@ -118,6 +118,7 @@ def format_weight_sync_log(
     receiver_reports = list(source.rollout_reports)
     details = {
         "sync_mode": source.sync_mode.value,
+        "round_force_reason": source.round_force_reason,
         "full_reason": reason_counts,
         "skip_tensors": int(source.planned_skip),
         "delta_tensors": int(source.planned_delta),

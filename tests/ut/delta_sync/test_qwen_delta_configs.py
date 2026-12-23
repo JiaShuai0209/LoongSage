@@ -41,6 +41,7 @@ def test_default_config_keeps_delta_disabled_in_mode_a():
     assert "timeout" in ds and ds["timeout"] > 0
     assert "audit_freq" not in ds
     assert "dense_fallback_byte_ratio" in ds
+    assert ds["periodic_full_interval"] == 10
 
 
 def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
@@ -59,17 +60,20 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
                 "timeout": 12.5,
                 "dense_fallback_byte_ratio": 0.7,
                 "index_encoding": True,
+                "periodic_full_interval": 10,
             }
         },
     }
     parsed = parse_delta_sync_config(base)
     assert parsed.mode is TransferMode.C
     assert parsed.timeout_seconds == 12.5
+    assert parsed.periodic_full_interval == 10
     settings = WeightSyncSettings.from_config(
         base, train_world_size=2, rollout_world_size=4, rollout_engine_count=2
     )
     assert settings.mode is TransferMode.C
     assert settings.delta_capable and settings.delta_enabled
+    assert settings.periodic_full_interval == 10
     assert settings.protocol_version == PROTOCOL_VERSION
     settings_a = WeightSyncSettings.from_config(
         {**base, "transfer_mesh": {"delta_sync": {**base["transfer_mesh"]["delta_sync"], "mode": "A"}}},
@@ -96,6 +100,30 @@ def test_strict_delta_config_parser_rejects_missing_and_invalid_values():
     }
     with pytest.raises((KeyError, AttributeError)):
         parse_delta_sync_config(missing)
+    missing_periodic = {
+        **base,
+        "transfer_mesh": {
+            "delta_sync": {
+                k: v
+                for k, v in base["transfer_mesh"]["delta_sync"].items()
+                if k != "periodic_full_interval"
+            }
+        },
+    }
+    with pytest.raises(KeyError, match="periodic_full_interval"):
+        parse_delta_sync_config(missing_periodic)
+    for invalid in (-1, True, 1.5, "10"):
+        bad_periodic = {
+            **base,
+            "transfer_mesh": {
+                "delta_sync": {
+                    **base["transfer_mesh"]["delta_sync"],
+                    "periodic_full_interval": invalid,
+                }
+            },
+        }
+        with pytest.raises(ValueError, match="periodic_full_interval"):
+            parse_delta_sync_config(bad_periodic)
 
 
 CASES = {
@@ -232,6 +260,7 @@ def test_delta_sync_topology_gates_reject_colocate_bc_and_fully_async_c():
                     "timeout": 10.0,
                     "dense_fallback_byte_ratio": 0.8,
                     "index_encoding": True,
+                    "periodic_full_interval": 10,
                 }
             },
         }

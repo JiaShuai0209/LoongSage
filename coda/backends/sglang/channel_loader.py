@@ -156,6 +156,8 @@ def load_full_round(model: torch.nn.Module, channel, meta) -> FullLoadResult | N
     """Full round: baseline raw path or v2 control+recording+validated stream."""
     from coda.backends.sglang.direct_write import record_full_load
 
+    # A new full load supersedes any previous recording even if it fails midway.
+    model._coda_delta_recording = None
     if not getattr(meta, "delta_enabled", False):
         # A/B baseline path: legacy full load only; no recording and no control frame.
         model.load_weights(channel.get_iterator())

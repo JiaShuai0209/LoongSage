@@ -220,6 +220,11 @@ def build_weight_sync_channel_meta(
         target_version=plan.target_version,
         group_epoch=plan.group_epoch,
         receiver_rules=plan.receiver_rules,
+        force_full_reason=(
+            plan.force_full_reason.name
+            if plan.force_full_reason is not None
+            else None
+        ),
     )
 
 
@@ -244,6 +249,7 @@ class WeightSyncCommitStateMachine:
         self._receiver_rules: Optional[dict] = None
         self._last_round_all_committed = False
         self._last_committed_table_epoch: Optional[int] = None
+        self._delta_commits_since_full: int = 0
         self._failed_stop_error: Optional[str] = None
 
     @property
@@ -323,6 +329,15 @@ class WeightSyncCommitStateMachine:
             or self._last_committed_table_epoch != self.table_epoch
         ):
             force_reason = FullSendReason.MANDATORY_RELOAD
+
+        if (
+            self.settings.delta_capable
+            and force_reason is None
+            and self.settings.periodic_full_interval > 0
+            and self._delta_commits_since_full
+            >= self.settings.periodic_full_interval
+        ):
+            force_reason = FullSendReason.PERIODIC_RESYNC
 
         if self.settings.delta_capable and force_reason is None:
             sync_mode = SyncMode.DELTA
@@ -696,4 +711,8 @@ class WeightSyncCommitStateMachine:
         self.committed_version = plan.target_version
         self._last_committed_table_epoch = plan.table_epoch
         self._last_round_all_committed = True
+        if plan.sync_mode is SyncMode.DELTA:
+            self._delta_commits_since_full += 1
+        else:
+            self._delta_commits_since_full = 0
         return True

@@ -890,14 +890,32 @@ class MegatronActorWorker(MegatronTrainWorker):
                 rules_digest,
                 self._delta_tracker_reason,
             )
+            raw_meta_reason = getattr(channel_meta, "force_full_reason", None)
+            meta_force_reason = None
+            if raw_meta_reason is not None:
+                if isinstance(raw_meta_reason, FullSendReason):
+                    meta_force_reason = raw_meta_reason
+                else:
+                    try:
+                        meta_force_reason = FullSendReason[str(raw_meta_reason)]
+                    except KeyError as exc:
+                        raise ValueError(
+                            f"invalid ChannelMeta.force_full_reason {raw_meta_reason!r}"
+                        ) from exc
             plan_start = time.perf_counter()
             if channel_meta.sync_mode is SyncMode.FULL:
+                effective_full_reason = (
+                    meta_force_reason
+                    or force_reason
+                    or FullSendReason.MANDATORY_RELOAD
+                )
                 plan = build_full_plan(
                     table,
                     channel_meta,
-                    reason=force_reason or FullSendReason.MANDATORY_RELOAD,
+                    reason=effective_full_reason,
                     groups=result.groups,
                 )
+                round_force_reason = effective_full_reason.name
             else:
                 plan = build_delta_plan(
                     table,
@@ -909,6 +927,11 @@ class MegatronActorWorker(MegatronTrainWorker):
                     index_encoding=self._delta_config.index_encoding,
                     groups=result.groups,
                     force_full_reason=force_reason,
+                )
+                round_force_reason = (
+                    (meta_force_reason or force_reason).name
+                    if (meta_force_reason or force_reason) is not None
+                    else None
                 )
             plan_s = time.perf_counter() - plan_start
             control_start = time.perf_counter()
@@ -936,6 +959,7 @@ class MegatronActorWorker(MegatronTrainWorker):
             )
             run_round_s = time.perf_counter() - run_start
             report.rank = self.rank
+            report.round_force_reason = round_force_reason
             if plan is not None:
                 plan_reasons = [r for r in plan.reasons if r is not None]
                 if plan_reasons and report.full_send_reason is None:

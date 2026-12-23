@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from coda.backends.sglang import channel_loader
 from coda.backends.sglang.direct_write import apply_stream
 from coda.backends.sglang.channel_loader import (
     load_delta_round,
@@ -906,3 +907,66 @@ def test_loader_failure_report_is_exchanged_before_reraising():
     assert report.target_version == 9
     assert report.sync_mode is SyncMode.DELTA
     assert "before a full recording round" in report.error
+
+
+def test_failed_full_round_clears_previous_recording(monkeypatch):
+    from tests.ut.backends.sglang.test_direct_write import _full_frames
+    from tests.ut.backends.sglang._fake_sglang_model import (
+        MANIFEST_ENTRIES,
+        FakeSGLangModelV4,
+        make_fake_sources,
+    )
+
+    monkeypatch.setattr(channel_loader, "default_expected_device", lambda: torch.device("cpu"))
+    old_sources = make_fake_sources(0)
+    manifest = list(MANIFEST_ENTRIES)
+    control = RoundControl(
+        sync_mode=SyncMode.FULL,
+        protocol_version=3,
+        table_epoch=9,
+        attempt_id=1,
+        base_version=0,
+        target_version=0,
+        group_epoch=0,
+        manifest=manifest,
+        manifest_digest=manifest_digest(manifest),
+    )
+    frames = _full_frames(old_sources, table_epoch=9, attempt_id=1)
+
+    class _Channel:
+        rank = 2
+
+        def __init__(self):
+            self.exchanged = []
+
+        def receive_round_control(self, **kwargs):
+            return control
+
+        def iter_frames(self, **kwargs):
+            yield from frames
+
+        def exchange_rollout_reports(self, report):
+            self.exchanged.append(report)
+            return []
+
+    class _FailingModel(FakeSGLangModelV4):
+        def load_weights(self, weights):
+            for _name, _tensor in weights:
+                raise RuntimeError("boom during full load")
+
+    model = _FailingModel(tp_rank=0, tp_size=2)
+    model._coda_delta_recording = object()  # stale previous recording
+    channel = _Channel()
+    meta = _meta(
+        TransferMode.C,
+        sync_mode=SyncMode.FULL,
+        attempt=1,
+        base=0,
+        target=0,
+    )
+    with pytest.raises(RuntimeError, match="boom during full load"):
+        receive_round_with_report(model, channel, meta)
+    assert model._coda_delta_recording is None
+    assert len(channel.exchanged) == 1
+    assert channel.exchanged[0].success is False
+

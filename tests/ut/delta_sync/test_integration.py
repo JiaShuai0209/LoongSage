@@ -167,6 +167,7 @@ def _full_config(mode="C"):
                 "timeout": 10.0,
                 "dense_fallback_byte_ratio": 0.8,
                 "index_encoding": True,
+                "periodic_full_interval": 10,
             }
         },
     }
@@ -1620,6 +1621,79 @@ def test_tracker_unavailable_table_marks_all_outputs_static_full():
     plan = build_full_plan(result.table, meta)
     assert plan.encoding_for(0) is TensorEncoding.FULL
     assert plan.reason_for(0) is FullSendReason.TRACKER_UNAVAILABLE
+
+    delta_session_plan = build_delta_plan(
+        result.table,
+        None,
+        meta,
+        rank=0,
+        group=None,
+        force_full_reason=FullSendReason.TRACKER_UNAVAILABLE,
+    )
+    assert delta_session_plan.encoding_for(0) is TensorEncoding.FULL
+    assert delta_session_plan.reason_for(0) is FullSendReason.TRACKER_UNAVAILABLE
+
+
+def test_tracker_unavailable_delta_session_encodes_every_tensor_full():
+    geometry = ModelGeometry()
+    ranks = [0, 1]
+    tasks = {
+        rank: [
+            _task(
+                _mapping(
+                    "DirectMapping",
+                    hf_param="first.weight",
+                    tp_rank=rank,
+                    tp_size=2,
+                    ep_rank=0,
+                    ep_size=1,
+                    etp_rank=0,
+                    etp_size=1,
+                ),
+                (2, 2),
+            ),
+            _task(
+                _mapping(
+                    "DirectMapping",
+                    hf_param="second.weight",
+                    tp_rank=rank,
+                    tp_size=2,
+                    ep_rank=0,
+                    ep_size=1,
+                    etp_rank=0,
+                    etp_size=1,
+                ),
+                (2, 2),
+            ),
+        ]
+        for rank in ranks
+    }
+    coords = {rank: ParallelCoords(tp_rank=rank) for rank in ranks}
+    bindings = {
+        rank: {
+            0: LocalBitBinding(param_range=(0, 4), local_bit_start=0),
+            1: LocalBitBinding(param_range=(0, 4), local_bit_start=4),
+        }
+        for rank in ranks
+    }
+    result = _build_table(tasks, geometry, coords, bindings_by_rank=bindings)
+    meta = SimpleNamespace(
+        table_epoch=1, attempt_id=2, base_version=0, sync_mode="delta"
+    )
+    plan = build_delta_plan(
+        result.table,
+        None,
+        meta,
+        rank=0,
+        group=None,
+        force_full_reason=FullSendReason.TRACKER_UNAVAILABLE,
+    )
+    assert result.table.tensor_count == 2
+    assert all(enc is TensorEncoding.FULL for enc in plan.encodings)
+    assert all(
+        plan.reason_for(tid) is FullSendReason.TRACKER_UNAVAILABLE
+        for tid in range(result.table.tensor_count)
+    )
 
 
 def test_broad_exception_handlers_restricted_to_report_and_wait_boundaries():

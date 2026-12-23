@@ -19,6 +19,7 @@ class DeltaSyncConfig:
     timeout_seconds: float
     dense_fallback_byte_ratio: float
     index_encoding: bool
+    periodic_full_interval: int
 
 
 def required_config(obj: Any, path: str) -> Any:
@@ -60,6 +61,19 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
     index_encoding = bool(
         required_config(config, "transfer_mesh.delta_sync.index_encoding")
     )
+    periodic_raw = required_config(
+        config, "transfer_mesh.delta_sync.periodic_full_interval"
+    )
+    if isinstance(periodic_raw, bool) or not isinstance(periodic_raw, int):
+        raise ValueError(
+            "transfer_mesh.delta_sync.periodic_full_interval must be an int >= 0, "
+            f"got {periodic_raw!r}"
+        )
+    if periodic_raw < 0:
+        raise ValueError(
+            "transfer_mesh.delta_sync.periodic_full_interval must be >= 0, "
+            f"got {periodic_raw}"
+        )
     colocate = bool(required_config(config, "colocate"))
     fully_async = bool(required_config(config, "fully_async.enable"))
     if mode is TransferMode.C and colocate:
@@ -76,6 +90,7 @@ def parse_delta_sync_config(config: Any) -> DeltaSyncConfig:
         timeout_seconds=timeout,
         dense_fallback_byte_ratio=dense_ratio,
         index_encoding=index_encoding,
+        periodic_full_interval=periodic_raw,
     )
 
 
@@ -90,6 +105,7 @@ class WeightSyncSettings:
     use_fault_tolerance: bool
     dense_fallback_byte_ratio: float
     index_encoding: bool
+    periodic_full_interval: int
 
     @property
     def delta_enabled(self) -> bool:
@@ -127,4 +143,5 @@ class WeightSyncSettings:
             ),
             dense_fallback_byte_ratio=parsed.dense_fallback_byte_ratio,
             index_encoding=parsed.index_encoding,
+            periodic_full_interval=parsed.periodic_full_interval,
         )

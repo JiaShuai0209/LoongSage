@@ -239,3 +239,17 @@ def test_format_weight_sync_log_contains_details():
     assert details["rollout_sync_extra_mem_GB"] == 0.0
     assert details["recovery_s"] == 0.25
     assert details["sent_GB"] == 0.7
+
+def test_format_weight_sync_log_includes_round_force_reason():
+    source = _report(
+        sync_mode=SyncMode.FULL,
+        round_force_reason="PERIODIC_RESYNC",
+        full_reason_counts={"PERIODIC_RESYNC": 4, "UNSUPPORTED_MAPPING": 1},
+    )
+    details = json.loads(format_weight_sync_log([source], []))
+    assert details["round_force_reason"] == "PERIODIC_RESYNC"
+    assert details["full_reason"] == {
+        "PERIODIC_RESYNC": 4,
+        "UNSUPPORTED_MAPPING": 1,
+    }
+

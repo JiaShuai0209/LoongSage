@@ -41,3 +41,4 @@ class FullSendReason(Enum):
     TRACKER_UNAVAILABLE = auto()
     DELTA_DISABLED = auto()
     RECEIVER_RULES_CHANGED = auto()
+    PERIODIC_RESYNC = auto()
